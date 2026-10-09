@@ -1,0 +1,92 @@
+name: docker_image_ci
+
+## Builds docker/Dockerfile and publishes it to ghcr.io/<owner>/<repo>.
+## Pull requests only build the image; they never push.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+      - docker
+    tags:
+      - '[0-9].[0-9]+.[0-9]+'
+      - 'weekly.*'
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    paths:
+      - 'docker/**'
+      - '.dockerignore'
+      - '.github/workflows/docker_image_ci.yml'
+
+concurrency:
+  group: docker_image_ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-docker-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to ghcr.io
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Generate tags
+        id: gen_tags
+        env:
+          REPO: ${{ github.repository }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          image="ghcr.io/${REPO,,}"
+          tags="${image}:sha-${SHA::7}"
+          if [[ "$REF_TYPE" == 'tag' ]]; then
+            tags="${tags},${image}:${REF_NAME}"
+          elif [[ "$REF_NAME" == 'master' ]]; then
+            tags="${tags},${image}:latest"
+          else
+            tags="${tags},${image}:${REF_NAME//\//-}"
+          fi
+          echo "TAGS=${tags}" >> "$GITHUB_OUTPUT"
+          echo "IMAGE=${image}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          tags: ${{ steps.gen_tags.outputs.TAGS }}
+          push: ${{ github.event_name != 'pull_request' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test image
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE: ${{ steps.gen_tags.outputs.IMAGE }}
+          SHA: ${{ github.sha }}
+        run: |
+          docker run --rm "${IMAGE}:sha-${SHA::7}" v -e 'println(2 + 2)'

@@ -1,0 +1,8 @@
+.git
+.codegraph
+/v
+/v.exe
+/vc
+/thirdparty/tcc
+**/*.o
+**/*.tmp.c
