@@ -1,11 +1,17 @@
+// vtest build: macos && arm64
+
 module arm64
 
 import os
-import v.parser
-import v.pref
-import v.ssa
-import v.transform
-import v.types
+import v.util.vtest.native_fixture
+
+$if macos && arm64 {
+	import v.parser
+	import v.pref
+	import v.ssa
+	import v.transform
+	import v.types
+}
 
 fn test_native_spawn_noreturn_worker_preserves_parent_execution() {
 	$if macos && arm64 {
@@ -19,11 +25,11 @@ fn test_native_spawn_noreturn_worker_preserves_parent_execution() {
 			os.write_file(path, 'module main
 fn C.exit(int)
 fn C.alarm(u32) u32
-fn C.malloc(usize) voidptr
-fn C.memcpy(voidptr, voidptr, usize) voidptr
-fn memdup(source voidptr, size isize) voidptr {
-    destination := C.malloc(usize(size))
-    return C.memcpy(destination, source, usize(size))
+fn C.malloc(uint) voidptr
+fn C.memcpy(voidptr, voidptr, uint) voidptr
+fn memdup(source voidptr, size int) voidptr {
+    destination := C.malloc(uint(size))
+    return C.memcpy(destination, source, uint(size))
 }
 @[noreturn]
 fn C.pthread_exit(voidptr)
@@ -121,14 +127,8 @@ fn main() {
 }
 ')!
 	compiler := os.getenv_opt('VEXE') or { @VEXE }
-	mut compiled := os.exec([compiler, '-gc', 'none', '-b', 'arm64', '-o', output, path])
-	if compiled.output.contains('ARM64 support is not compiled into this executable') {
-		// C-only bootstrap compilers omit ARM64 dispatch; build the backend for this regression.
-		bootstrap := os.exec([compiler, '-gc', 'none', '-d', 'skip_fastc', '-compile-backend',
-			'arm64', '-o', test_compiler, os.join_path(@VEXEROOT, 'vlib', 'v', 'v.v')])
-		assert bootstrap.exit_code == 0, bootstrap.output
-		compiled = os.exec([test_compiler, '-gc', 'none', '-b', 'arm64', '-o', output, path])
-	}
+	compiled := native_fixture.run('arm64', compiler, test_compiler, [compiler, '-gc', 'none',
+		'-b', 'arm64', '-o', output, path])
 	assert compiled.exit_code == 0, compiled.output
 	assert os.exists(output), compiled.output
 	result := os.exec([output])

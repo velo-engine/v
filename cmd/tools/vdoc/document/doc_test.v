@@ -56,7 +56,7 @@ fn test_generate_from_mod() {
 	assert nested_mod_doc.head.name == nested_mod_name
 	assert nested_mod_doc.head.content == 'module ${nested_mod_name}'
 	assert nested_mod_doc.contents.len == 3
-	assert nested_mod_doc.contents['ChunkScanner'].children.len == 3
+	assert nested_mod_doc.contents['ChunkScanner'].children.len == 4
 }
 
 fn test_tags_with_flag_struct_attribute() {
@@ -92,12 +92,17 @@ pub:
 	assert end_options.tags == ['@[params]']
 
 	pipeline_container := mod_doc.contents['PipelineContainer']
-	assert pipeline_container.content == '@[heap]
+	assert pipeline_container.content == "@[heap]
 pub struct PipelineContainer {
 pub mut:
-	alpha sgl.Pipeline
-	add   sgl.Pipeline
-}'
+	alpha    render.Pipeline
+	add      render.Pipeline
+	multiply render.Pipeline
+	screen   render.Pipeline
+	// font draws the text atlas: the same alpha blend as `alpha`, but with the
+	// font shader that reads the r8 atlas's red channel as coverage.
+	font render.Pipeline
+}"
 	assert pipeline_container.attrs == {
 		'heap': '@[heap]'
 	}
@@ -112,18 +117,35 @@ fn test_generated_enum_helpers_are_documented() {
 	}
 
 	mouse_buttons := mod_doc.contents['MouseButtons']!
-	mouse_button_methods := mouse_buttons.children.filter(it.kind == .method).map(it.name)
-	assert 'all' in mouse_button_methods
-	assert 'has' in mouse_button_methods
-	assert 'is_empty' in mouse_button_methods
+	mouse_button_methods := mouse_buttons.children.filter(it.kind == .method)
+	assert mouse_button_methods.map(it.name) == ['is_empty', 'has', 'all', 'set', 'set_all', 'clear',
+		'clear_all', 'toggle']
+	assert mouse_button_methods.map(it.content) == [
+		'pub fn (e &MouseButtons) is_empty() bool',
+		'pub fn (e &MouseButtons) has(flag MouseButtons) bool',
+		'pub fn (e &MouseButtons) all(flag MouseButtons) bool',
+		'pub fn (mut e MouseButtons) set(flag MouseButtons)',
+		'pub fn (mut e MouseButtons) set_all()',
+		'pub fn (mut e MouseButtons) clear(flag MouseButtons)',
+		'pub fn (mut e MouseButtons) clear_all()',
+		'pub fn (mut e MouseButtons) toggle(flag MouseButtons)',
+	]
+	assert mouse_button_methods.all(it.parent_name == 'MouseButtons' && it.comments.len == 1)
 
 	mouse_buttons_from := mod_doc.contents['MouseButtons.from']!
 	assert mouse_buttons_from.kind == .method
-	assert mouse_buttons_from.content.contains('MouseButtons.from')
+	assert mouse_buttons_from.content == 'pub fn MouseButtons.from[W](input W) !MouseButtons'
+	assert mouse_buttons_from.pos == mouse_buttons.pos
 
 	mouse_buttons_zero := mod_doc.contents['MouseButtons.zero']!
 	assert mouse_buttons_zero.kind == .method
-	assert mouse_buttons_zero.content.contains('MouseButtons.zero')
+	assert mouse_buttons_zero.content == 'pub fn MouseButtons.zero() MouseButtons'
+
+	// Enums without `@[flag]` only get `from`.
+	end_enum := mod_doc.contents['EndEnum']!
+	assert end_enum.children.filter(it.kind == .method).len == 0
+	assert mod_doc.contents['EndEnum.from']!.content == 'pub fn EndEnum.from[W](input W) !EndEnum'
+	assert 'EndEnum.zero' !in mod_doc.contents
 }
 
 fn test_merge_doc_comments_keeps_blockquotes_on_separate_lines() {
@@ -133,6 +155,54 @@ fn test_merge_doc_comments_keeps_blockquotes_on_separate_lines() {
 		},
 	]
 	assert doc.merge_doc_comments(comments).trim_space() == '> **Note**\n> line one\n> line two'
+}
+
+fn test_merge_doc_comments_starts_a_list_after_text_on_a_new_line() {
+	comments := [
+		doc.DocComment{
+			text: 'The fields are:\n- `a` is a\n- `b` is b\nSearch order:\n1. first\n2. second'
+		},
+	]
+	assert doc.merge_doc_comments(comments).trim_space() == 'The fields are:\n- `a` is a\n- `b` is b\nSearch order:\n1. first\n2. second'
+}
+
+fn test_the_text_around_an_example_is_kept() {
+	mod_dir := os.join_path(os.vtmp_dir(), 'vdoc_examples_text_${os.getpid()}')
+	os.rmdir_all(mod_dir) or {}
+	os.mkdir_all(mod_dir)!
+	defer { os.rmdir_all(mod_dir) or {} }
+	os.write_file(os.join_path(mod_dir, 'ex.v'), 'module ex
+
+// first describes first.
+// Example:
+// ```v
+// assert 1 == 1
+// ```
+// More text after the example.
+pub fn first() {}
+
+// second describes second.
+// Example: assert 2 == 2
+// More text after a one-line example.
+pub fn second() {}
+
+// third describes third.
+// Example:
+//   assert 3 == 3
+// More text.
+pub fn third() {}
+')!
+	mod_doc := doc.generate(mod_dir, true, true, .auto)!
+	first := mod_doc.contents['first']!
+	assert first.merge_comments_without_examples() == 'first describes first. More text after the example.'
+	assert first.examples() == ['assert 1 == 1']
+	second := mod_doc.contents['second']!
+	assert second.merge_comments_without_examples() == 'second describes second. More text after a one-line example.'
+	assert second.examples() == ['assert 2 == 2']
+	// Without a code block after it, an `Example:` line is text, like the lines after it.
+	third := mod_doc.contents['third']!
+	assert third.merge_comments_without_examples() == 'third describes third. Example: assert 3 == 3 More text.'
+	assert third.examples() == []
 }
 
 fn test_merge_doc_comments_preserves_readme_markdown() {

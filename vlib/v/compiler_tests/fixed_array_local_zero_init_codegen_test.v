@@ -1,25 +1,12 @@
 import os
-
-const local_fixed_array_vexe = @VEXE
-const local_fixed_array_tests_dir = os.dir(@FILE)
-const local_fixed_array_v3_dir = os.dir(local_fixed_array_tests_dir)
-const local_fixed_array_vlib_dir = os.dir(local_fixed_array_v3_dir)
-const local_fixed_array_v3_src = os.join_path(local_fixed_array_v3_dir, 'v.v')
-
-fn local_fixed_array_build_v3() string {
-	v3_bin := os.join_path(os.temp_dir(), 'v3_fixed_array_local_zero_test_${os.getpid()}')
-	os.rm(v3_bin) or {}
-	build :=
-		os.exec([local_fixed_array_vexe, '-gc', 'none', '-path',
-			'${local_fixed_array_vlib_dir}' + '|@vlib|@vmodules', '-o', v3_bin,
-			'${local_fixed_array_v3_src}'])
-	assert build.exit_code == 0, build.output
-	return v3_bin
-}
+import v.tempname
 
 fn test_local_fixed_array_zero_init_declarations_use_direct_c_arrays() {
-	v3_bin := local_fixed_array_build_v3()
-	src := os.join_path(os.temp_dir(), 'v3_fixed_array_local_zero_${os.getpid()}.v')
+	root := os.join_path(os.vtmp_dir(), 'v3_fixed_array_local_zero_${tempname.unique_token()}')
+	os.mkdir(root)!
+	defer { os.rmdir_all(root) or {} }
+	bin := os.join_path(root, 'v3_fixed_array_local_zero')
+	src := bin + '.v'
 	os.write_file(src, 'module main
 
 type Handle = voidptr
@@ -48,31 +35,41 @@ fn main() {
 ') or {
 		panic(err)
 	}
-	bin := os.join_path(os.temp_dir(), 'v3_fixed_array_local_zero_${os.getpid()}')
-	compile := os.exec([v3_bin, '${src}', '-b', 'c', '-o', bin])
+	compile := os.exec([@VEXE, src, '-b', 'c', '-o', bin])
 	assert compile.exit_code == 0, compile.output
 	run := os.exec([bin])
 	assert run.exit_code == 0, run.output
 	assert run.output.trim_space() == '12'
 	generated := os.read_file(bin + '.c') or { panic(err) }
 	compact := generated.replace('\t', '').replace(' ', '').replace('\n', '')
-	assert compact.contains('intdirect[4]={0};')
-		|| compact.contains('intdirect[4];memmove(direct,(int[4]){0},sizeof(direct));')
-		|| compact.contains('intdirect[4];memmove(direct,(int[4]){0,0,0,0},sizeof(direct));'), generated
+	// V `int` is `i64` on 64-bit targets.
+	assert compact.contains('i64direct[4]={0};')
+		|| compact.contains('i64direct[4];memmove(direct,(i64[4]){0},sizeof(direct));')
+		|| compact.contains('i64direct[4];memmove(direct,(i64[4]){0,0,0,0},sizeof(direct));'), generated
 
-	assert compact.contains('intwrapped[4]={0};') || compact.contains('intwrapped[4]={0,0,0,0};'), generated
+	assert compact.contains('i64wrapped[4]={0};') || compact.contains('i64wrapped[4]={0,0,0,0};'), generated
 	assert compact.contains('void*handles[32]={0};')
 		|| compact.contains('void*handles[32]={0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0};'), generated
 
-	assert compact.contains('intnested[2][3]={0};')
-		|| compact.contains('intnested[2][3]={{0,0,0},{0,0,0}};'), generated
-	assert !generated.contains(' = (Array_fixed_'), generated
-	assert !generated.contains('Array_fixed_voidptr_32 handles'), generated
+	assert compact.contains('i64nested[2][3]={0};')
+		|| compact.contains('i64nested[2][3]={{0,0,0},{0,0,0}};'), generated
+	// Check only `local_score`: platform helpers linked from vlib (such as the glibc
+	// backtrace reader) may legitimately keep a fixed array on the heap.
+	body_start := generated.index('local_score(void) {') or {
+		panic('missing local_score definition:\n${generated}')
+	}
+	body_end := generated.index_after('\n}\n', body_start) or { generated.len }
+	body := generated[body_start..body_end]
+	assert !body.contains(' = (Array_fixed_'), body
+	assert !body.contains('Array_fixed_voidptr_32 handles'), body
 }
 
 fn test_struct_field_rejects_pointer_to_fixed_array_alias() {
-	v3_bin := local_fixed_array_build_v3()
-	src := os.join_path(os.temp_dir(), 'v3_fixed_array_struct_field_${os.getpid()}.v')
+	root := os.join_path(os.vtmp_dir(), 'v3_fixed_array_struct_field_${tempname.unique_token()}')
+	os.mkdir(root)!
+	defer { os.rmdir_all(root) or {} }
+	bin := os.join_path(root, 'v3_fixed_array_struct_field')
+	src := bin + '.v'
 	os.write_file(src, 'module main
 
 type Arr = [2]int
@@ -91,8 +88,7 @@ fn main() {
 ') or {
 		panic(err)
 	}
-	bin := os.join_path(os.temp_dir(), 'v3_fixed_array_struct_field_${os.getpid()}')
-	compile := os.exec([v3_bin, '-nocache', '${src}', '-b', 'c', '-o', bin])
+	compile := os.exec([@VEXE, '-nocache', src, '-b', 'c', '-o', bin])
 	assert compile.exit_code != 0, compile.output
 	assert compile.output.contains('cannot assign to field `arr`: expected `Arr`, not `&Arr`'), compile.output
 

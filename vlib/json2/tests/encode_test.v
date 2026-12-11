@@ -8,11 +8,20 @@ type BoolAlias = bool
 type IntAlias = int
 type FloatAlias = f64
 
+// Keep non-JSON metadata valid while testing that the encoder ignores it.
+@[attribute]
+struct Badattr {
+	value string
+}
+
+@[attribute]
+struct Foobar {}
+
 enum TestEnum {
 	a
 	b  @[json: 'BBB']
 	c = 10
-	d  @[badattr: 'bad'; foobar]
+	d  @[Badattr: 'bad'; Foobar]
 }
 
 type EnumAlias = TestEnum
@@ -100,13 +109,13 @@ struct F64ArrayRoundtripPayload {
 }
 
 struct OmitFields {
-	a ?bool  @[omitempty]
-	b string @[omitempty]
-	c int    @[omitempty]
-	d f64    @[omitempty]
-	e ?string = ''      @[omitempty]
-	f ?int    = 0     @[omitempty]
-	g ?f64    = 0.0   @[omitempty]
+	a ?bool         @[omitempty]
+	b string        @[omitempty]
+	c int           @[omitempty]
+	d f64           @[omitempty]
+	e ?string = ''  @[omitempty]
+	f ?int    = 0   @[omitempty]
+	g ?f64    = 0.0 @[omitempty]
 }
 
 type OmitFieldsAlias = OmitFields
@@ -117,10 +126,10 @@ struct OmitemptyRegressionNumber {
 }
 
 struct OmitemptyRegressionResp {
-	options  []string                   @[omitempty]
-	metadata map[string]string          @[omitempty]
-	number   &OmitemptyRegressionNumber = unsafe { nil }                  @[omitempty]
-	config   ?OmitemptyRegressionNumber @[omitempty]
+	options  []string          @[omitempty]
+	metadata map[string]string @[omitempty]
+	number   &OmitemptyRegressionNumber = unsafe { nil } @[omitempty]
+	config   ?OmitemptyRegressionNumber                  @[omitempty]
 }
 
 fn test_primitives() {
@@ -162,7 +171,7 @@ fn test_maps() {
 	assert json.encode({
 		'hi':  0
 		'bye': 1
-	}) == '{"hi":0,"bye":1}'
+	}) == '{"bye":1,"hi":0}'
 }
 
 fn test_enums() {
@@ -228,7 +237,7 @@ fn test_nested() {
 				c: true
 			}
 		},
-	]) == '[{"hi":{"a":1,"b":"a","c":false},"bye":{"a":2,"b":"b","c":true}},{"hi2":{"a":3,"b":"c","c":false},"bye2":{"a":4,"b":"d","c":true}}]'
+	]) == '[{"bye":{"a":2,"b":"b","c":true},"hi":{"a":1,"b":"a","c":false}},{"bye2":{"a":4,"b":"d","c":true},"hi2":{"a":3,"b":"c","c":false}}]'
 	assert json.encode([
 		{
 			'hi':  Basic{ a: 1, b: 'a', c: false }
@@ -254,27 +263,27 @@ fn test_nested() {
 		prettify: true
 	) == '[
     {
-        "hi": {
-            "a": 1,
-            "b": "a",
-            "c": false
-        },
         "bye": {
             "a": 2,
             "b": "b",
             "c": true
+        },
+        "hi": {
+            "a": 1,
+            "b": "a",
+            "c": false
         }
     },
     {
-        "hi2": {
-            "a": 3,
-            "b": "c",
-            "c": false
-        },
         "bye2": {
             "a": 4,
             "b": "d",
             "c": true
+        },
+        "hi2": {
+            "a": 3,
+            "b": "c",
+            "c": false
         }
     }
 ]'

@@ -19,7 +19,20 @@ fn test_preflight_defers_source_backed_objects_without_dropping_operands() {
 	os.write_file(existing, '')!
 	flags := ['-L', pending, pending, existing, missing, '-lm']
 	assert v3_tcc_preflight_link_flags(flags) == ['-L', pending, existing, missing, '-lm']
-	assert v3_implicit_tcc_flags_incompatibility([pending], 'macos') != none
+	assert v3_implicit_tcc_flags_incompatibility([pending], 'macos', @VEXEROOT) != none
+}
+
+fn test_implicit_tcc_accepts_only_missing_shipped_c_objects() ! {
+	root := os.join_path(os.vtmp_dir(), 'v_tcc_shipped_source_${os.getpid()}')
+	os.mkdir_all(os.join_path(root, 'vlib', 'builtin'))!
+	defer { os.rmdir_all(root) or {} }
+	object := os.join_path(root, 'vlib', 'builtin', 'helper.o')
+	os.write_file(object.replace('.o', '.c'), 'int helper(void) { return 42; }\n')!
+	assert v3_implicit_tcc_flags_incompatibility([object], 'macos', root) == none
+	assert v3_implicit_tcc_flags_incompatibility([object], 'macos', @VEXEROOT) != none
+	// An existing object can have a foreign format even beside a shipped source.
+	os.write_file(object, '')!
+	assert v3_implicit_tcc_flags_incompatibility([object], 'macos', root) != none
 }
 
 fn test_dependency_probe_does_not_reject_program_supplied_symbols() {
@@ -53,10 +66,23 @@ fn test_preflight_defers_source_flags_guarded_by_type_conditions() {
 fn test_implicit_tcc_fallback_warning_cites_the_error_line_of_the_failure() {
 	warning := v3_implicit_tcc_fallback_warning('gcc', "\n  tcc: error: unresolved reference to 'GetThreadId'\ntcc: error: second\n")
 	assert warning == "warning: implicit tcc could not be used for this build (tcc: error: unresolved reference to 'GetThreadId'), regenerating it with gcc"
-	assert v3_implicit_tcc_fallback_warning('cc', ' \n\t\n') == 'warning: implicit tcc could not be used for this build, regenerating it with cc'
+	assert v3_implicit_tcc_fallback_warning('cc', ' \n\t\n') == 'warning: implicit tcc was not attempted for this build, regenerating it with cc'
 	// tcc names the including file first when the error is in a header.
 	assert v3_implicit_tcc_fallback_warning('gcc', 'In file included from src.c:3:\n/usr/include/x.h:7: error: bad\n') == 'warning: implicit tcc could not be used for this build (/usr/include/x.h:7: error: bad), regenerating it with gcc'
 	assert v3_implicit_tcc_fallback_warning('gcc', 'tcc exited with code 1') == 'warning: implicit tcc could not be used for this build (tcc exited with code 1), regenerating it with gcc'
+}
+
+// The selection and the gates that run the selected TCC share one answer for
+// `-cg`: Windows keeps its bundled TCC, every other host wants the platform
+// compiler's debug information.
+fn test_tcc_builds_c_debug_only_on_windows() {
+	assert v3_tcc_builds_c_debug(false, 'linux', 'linux')
+	assert v3_tcc_builds_c_debug(false, 'windows', 'windows')
+	assert v3_tcc_builds_c_debug(true, 'windows', 'windows')
+	assert !v3_tcc_builds_c_debug(true, 'linux', 'linux')
+	assert !v3_tcc_builds_c_debug(true, 'macos', 'macos')
+	assert !v3_tcc_builds_c_debug(true, 'windows', 'linux')
+	assert !v3_tcc_builds_c_debug(true, 'linux', 'windows')
 }
 
 // A program that the bundled tcc cannot link must still build through the
@@ -67,11 +93,7 @@ fn test_failed_implicit_tcc_build_reports_the_fallback() {
 	$if !windows {
 		return
 	}
-	vexe := if os.base(@VEXE) == 'v1_fallback.exe' {
-		os.join_path(os.dir(@VEXE), 'v.exe')
-	} else {
-		@VEXE
-	}
+	vexe := @VEXE
 	vroot := os.dir(vexe)
 	kernel32_def := os.join_path(vroot, 'thirdparty', 'tcc', 'lib', 'kernel32.def')
 	if !os.is_file(kernel32_def) {
@@ -127,11 +149,7 @@ fn test_failed_implicit_tcc_build_reports_the_fallback() {
 // toolchain update can never make this one skip, so it stays as coverage of
 // the driver's own call site (and the -silent guard on it) on every platform.
 fn test_forced_implicit_tcc_failure_reports_the_fallback() {
-	vexe := if os.base(@VEXE) == 'v1_fallback.exe' {
-		os.join_path(os.dir(@VEXE), 'v.exe')
-	} else {
-		@VEXE
-	}
+	vexe := @VEXE
 	vroot := os.dir(vexe)
 	bundled_tcc := os.join_path(vroot, 'thirdparty', 'tcc', 'tcc.exe')
 	mut has_tcc := os.is_file(bundled_tcc)
@@ -142,10 +160,6 @@ fn test_forced_implicit_tcc_failure_reports_the_fallback() {
 	}
 	if !has_tcc {
 		eprintln('skipping: no bundled or system tcc available for implicit tcc selection')
-		return
-	}
-	if pref.host_rejects_tcc_executables() {
-		eprintln('skipping: this host never selects tcc implicitly')
 		return
 	}
 	fallback := v3_platform_c_compiler_command(os.user_os())
@@ -181,7 +195,22 @@ fn test_forced_implicit_tcc_failure_reports_the_fallback() {
 			os.unsetenv('V3_TEST_FORCE_IMPLICIT_TCC_FAILURE')
 		}
 	}
-	build := cmdexec.run(vexe, ['-new-compiler', '-v', '-nocache', '-o', exe, source])
+	mut build_flags := ['-nocache']
+	job := os.getenv('GITHUB_JOB')
+	$if linux && glibc ? {
+		if job in ['sanitize-memory-clang', 'sanitize-address-clang-without-gc'] {
+			build_flags << '-glibc'
+		}
+	}
+	target_args := ['-o', exe, source]
+	mut implicit_flags := build_flags.clone()
+	$if linux {
+		if job == 'sanitize-address-clang-without-gc' {
+			// The fallback probes exercise compiler selection without a collector.
+			implicit_flags << ['-gc', 'none']
+		}
+	}
+	build := cmdexec.run(vexe, ['-v', ...implicit_flags, ...target_args])
 	assert build.exit_code == 0, build.output
 	assert build.output.contains('warning: implicit tcc could not be used for this build (tcc: error: injected for test coverage)'), build.output
 	assert build.output.count('=== V compiler benchmark ===') == 1, build.output
@@ -190,7 +219,7 @@ fn test_forced_implicit_tcc_failure_reports_the_fallback() {
 	assert run.exit_code == 0, run.output
 	assert run.output.trim_space() == 'ok'
 	// -silent builds keep their output clean even for an injected failure.
-	quiet := cmdexec.run(vexe, ['-new-compiler', '-silent', '-nocache', '-o', exe, source])
+	quiet := cmdexec.run(vexe, ['-silent', ...implicit_flags, ...target_args])
 	assert quiet.exit_code == 0, quiet.output
 	assert !quiet.output.contains('implicit tcc could not be used'), quiet.output
 	// An explicit request bypasses preflight; disabling retries reports TCC's failure.
@@ -202,8 +231,8 @@ fn test_forced_implicit_tcc_failure_reports_the_fallback() {
 	} else {
 		os.find_abs_path_of_executable('tcc')!
 	}
-	explicit := cmdexec.run(vexe, ['-new-compiler', '-no-retry-compilation', '-gc', 'none', '-cc',
-		explicit_tcc, '-nocache', '-o', exe, source])
+	explicit := cmdexec.run(vexe, ['-no-retry-compilation', '-gc', 'none', '-cc', explicit_tcc,
+		...build_flags, ...target_args])
 	assert explicit.exit_code != 0, explicit.output
 	assert explicit.output.contains('V3ExplicitTccMissingLibrary'), explicit.output
 	assert !explicit.output.contains('implicit tcc could not be used'), explicit.output
@@ -232,6 +261,25 @@ fn test_tcc_macos_framework_flags_are_replaced_by_link_files() {
 	assert v3_tcc_macos_framework_flags(flags, 'macos', sdk) == ['-o', 'out', 'src.c', foundation,
 		custom, '-framework', 'V3NoSuchFramework', '-weak_framework', 'Foundation', '-lobjc']
 	assert v3_tcc_macos_framework_flags(flags, 'linux', sdk) == flags
+}
+
+fn test_macos_bridge_precedes_explicit_runtime_headers() ! {
+	dir := os.join_path(os.vtmp_dir(), 'v_macos_bridge_order_${os.getpid()}')
+	os.mkdir_all(dir)!
+	defer { os.rmdir_all(dir) or {} }
+	source := os.join_path(dir, 'objc_class.c.v')
+	output := os.join_path(dir, 'objc_class.c')
+	os.write_file(source, "import macos\n#include <objc/runtime.h>\nfn C.class_getName(voidptr) &char\nfn main() {\n\tprintln(unsafe { cstring_to_vstring(C.class_getName(macos.get_class('NSString'))) })\n}\n")!
+	build := cmdexec.run(@VEXE, ['-nocache', '-os', 'macos', '-cc', 'tcc', '-o', output, source])
+	assert build.exit_code == 0, build.output
+	generated := os.read_file(output)!.replace('\\', '/')
+	bridge := generated.index('vlib/macos/objc_bridge.h"') or {
+		return error('missing Objective-C bridge include')
+	}
+	runtime := generated.index('#include <objc/runtime.h>') or {
+		return error('missing explicit runtime include')
+	}
+	assert bridge < runtime
 }
 
 // The macos module's Objective-C bridge must not stop the bundled tcc from
@@ -278,4 +326,10 @@ fn test_implicit_tcc_builds_programs_using_the_macos_module() {
 	run := cmdexec.run(exe, [])
 	assert run.exit_code == 0, run.output
 	assert run.output.trim_space() == 'NSString'
+}
+
+fn test_tcc_failure_recognizes_the_bundled_executable_name() {
+	assert v3_is_tcc_compilation_failure('/tools/tcc.exe', 'file.c:2: error: expression expected before @')
+	assert v3_is_tcc_compilation_failure('/tools/tinyc.exe', 'file.c:2: error: unsupported syntax')
+	assert !v3_is_tcc_compilation_failure('/tools/clang', 'file.c:2: error: unsupported syntax')
 }

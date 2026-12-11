@@ -1,5 +1,5 @@
 // vtest retry: 3
-// vtest build: !windows
+// vtest build: network? && !windows
 module main
 
 import os
@@ -9,10 +9,6 @@ import test_utils { cmd_ok_args }
 const test_path = os.join_path(os.vtmp_dir(), 'vpm_outdated_test_${rand.ulid()}')
 
 fn testsuite_begin() {
-	$if !network ? {
-		eprintln('> skipping ${@FILE}, when `-d network` is missing')
-		exit(0)
-	}
 	dump(test_path)
 	test_utils.set_test_env(test_path)
 	os.mkdir_all(test_path)!
@@ -56,6 +52,11 @@ fn test_outdated() {
 	// "Outdate" previously installed. Leave out `libsodium`.
 	for m in ['pcre', os.join_path('spytheman', 'vtray'), os.join_path('nedpals', 'args')] {
 		cmd_ok_args(@LOCATION, ['git', '-C', '${m}', 'fetch', '--all'])
+		// VPM installs a shallow clone, whose HEAD~ is not available until we fetch its parent.
+		shallow := cmd_ok_args(@LOCATION, ['git', '-C', m, 'rev-parse', '--is-shallow-repository'])
+		if shallow.output.trim_space() == 'true' {
+			cmd_ok_args(@LOCATION, ['git', '-C', m, 'fetch', '--deepen=1'])
+		}
 		cmd_ok_args(@LOCATION, ['git', '-C', '${m}', 'reset', '--hard', 'HEAD~'])
 		assert is_outdated(m)
 	}

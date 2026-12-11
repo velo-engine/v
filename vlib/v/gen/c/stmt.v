@@ -3,15 +3,19 @@ module c
 import os
 import strings
 import v.flat
-import v.gen.c.naming
-import v.types
+import v.gen.c.naming { sum_field_name }
+import v.types { unalias_type }
 import v.util
+
+const cgen_message_error_source_type = flat.source_type_id('MessageError')
+const cgen_builtin_message_error_source_type = flat.source_type_id('builtin.MessageError')
 
 const direct_optional_forward_return_value = '__direct_optional_forward'
 const optional_success_return_value = '__optional_success_return'
 const transformed_return_value_prefix = '__transformed_return:'
 const transformed_direct_optional_forward_value_prefix = '__transformed_direct_optional_forward:'
 const ownership_propagation_sync_expr_value = '__v3_ownership_propagation_sync'
+const propagation_return_value = '__v3_propagation_return'
 const pending_loop_label_marker = '__v_pending_loop_label:'
 const skip_scope_drops_block_value = '__v3_skip_scope_drops'
 const prefix_scope_drops_block_value = '__v3_prefix_scope_drops'
@@ -63,7 +67,7 @@ fn (mut g FlatGen) gen_map_value_expr(id flat.NodeId) {
 fn gen_map_index_lvalue(mut g FlatGen, node flat.Node, base_id flat.NodeId, map_type types.Map, base_is_pointer bool) {
 	c_key := g.map_key_temp_c_type(map_type.key_type)
 	c_val := g.tc.c_type(map_type.value_type)
-	if default_init_unalias_type(map_type.value_type) is types.Map {
+	if unalias_type(map_type.value_type) is types.Map {
 		map_tmp := g.tmp_name()
 		key_tmp := g.tmp_name()
 		value_tmp := g.tmp_name()
@@ -116,7 +120,7 @@ fn (g &FlatGen) is_map_entry_lvalue(id flat.NodeId) bool {
 fn (mut g FlatGen) gen_lowered_map_get_postfix_lvalue(id flat.NodeId) bool {
 	cast := g.lowered_map_get_lvalue_cast(id) or { return false }
 	call := g.a.child_node(&cast, 0)
-	ct := g.cast_c_type(g.tc.parse_type(cast.value))
+	ct := g.cast_c_type(g.tc.parse_type(cast.source_value_id()))
 	g.write('(*(${ct})map__get_or_set(')
 	for i in 1 .. call.children_count {
 		if i > 1 {
@@ -138,7 +142,7 @@ fn (g &FlatGen) lowered_map_get_lvalue_cast(id flat.NodeId) ?flat.Node {
 	}
 	cast_id := g.a.child(&deref, 0)
 	cast := g.a.nodes[int(cast_id)]
-	if cast.kind != .cast_expr || cast.children_count != 1 || cast.value.len == 0 {
+	if cast.kind != .cast_expr || cast.children_count != 1 || cast.source_value_id() == 0 {
 		return none
 	}
 	call_id := g.a.child(&cast, 0)
@@ -171,23 +175,34 @@ fn gen_expr_lvalue(mut g FlatGen, id flat.NodeId) {
 	}
 	if node.kind == .selector && node.children_count > 0 {
 		base_id := g.a.child(&node, 0)
+		if g.gen_erased_sum_pointer_selector(node, base_id, g.usable_expr_type(base_id), true) {
+			return
+		}
 		if g.is_map_entry_lvalue(base_id) {
 			gen_expr_lvalue(mut g, base_id)
 			base_type := g.usable_expr_type(base_id)
-			mut field_owner := base_type
+			mut field_owner := *base_type
 			mut is_ptr := base_type is types.Pointer
-				|| cgen_unalias_type(base_type) is types.Pointer
+				|| unalias_type(base_type) is types.Pointer
 			if embedded_path := g.embedded_field_path_for_promoted_selector(base_type, node.value) {
 				for embedded in embedded_path {
 					op := if is_ptr { '->' } else { '.' }
 					g.write('${op}${g.cname(embedded.name)}')
 					field_owner = embedded.typ
 					is_ptr = embedded.typ is types.Pointer
-						|| cgen_unalias_type(embedded.typ) is types.Pointer
+						|| unalias_type(embedded.typ) is types.Pointer
 				}
 			}
 			op := if is_ptr { '->' } else { '.' }
 			g.write('${op}${g.field_c_name(field_owner, node.value)}')
+			// A `shared` field stores a lock wrapper; its value is the wrapper's `val`,
+			// as for a field of any other struct value (`m[k].values.mutate()`).
+			owner := cgen_unalias_type(types.unwrap_pointer(field_owner))
+			if owner is types.Struct {
+				if _ := g.shared_field_info(owner.source_type_id(), node.value) {
+					g.write('->val')
+				}
+			}
 			return
 		}
 	}
@@ -292,19 +307,19 @@ fn (mut g FlatGen) gen_split_array_append_expr_stmt(node flat.Node) bool {
 	return true
 }
 
-fn (g &FlatGen) array_push_rhs_is_sum_variant_value(rhs_id flat.NodeId, elem_type types.Type) bool {
-	sum_name := if elem_type is types.SumType {
-		elem_type.name
+fn (g &FlatGen) array_push_rhs_is_sum_variant_value(rhs_id flat.NodeId, elem_type &types.Type) bool {
+	sum_name_id := if elem_type is types.SumType {
+		elem_type.source_type_id()
 	} else if elem_type is types.Alias && elem_type.base_type is types.SumType {
-		elem_type.name
+		elem_type.source_type_id()
 	} else {
 		return false
 	}
-	candidate := g.array_push_rhs_variant_candidate(rhs_id)
-	if candidate.len == 0 {
+	candidate_id := g.array_push_rhs_variant_candidate(rhs_id)
+	if candidate_id == 0 {
 		return false
 	}
-	if _ := g.tc.sum_variant_type_for_pattern(sum_name, candidate) {
+	if _ := g.tc.sum_variant_type_for_pattern(sum_name_id, candidate_id) {
 		return true
 	}
 	return false
@@ -321,84 +336,84 @@ fn (mut g FlatGen) gen_array_push_one_stmt(lhs_id flat.NodeId, rhs_id flat.NodeI
 	g.writeln('});')
 }
 
-fn (g &FlatGen) array_push_rhs_variant_candidate(rhs_id flat.NodeId) string {
+fn (g &FlatGen) array_push_rhs_variant_candidate(rhs_id flat.NodeId) u32 {
 	if int(rhs_id) < 0 || int(rhs_id) >= g.a.nodes.len {
-		return ''
+		return flat.source_type_id('')
 	}
 	node := g.a.nodes[int(rhs_id)]
 	if node.kind in [.paren, .expr_stmt] && node.children_count > 0 {
 		return g.array_push_rhs_variant_candidate(g.a.child(&node, 0))
 	}
-	if node.kind in [.cast_expr, .struct_init, .as_expr, .assoc] && node.value.len > 0 {
-		return node.value
+	if node.kind in [.cast_expr, .struct_init, .as_expr, .assoc] && node.source_value_id() != 0 {
+		return node.source_value_id()
 	}
 	if node.kind == .call && node.children_count > 0 {
-		return g.array_push_type_arg_name(g.a.child(&node, 0))
+		return g.array_push_type_arg_id(g.a.child(&node, 0))
 	}
 	if node.kind == .ident {
 		typ := g.tc.resolve_type(rhs_id)
 		if typ is types.Alias {
-			return typ.name
+			return typ.source_type_id()
 		}
 	}
-	return ''
+	return flat.source_type_id('')
 }
 
-fn (g &FlatGen) array_push_type_arg_name(id flat.NodeId) string {
+fn (g &FlatGen) array_push_type_arg_id(id flat.NodeId) u32 {
 	if int(id) < 0 || int(id) >= g.a.nodes.len {
-		return ''
+		return 0
 	}
 	node := g.a.nodes[int(id)]
 	match node.kind {
 		.ident {
-			if node.typ.starts_with('map[') {
+			if flat.source_type_shape(node.typ).has(.map_type) {
 				return node.typ
 			}
-			return node.value
+			return node.source_value_id()
 		}
 		.selector {
 			if node.children_count == 0 {
-				return node.value
+				return node.source_value_id()
 			}
-			base := g.array_push_type_arg_name(g.a.child(&node, 0))
-			if base.len == 0 {
-				return node.value
+			base := g.array_push_type_arg_id(g.a.child(&node, 0))
+			if base == 0 {
+				return node.source_value_id()
 			}
-			return '${base}.${node.value}'
+			return flat.source_type_composition_two(.qualified, base, node.source_value_id())
 		}
 		.index {
 			if node.children_count < 2 || node.value == 'range' {
-				return ''
+				return 0
 			}
-			base := g.array_push_type_arg_name(g.a.child(&node, 0))
-			if base.len == 0 {
-				return ''
+			base := g.array_push_type_arg_id(g.a.child(&node, 0))
+			if base == 0 {
+				return 0
 			}
-			mut args := []string{}
+			mut parts := [base]
 			for i in 1 .. node.children_count {
-				arg := g.array_push_type_arg_name(g.a.child(&node, i))
-				if arg.len == 0 {
-					return ''
+				arg := g.array_push_type_arg_id(g.a.child(&node, i))
+				if arg == 0 {
+					return 0
 				}
-				args << arg
+				parts << arg
 			}
-			return '${base}[${args.join(', ')}]'
+			return flat.source_type_composition(.generic, parts)
 		}
 		.prefix {
 			if node.children_count == 0 {
-				return ''
+				return 0
 			}
-			child := g.array_push_type_arg_name(g.a.child(&node, 0))
-			if child.len == 0 {
-				return ''
+			child := g.array_push_type_arg_id(g.a.child(&node, 0))
+			if child == 0 {
+				return 0
 			}
 			if node.op == .amp {
-				return '&${child}'
+				return flat.source_type_composition_one(.pointer, child)
 			}
 			return child
 		}
 		else {
-			return ''
+			return 0
 		}
 	}
 }
@@ -647,7 +662,7 @@ fn (mut g FlatGen) gen_loop_control_defers(label string, defer_end int) {
 
 fn (mut g FlatGen) take_loop_control_ownership_drops() []types.OwnershipDropEntry {
 	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
-	entries := g.tc.ownership_drop_entries_at_loop_control(fn_name, g.ownership_loop_control_index)
+	entries := g.tc.ownership_drop_entries_at_loop_control(fn_name, g.cur_fn_source_file, g.ownership_loop_control_index)
 	g.ownership_loop_control_index++
 	return entries
 }
@@ -674,7 +689,7 @@ fn (mut g FlatGen) gen_loop_control_cleanup(label string, defer_end int) {
 		current_defer_end = range_start
 		mut remaining := []types.OwnershipDropEntry{cap: entries.len}
 		for entry in entries {
-			owner := g.tc.cur_scope.lookup_owner(entry.name) or {
+			owner := g.tc.cur_scope.lookup_owner_id(flat.source_type_id(entry.name)) or {
 				remaining << entry
 				continue
 			}
@@ -733,12 +748,21 @@ fn (g &FlatGen) collect_top_level_prelude_scan(stmts []TopLevelStmt) FnPreludeSc
 	return scan
 }
 
+@[inline]
 fn (g &FlatGen) collect_prelude_scan_from(id flat.NodeId, mut scan FnPreludeScan, collect_defers bool) {
 	if int(id) < 0 || int(id) >= g.a.nodes.len {
 		return
 	}
 	// This traversal only records prelude facts and never grows the AST.
 	node := unsafe { &g.a.nodes[int(id)] }
+	if node.children_count == 0 && node.kind !in [.defer_stmt, .lock_expr, .label_stmt] {
+		return
+	}
+	g.collect_prelude_scan_node(id, node, mut scan, collect_defers)
+}
+
+@[direct_array_access]
+fn (g &FlatGen) collect_prelude_scan_node(id flat.NodeId, node &flat.Node, mut scan FnPreludeScan, collect_defers bool) {
 	mut child_collect_defers := collect_defers
 	if collect_defers
 		&& (node.kind == .fn_decl || node.kind == .c_fn_decl || node.kind == .fn_literal) {
@@ -771,10 +795,23 @@ fn (g &FlatGen) collect_prelude_scan_from(id flat.NodeId, mut scan FnPreludeScan
 	}
 	start := node.children_start
 	end := start + int(node.children_count)
-	if start >= 0 && end <= g.a.children.len {
+	// The walk never grows the AST, so its arrays can be read through local headers
+	// instead of being reloaded through `g.a` after every scan update.
+	children := g.a.children
+	if start >= 0 && end <= children.len {
+		nodes := g.a.nodes
 		for i in start .. end {
 			// The child range is checked above; avoid per-child bounds checks in this hot walk.
-			g.collect_prelude_scan_from(unsafe { g.a.children[i] }, mut scan, child_collect_defers)
+			child_id := int(children[i])
+			if child_id < 0 || child_id >= nodes.len {
+				continue
+			}
+			child := unsafe { &nodes[child_id] }
+			if child.children_count == 0
+				&& child.kind !in [.defer_stmt, .lock_expr, .label_stmt] {
+				continue
+			}
+			g.collect_prelude_scan_node(flat.NodeId(child_id), child, mut scan, child_collect_defers)
 		}
 	}
 	if pushed_lock {
@@ -834,23 +871,28 @@ fn (mut g FlatGen) gen_goto_lock_leaves(label string) bool {
 }
 
 fn (mut g FlatGen) gen_return_cleanup() {
-	g.gen_return_loop_control_copybacks()
-	if g.active_locks.len == 0 {
-		g.gen_all_defers()
-		g.gen_profile_fn_exit()
-		g.gen_current_return_ownership_drops()
-		return
+	was_contract_return := g.in_contract_return_cleanup
+	g.in_contract_return_cleanup = true
+	defer {
+		g.in_contract_return_cleanup = was_contract_return
 	}
+	g.gen_return_loop_control_copybacks()
+	g.gen_fn_exit_lock_leaves_and_defers()
+	g.gen_profile_fn_exit()
+	g.gen_current_return_ownership_drops()
+}
+
+// gen_fn_exit_lock_leaves_and_defers emits what leaving the function from inside its
+// `lock`/`rlock` blocks needs: each active lock is released after the defers declared
+// inside it, then the remaining defers run.
+fn (mut g FlatGen) gen_fn_exit_lock_leaves_and_defers() {
 	mut defer_end := g.defers.len
 	mut i := g.active_locks.len - 1
 	for i >= 0 {
-		active := g.active_locks[i]
-		defer_end = g.gen_lock_scope_cleanup(active, defer_end)
+		defer_end = g.gen_lock_scope_cleanup(g.active_locks[i], defer_end)
 		i--
 	}
 	g.gen_all_defers_range(0, defer_end)
-	g.gen_profile_fn_exit()
-	g.gen_current_return_ownership_drops()
 }
 
 fn (mut g FlatGen) gen_return_cleanup_with_result(tmp string) {
@@ -870,7 +912,7 @@ fn (mut g FlatGen) gen_current_return_ownership_drops() {
 fn (mut g FlatGen) take_return_ownership_drops_for_node(id flat.NodeId) []types.OwnershipDropEntry {
 	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
 	positional := g.take_return_ownership_drops()
-	if g.tc.ownership_has_return_node(fn_name, id) {
+	if g.tc.ownership_has_return_node(fn_name, g.cur_fn_source_file, id) {
 		return g.take_return_node_ownership_drops(id)
 	}
 	return positional
@@ -878,7 +920,7 @@ fn (mut g FlatGen) take_return_ownership_drops_for_node(id flat.NodeId) []types.
 
 fn (mut g FlatGen) take_return_ownership_drops() []types.OwnershipDropEntry {
 	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
-	entries := g.tc.ownership_drop_entries_at_return(fn_name, g.ownership_return_index)
+	entries := g.tc.ownership_drop_entries_at_return(fn_name, g.cur_fn_source_file, g.ownership_return_index)
 	g.ownership_return_index++
 	return entries
 }
@@ -905,7 +947,7 @@ fn return_node_is_direct_optional_forward(value string) bool {
 
 fn (mut g FlatGen) take_return_node_ownership_drops(id flat.NodeId) []types.OwnershipDropEntry {
 	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
-	return g.tc.ownership_drop_entries_at_return_node(fn_name, id)
+	return g.tc.ownership_drop_entries_at_return_node(fn_name, g.cur_fn_source_file, id)
 }
 
 fn (mut g FlatGen) take_transformed_return_ownership_drops(source_id flat.NodeId) []types.OwnershipDropEntry {
@@ -927,7 +969,7 @@ fn (mut g FlatGen) gen_propagation_return_cleanup() {
 
 fn (mut g FlatGen) take_propagation_ownership_drops() []types.OwnershipDropEntry {
 	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
-	entries := g.tc.ownership_drop_entries_at_propagation(fn_name, g.ownership_propagation_index)
+	entries := g.tc.ownership_drop_entries_at_propagation(fn_name, g.cur_fn_source_file, g.ownership_propagation_index)
 	g.ownership_propagation_index++
 	return entries
 }
@@ -936,9 +978,11 @@ fn (mut g FlatGen) take_return_stmt_ownership_drops(node flat.Node, id flat.Node
 	mut entries := []types.OwnershipDropEntry{}
 	if source_id := transformed_return_source_id(node.value) {
 		entries = g.take_transformed_return_ownership_drops(source_id)
-	} else if node.typ.len == 0 {
+	} else if node.value == propagation_return_value {
+		entries = g.take_propagation_ownership_drops()
+	} else if node.typ == 0 {
 		entries = g.take_return_ownership_drops_for_node(id)
-	} else if node.typ[0] !in [`!`, `?`] {
+	} else if !flat.source_type_shape(node.typ).has(.result_type) && !flat.source_type_shape(node.typ).has(.option_type) {
 		entries = []types.OwnershipDropEntry{}
 	} else if return_node_is_direct_optional_forward(node.value)
 		|| node.value == optional_success_return_value
@@ -950,7 +994,15 @@ fn (mut g FlatGen) take_return_stmt_ownership_drops(node flat.Node, id flat.Node
 	if g.pending_return_scope_drops.len == 0 {
 		return entries
 	}
-	mut combined := g.pending_return_scope_drops.clone()
+	// A tail return also carries the drops of the branch scopes it leaves. The checker's
+	// snapshot for a source `return` already lists every live owner, including those
+	// scope locals, so only add the scope drops it does not name, or they are freed twice.
+	mut combined := []types.OwnershipDropEntry{}
+	for pending in g.pending_return_scope_drops {
+		if !entries.any(it.name == pending.name) {
+			combined << pending
+		}
+	}
 	for entry in entries {
 		combined << entry
 	}
@@ -1005,21 +1057,21 @@ fn (g &FlatGen) block_scope_drop_prefix_count(block flat.Node) int {
 
 fn (mut g FlatGen) take_scope_ownership_drops() []types.OwnershipDropEntry {
 	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
-	entries := g.tc.ownership_drop_entries_at_scope_exit(fn_name, g.ownership_scope_index)
+	entries := g.tc.ownership_drop_entries_at_scope_exit(fn_name, g.cur_fn_source_file, g.ownership_scope_index)
 	g.ownership_scope_index++
 	return entries
 }
 
 fn (mut g FlatGen) gen_loop_control_ownership_drops() {
 	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
-	entries := g.tc.ownership_drop_entries_at_loop_control(fn_name, g.ownership_loop_control_index)
+	entries := g.tc.ownership_drop_entries_at_loop_control(fn_name, g.cur_fn_source_file, g.ownership_loop_control_index)
 	g.ownership_loop_control_index++
 	g.gen_ownership_drops(entries)
 }
 
 fn (mut g FlatGen) gen_loop_iteration_ownership_drops() {
 	fn_name := qualify_name_in_module(g.tc.cur_module, g.cur_fn_name)
-	entries := g.tc.ownership_drop_entries_at_loop_iteration(fn_name, g.ownership_loop_iteration_index)
+	entries := g.tc.ownership_drop_entries_at_loop_iteration(fn_name, g.cur_fn_source_file, g.ownership_loop_iteration_index)
 	g.ownership_loop_iteration_index++
 	g.gen_ownership_drops(entries)
 }
@@ -1033,8 +1085,15 @@ fn (mut g FlatGen) gen_ownership_drops(entries []types.OwnershipDropEntry) {
 		typ := g.tc.parse_type(entry.type_name)
 		mut expr := cname
 		mut free_pointer_storage := false
+		mut optional_wrapper := entry.optional_wrapper
 		if local_ct := g.local_storage_c_type(entry.name) {
 			expected_ct := g.tc.c_type(typ)
+			// An option local that was given a plain value (`s = 'x'`) can be recorded
+			// with the value's type; its payload is dropped through the option.
+			if !optional_wrapper && local_ct.starts_with('__v_option_')
+				&& types.unalias_type(typ) !is types.OptionType {
+				optional_wrapper = true
+			}
 			local_depth := cgen_c_type_pointer_depth(local_ct)
 			expected_depth := cgen_c_type_pointer_depth(expected_ct)
 			if local_depth > expected_depth {
@@ -1043,8 +1102,12 @@ fn (mut g FlatGen) gen_ownership_drops(entries []types.OwnershipDropEntry) {
 				}
 				free_pointer_storage = true
 			}
+		} else if g.local_storage_needs_implicit_deref(entry.name) {
+			// Indirect value parameters use the caller's slot. Drop the value
+			// through that slot without releasing the caller's backing storage.
+			expr = '*(${expr})'
 		}
-		if entry.optional_wrapper {
+		if optional_wrapper {
 			g.writeln('if ((${expr}).ok) {')
 			g.indent++
 			g.gen_ownership_drop_value(typ, '(${expr}).value', 0)
@@ -1054,7 +1117,7 @@ fn (mut g FlatGen) gen_ownership_drops(entries []types.OwnershipDropEntry) {
 			g.gen_ownership_drop_value(typ, expr, 0)
 		}
 		if free_pointer_storage {
-			free_fn := if g.pointer_free_needs_aligned_free(g.tc.parse_type('&${entry.type_name}')) {
+			free_fn := if g.pointer_free_needs_aligned_free(g.tc.parse_type(flat.source_type_composition_one(.pointer, entry.type_name))) {
 				'v3_aligned_free'
 			} else {
 				'v_free'
@@ -1064,17 +1127,48 @@ fn (mut g FlatGen) gen_ownership_drops(entries []types.OwnershipDropEntry) {
 	}
 }
 
-fn ownership_drop_expansion_key(typ types.Type) string {
-	return match typ {
-		types.Struct { 'struct:${typ.name}' }
-		types.Interface { 'interface:${typ.name}' }
-		types.SumType { 'sum:${typ.name}' }
-		else { '' }
+// ownership_drop_expansion_key keeps aggregate kinds separate from source spelling IDs.
+fn ownership_drop_expansion_key(typ &types.Type) u64 {
+	kind := match typ {
+		types.Interface { u64(1) }
+		types.Struct { u64(2) }
+		types.SumType { u64(3) }
+		else { return 0 }
 	}
+	return (u64(typ.source_type_id()) << 2) | kind
+}
+
+// Keep the former interface:/struct:/sum: key order when selecting helper representatives.
+fn compare_ownership_drop_expansion_keys(a &u64, b &u64) int {
+	a_kind := *a & 3
+	b_kind := *b & 3
+	if a_kind < b_kind { return -1 }
+	if a_kind > b_kind { return 1 }
+	a_name := flat.source_type_name(u32(*a >> 2))
+	b_name := flat.source_type_name(u32(*b >> 2))
+	return compare_strings(a_name, b_name)
+}
+
+fn compare_ownership_source_type_ids(a &u32, b &u32) int {
+	return compare_strings(flat.source_type_name(*a), flat.source_type_name(*b))
 }
 
 fn (g &FlatGen) ownership_destructor_method_name() string {
 	return if g.tc.autofree_mode { 'free' } else { 'drop' }
+}
+
+// Strict scope cleanup only invokes explicitly declared Drop implementations.
+// Detached spawn results retain their separate conventional drop() policy.
+fn (g &FlatGen) ownership_struct_destructor_method(type_name_id u32) string {
+	if !g.tc.autofree_mode && !g.detached_spawn_drop
+		&& !g.tc.named_type_implements_marker(type_name_id, flat.source_type_id('Drop')) {
+		return ''
+	}
+	method := g.ownership_destructor_method_name()
+	if resolved := g.resolve_qualified_generic_method_name(type_name_id, method) {
+		return resolved
+	}
+	return g.resolve_method_name(type_name_id, method)
 }
 
 // ownership_free_call releases boxed storage with the allocator used to create it.
@@ -1083,22 +1177,30 @@ fn (g &FlatGen) ownership_free_call(ptr string) string {
 	if 'prealloc' in g.compile_defines {
 		return 'v_free(${ptr});'
 	}
-	if g.detached_spawn_drop {
-		return '__v_thread_free(${ptr});'
+	if 'vgc' in g.compile_defines {
+		return 'v_free(${ptr});'
 	}
 	if 'gcboehm' in g.compile_defines {
-		return 'GC_FREE(${ptr});'
+		return 'v_gc_free(${ptr});'
 	}
-	return 'free(${ptr});'
+	return 'v_free(${ptr});'
 }
 
-fn (g &FlatGen) ownership_recursive_drop_helper_name(type_name string) string {
+// ownership_sum_pointer_free_call matches the V allocation of owned pointer variants.
+fn (g &FlatGen) ownership_sum_pointer_free_call(typ &types.Type, ptr string) string {
+	if g.target.os == 'windows' || g.pointer_free_needs_aligned_free(typ) {
+		return 'v3_aligned_free(${ptr});'
+	}
+	return g.ownership_free_call(ptr)
+}
+
+fn (g &FlatGen) ownership_recursive_drop_helper_name(type_name_id u32) string {
 	prefix := if g.detached_spawn_drop {
 		'__v3_detached_ownership_drop_'
 	} else {
 		'__v3_ownership_drop_'
 	}
-	return '${prefix}${g.cname(type_name)}'
+	return '${prefix}${g.cname(flat.source_type_name(type_name_id))}'
 }
 
 // ownership_recursive_drop_helper_types collapses the logical ownership type
@@ -1106,10 +1208,10 @@ fn (g &FlatGen) ownership_recursive_drop_helper_name(type_name string) string {
 // erased from C generic names, so two lifetime instantiations can require the
 // same helper symbol. Prefer the spelling for which the checker has the most
 // complete field information when choosing the helper body.
-fn (g &FlatGen) ownership_recursive_drop_helper_types() map[string]string {
-	mut representatives := map[string]string{}
+fn (g &FlatGen) ownership_recursive_drop_helper_types() map[string]u32 {
+	mut representatives := map[string]u32{}
 	mut keys := g.recursive_drop_helpers.keys()
-	keys.sort()
+	keys.sort_with_compare(compare_ownership_drop_expansion_keys)
 	for key in keys {
 		type_name := g.recursive_drop_helpers[key]
 		helper_name := g.ownership_recursive_drop_helper_name(type_name)
@@ -1128,9 +1230,9 @@ fn (g &FlatGen) ownership_recursive_drop_helper_types() map[string]string {
 
 // ownership_live_drop_value_type_names drops the destructors only dead functions needed.
 // The checker records cleanup sites for every function it saw, markused-removed ones too.
-fn (g &FlatGen) ownership_live_drop_value_type_names() []string {
+fn (g &FlatGen) ownership_live_drop_value_type_names() []u32 {
 	filter := g.has_used_fn_filter()
-	mut names := map[string]bool{}
+	mut names := map[u32]bool{}
 	for fn_name, type_names in g.tc.ownership_drop_value_type_names_by_fn() {
 		// A closure is emitted with its enclosing function, which is the name markused knows.
 		owner := fn_name.all_before('__fn_literal_').all_before('__lambda_')
@@ -1142,7 +1244,7 @@ fn (g &FlatGen) ownership_live_drop_value_type_names() []string {
 		}
 	}
 	mut result := names.keys()
-	result.sort()
+	result.sort_with_compare(compare_ownership_source_type_ids)
 	return result
 }
 
@@ -1151,41 +1253,66 @@ fn (mut g FlatGen) precompute_ownership_recursive_drop_helpers() {
 	$if !ownership ? {
 		return
 	}
-	mut drop_struct_names := map[string]bool{}
+	mut drop_struct_names := map[u32]bool{}
 	for type_name in g.ownership_live_drop_value_type_names() {
-		mut seen := map[string]bool{}
-		g.ownership_collect_drop_struct_names(g.tc.parse_type(type_name), 0, mut drop_struct_names, mut seen)
+		mut seen := map[u32]bool{}
+		g.ownership_collect_drop_struct_names(g.tc.parse_canonical_type_cached(type_name), 0, mut drop_struct_names, mut seen)
+	}
+	// Storage acquisition also introduces synthetic drops after checking, including
+	// in ownership-only mode where the checker records no automatic cleanup sites.
+	// A dense flag per node: the walk visits every node of every function body.
+	mut visited := []bool{len: g.a.nodes.len}
+	for id in g.fn_decl_nodes_by_name.values() {
+		g.ownership_collect_synthetic_drop_types(id, mut drop_struct_names, mut visited)
 	}
 	mut struct_names := drop_struct_names.keys()
-	struct_names.sort()
-	for name in struct_names {
-		parsed := g.tc.parse_type(name)
+	struct_names.sort_with_compare(compare_ownership_source_type_ids)
+	for name_id in struct_names {
+		name := flat.source_type_name(name_id)
+		parsed := g.tc.parse_canonical_type_cached(name_id)
 		// An unmonomorphized generic template (e.g. `Printer[W]`) must not get a
 		// drop helper: only its concrete instantiations (`Printer[cli.Buffer]`)
 		// have emitted C types. `is_generic_struct` only matches the base decl
 		// name, so also reject names whose generic args still hold a placeholder.
-		if name.starts_with('C.') || name in g.tc.unions || g.is_generic_struct(name)
+		if flat.source_type_query(name_id).has(.c_prefix) || name_id in g.tc.unions || g.is_generic_struct(name)
 			|| g.type_contains_generic_placeholder(parsed)
-			|| g.type_name_contains_generic_placeholder(name) || g.skip_builtin_struct(name)
-			|| g.resolve_method_name(name, g.ownership_destructor_method_name()).len > 0 {
+			|| g.type_name_contains_generic_placeholder(name_id) || g.skip_builtin_struct(name)
+			|| g.ownership_struct_destructor_method(name_id).len > 0 {
 			continue
 		}
-		target_key := ownership_drop_expansion_key(types.Type(types.Struct{
-			name: name
-		}))
+		target_key := ownership_drop_expansion_key(parsed)
 		// Use helpers for every reachable aggregate, not only directly recursive
 		// ones. Interface-heavy type graphs (notably v.ast under `-autofree`) can
 		// otherwise expand the same nested aggregate along exponentially many
 		// paths before the recursion-depth guard is reached.
-		g.recursive_drop_helpers[target_key] = name
+		g.recursive_drop_helpers[target_key] = name_id
 	}
 }
 
-fn (g &FlatGen) ownership_collect_drop_struct_names(typ types.Type, depth int, mut names map[string]bool, mut seen map[string]bool) {
+fn (g &FlatGen) ownership_collect_synthetic_drop_types(id flat.NodeId, mut names map[u32]bool, mut visited []bool) {
+	if !g.valid_node_id(id) || int(id) >= visited.len || visited[int(id)] { return }
+	visited[int(id)] = true
+	node := g.a.node(id)
+	if node.kind == .call && node.children_count == 2 && !node.pos.is_valid() {
+		callee := g.a.child_node(node, 0)
+		if callee.kind == .ident && ownership_synthetic_drop_name(callee.value) {
+			arg := g.a.child_node(node, 1)
+			if arg.typ != 0 {
+				mut seen := map[u32]bool{}
+				g.ownership_collect_drop_struct_names(g.tc.parse_canonical_type_cached(arg.typ), 0, mut names, mut seen)
+			}
+		}
+	}
+	for i in 0 .. node.children_count {
+		g.ownership_collect_synthetic_drop_types(g.a.child(node, i), mut names, mut visited)
+	}
+}
+
+fn (g &FlatGen) ownership_collect_drop_struct_names(typ types.Type, depth int, mut names map[u32]bool, mut seen map[u32]bool) {
 	if depth > 64 {
 		return
 	}
-	state_key := typ.name()
+	state_key := typ.source_type_id()
 	if seen[state_key] {
 		return
 	}
@@ -1219,34 +1346,35 @@ fn (g &FlatGen) ownership_collect_drop_struct_names(typ types.Type, depth int, m
 			g.ownership_collect_drop_struct_names(typ.value_type, depth + 1, mut names, mut seen)
 		}
 		types.Struct {
-			if g.resolve_method_name(typ.name, g.ownership_destructor_method_name()).len > 0 {
+			if g.ownership_struct_destructor_method(typ.source_type_id()).len > 0 {
 				return
 			}
-			names[typ.name] = true
-			for field in g.tc.struct_fields_for_type(typ.name) {
-				if g.tc.struct_field_is_shared(typ.name, field.name) {
+			names[typ.source_type_id()] = true
+			for field in g.tc.struct_fields_for_type(typ.source_type_id()) {
+				if g.tc.struct_field_is_shared(typ.source_type_id(), field.name) {
 					continue
 				}
 				g.ownership_collect_drop_struct_names(field.typ, depth + 1, mut names, mut seen)
 			}
 		}
 		types.Interface {
-			mut iface_name := typ.name
-			if iface_name !in g.iface_impls {
-				qualified := g.tc.qualify_name(iface_name)
-				if qualified in g.iface_impls {
-					iface_name = qualified
+			mut iface_name_id := typ.source_type_id()
+			if iface_name_id !in g.iface_impls {
+				qualified_id := g.tc.qualify_type_name(iface_name_id)
+				if qualified_id in g.iface_impls {
+					iface_name_id = qualified_id
 				}
 			}
-			for concrete in g.iface_impls[iface_name] or { []string{} } {
-				g.ownership_collect_drop_struct_names(g.tc.parse_type(concrete), depth + 1, mut names, mut seen)
+			for concrete_id in g.iface_impls[iface_name_id] or { []u32{} } {
+				g.ownership_collect_drop_struct_names(g.tc.parse_type(concrete_id), depth + 1, mut names, mut seen)
 			}
 		}
 		types.SumType {
-			sum_name := g.resolve_sum_name(typ.name)
-			for variant in g.tc.sum_types[sum_name] or { []string{} } {
-				resolved_variant := g.resolve_variant(sum_name, variant)
-				variant_type := select_receive_unalias_type(g.tc.parse_type(resolved_variant))
+			sum_name_id := g.resolve_sum_name(typ.source_type_id())
+			names[sum_name_id] = true
+			for variant_source_id in g.tc.sum_types.type_ids(sum_name_id) or { []u32{} } {
+				resolved_variant := g.resolve_variant(sum_name_id, variant_source_id)
+				variant_type := unalias_type(g.tc.parse_canonical_type_cached(resolved_variant))
 				if variant_type is types.Pointer {
 					g.ownership_collect_drop_struct_names(variant_type.base_type, depth + 1, mut names, mut seen)
 				} else {
@@ -1258,7 +1386,7 @@ fn (g &FlatGen) ownership_collect_drop_struct_names(typ types.Type, depth int, m
 	}
 }
 
-fn (g &FlatGen) ownership_drop_type_reaches_recursive_struct(typ types.Type, target_key string, crossed_dynamic_boundary bool, depth int, mut seen map[string]bool) bool {
+fn (g &FlatGen) ownership_drop_type_reaches_recursive_struct(typ &types.Type, target_key u64, crossed_dynamic_boundary bool, depth int, mut seen map[u64]bool) bool {
 	if depth > 64 {
 		return false
 	}
@@ -1266,8 +1394,8 @@ fn (g &FlatGen) ownership_drop_type_reaches_recursive_struct(typ types.Type, tar
 	if crossed_dynamic_boundary && expansion_key == target_key {
 		return true
 	}
-	dynamic_key := if crossed_dynamic_boundary { '1' } else { '0' }
-	state_key := '${typ.name()}\x01${dynamic_key}'
+	dynamic_key := if crossed_dynamic_boundary { u64(1) } else { u64(0) }
+	state_key := (u64(typ.source_type_id()) << 1) | dynamic_key
 	if seen[state_key] {
 		return false
 	}
@@ -1296,11 +1424,11 @@ fn (g &FlatGen) ownership_drop_type_reaches_recursive_struct(typ types.Type, tar
 				|| g.ownership_drop_type_reaches_recursive_struct(typ.value_type, target_key, true, depth + 1, mut seen)
 		}
 		types.Struct {
-			if g.resolve_method_name(typ.name, g.ownership_destructor_method_name()).len > 0 {
+			if g.ownership_struct_destructor_method(typ.source_type_id()).len > 0 {
 				return false
 			}
-			for field in g.tc.struct_fields_for_type(typ.name) {
-				if g.tc.struct_field_is_shared(typ.name, field.name) {
+			for field in g.tc.struct_fields_for_type(typ.source_type_id()) {
+				if g.tc.struct_field_is_shared(typ.source_type_id(), field.name) {
 					continue
 				}
 				if g.ownership_drop_type_reaches_recursive_struct(field.typ, target_key, crossed_dynamic_boundary, depth + 1, mut seen) {
@@ -1309,24 +1437,24 @@ fn (g &FlatGen) ownership_drop_type_reaches_recursive_struct(typ types.Type, tar
 			}
 		}
 		types.Interface {
-			mut iface_name := typ.name
-			if iface_name !in g.iface_impls {
-				qualified := g.tc.qualify_name(iface_name)
-				if qualified in g.iface_impls {
-					iface_name = qualified
+			mut iface_name_id := typ.source_type_id()
+			if iface_name_id !in g.iface_impls {
+				qualified_id := g.tc.qualify_type_name(iface_name_id)
+				if qualified_id in g.iface_impls {
+					iface_name_id = qualified_id
 				}
 			}
-			for concrete in g.iface_impls[iface_name] or { []string{} } {
-				if g.ownership_drop_type_reaches_recursive_struct(g.tc.parse_type(concrete), target_key, true, depth + 1, mut seen) {
+			for concrete_id in g.iface_impls[iface_name_id] or { []u32{} } {
+				if g.ownership_drop_type_reaches_recursive_struct(g.tc.parse_type(concrete_id), target_key, true, depth + 1, mut seen) {
 					return true
 				}
 			}
 		}
 		types.SumType {
-			sum_name := g.resolve_sum_name(typ.name)
-			for variant in g.tc.sum_types[sum_name] or { []string{} } {
-				resolved_variant := g.resolve_variant(sum_name, variant)
-				variant_type := select_receive_unalias_type(g.tc.parse_type(resolved_variant))
+			sum_name_id := g.resolve_sum_name(typ.source_type_id())
+			for variant_source_id_2 in g.tc.sum_types.type_ids(sum_name_id) or { []u32{} } {
+				resolved_variant := g.resolve_variant(sum_name_id, variant_source_id_2)
+				variant_type := unalias_type(g.tc.parse_type(resolved_variant))
 				if variant_type is types.Pointer {
 					if g.ownership_drop_type_reaches_recursive_struct(variant_type.base_type, target_key, true, depth + 1, mut seen) {
 						return true
@@ -1341,6 +1469,15 @@ fn (g &FlatGen) ownership_drop_type_reaches_recursive_struct(typ types.Type, tar
 	return false
 }
 
+fn (g &FlatGen) ownership_recursive_drop_helper_c_type(type_name_id u32) string {
+	type_name := flat.source_type_name(type_name_id)
+	typ := unalias_type(g.tc.parse_canonical_type_cached(type_name_id))
+	if typ is types.SumType {
+		return g.cname(type_name)
+	}
+	return g.struct_cname(type_name)
+}
+
 fn (mut g FlatGen) gen_ownership_recursive_drop_helper_forward_decls() {
 	if g.recursive_drop_helpers.len == 0 {
 		return
@@ -1348,15 +1485,21 @@ fn (mut g FlatGen) gen_ownership_recursive_drop_helper_forward_decls() {
 	// Recursive drop helpers are emitted before const definitions and their
 	// generated Result/Option cleanup guards reference the process-wide IError
 	// sentinels. Declare those globals before the helper bodies.
-	g.writeln('extern IError builtin__none__;')
-	g.writeln('extern IError builtin__error_sentinel;')
+	// These are the first declarations of the helpers and sentinels, which an
+	// object file defines with internal linkage. Clang requires the attribute
+	// on the first declaration, so give these the linkage of their definitions.
+	g.emit_object_file_internal_linkage(true)
+	linkage_attr := g.object_file_variable_linkage()
+	g.writeln('${linkage_attr}extern IError builtin__none__;')
+	g.writeln('${linkage_attr}extern IError builtin__error_sentinel;')
 	representatives := g.ownership_recursive_drop_helper_types()
 	mut helper_names := representatives.keys()
 	helper_names.sort()
 	for helper_name in helper_names {
 		type_name := representatives[helper_name]
-		g.writeln('static void ${helper_name}(${g.struct_cname(type_name)}* _value);')
+		g.writeln('static void ${helper_name}(${g.ownership_recursive_drop_helper_c_type(type_name)}* _value);')
 	}
+	g.emit_object_file_internal_linkage(false)
 	g.writeln('')
 }
 
@@ -1370,15 +1513,17 @@ fn (mut g FlatGen) gen_ownership_recursive_drop_helpers() {
 	mut helper_names := representatives.keys()
 	helper_names.sort()
 	for helper_name in helper_names {
-		type_name := representatives[helper_name]
-		g.tc.cur_module = g.tc.struct_modules[type_name] or { old_module }
-		g.tc.cur_file = g.tc.struct_files[type_name] or { old_file }
-		g.writeln('static void ${helper_name}(${g.struct_cname(type_name)}* _value) {')
+		type_name_id := representatives[helper_name]
+		// Sums have no struct module entry. Derive their declaration context rather
+		// than inheriting the module left by parallel declaration generation.
+		g.tc.cur_module = g.tc.struct_modules[type_name_id] or {
+			module_from_source_type_name(flat.source_type_syntax(type_name_id).generic_base())
+		}
+		g.tc.cur_file = g.tc.struct_files[type_name_id] or { old_file }
+		g.writeln('static void ${helper_name}(${g.ownership_recursive_drop_helper_c_type(type_name_id)}* _value) {')
 		g.indent++
-		mut expanding := map[string]bool{}
-		g.gen_ownership_drop_value_inner(types.Type(types.Struct{
-			name: type_name
-		}), '*_value', 0, mut expanding)
+		mut expanding := map[u64]bool{}
+		g.gen_ownership_drop_value_inner(g.tc.parse_canonical_type_cached(type_name_id), '*_value', 0, mut expanding)
 		g.indent--
 		g.writeln('}')
 		g.writeln('')
@@ -1387,19 +1532,66 @@ fn (mut g FlatGen) gen_ownership_recursive_drop_helpers() {
 	g.tc.cur_file = old_file
 }
 
+fn (mut g FlatGen) gen_ownership_drop_helper_call(type_name_id u32, expr string) {
+	helper_name := g.ownership_recursive_drop_helper_name(type_name_id)
+	if unalias_type(g.tc.parse_canonical_type_cached(type_name_id)) is types.SumType {
+		// A synthetic drop may name a packed member directly. Preserve its storage
+		// address once without imposing alignment, and propagate helper mutations.
+		idx := g.tmp_count
+		g.tmp_count++
+		tmp := '_drop_sum${idx}'
+		storage := '_drop_sum_storage${idx}'
+		g.writeln('void* ${storage} = (void*)&(${expr});')
+		g.writeln('${g.ownership_recursive_drop_helper_c_type(type_name_id)} ${tmp};')
+		g.writeln('memcpy(&${tmp}, ${storage}, sizeof(${tmp}));')
+		g.writeln('${helper_name}(&${tmp});')
+		g.writeln('memcpy(${storage}, &${tmp}, sizeof(${tmp}));')
+		return
+	}
+	g.writeln('${helper_name}(&(${expr}));')
+}
+
 fn (mut g FlatGen) gen_ownership_drop_value(typ types.Type, expr string, depth int) {
-	mut expanding := map[string]bool{}
+	// Sum cleanup switches are shared across storage-acquisition branches.
+	if typ is types.SumType {
+		if type_name := g.recursive_drop_helpers[ownership_drop_expansion_key(typ)] {
+			g.gen_ownership_drop_helper_call(type_name, expr)
+			return
+		}
+	}
+	mut expanding := map[u64]bool{}
 	g.gen_ownership_drop_value_inner(typ, expr, depth, mut expanding)
 }
 
 fn (mut g FlatGen) ownership_drop_value_to_string(typ types.Type, expr string) string {
+	return g.ownership_drop_value_string(typ, expr, false)
+}
+
+fn ownership_map_key_freed_by_runtime(typ &types.Type) bool {
+	clean := unalias_type(typ)
+	if clean is types.String {
+		return true
+	}
+	if clean is types.ArrayFixed {
+		return ownership_map_key_freed_by_runtime(clean.elem_type)
+	}
+	return false
+}
+
+fn (mut g FlatGen) ownership_drop_value_string(typ types.Type, expr string, inline_root bool) string {
 	orig := g.sb
 	orig_line_start := g.line_start
 	orig_indent := g.indent
 	g.sb = strings.new_builder(128)
 	g.line_start = true
 	g.indent = 1
-	g.gen_ownership_drop_value(typ, expr, 0)
+	if inline_root {
+		// A helper body must expand its root instead of calling itself.
+		mut expanding := map[u64]bool{}
+		g.gen_ownership_drop_value_inner(typ, expr, 0, mut expanding)
+	} else {
+		g.gen_ownership_drop_value(typ, expr, 0)
+	}
 	result := g.sb.str()
 	g.sb = orig
 	g.line_start = orig_line_start
@@ -1407,24 +1599,22 @@ fn (mut g FlatGen) ownership_drop_value_to_string(typ types.Type, expr string) s
 	return result
 }
 
-fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, depth int, mut expanding map[string]bool) {
+fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, depth int, mut expanding map[u64]bool) {
 	if depth > 64 || expr.len == 0 {
 		return
 	}
 	expansion_key := ownership_drop_expansion_key(typ)
-	if depth > 0 && typ is types.Struct {
-		if type_name := g.recursive_drop_helpers[expansion_key] {
-			helper_name := g.ownership_recursive_drop_helper_name(type_name)
-			g.writeln('${helper_name}(&(${expr}));')
+	if depth > 0 && (typ is types.Struct || typ is types.SumType) {
+		if type_name_source_id := g.recursive_drop_helpers[expansion_key] {
+			g.gen_ownership_drop_helper_call(type_name_source_id, expr)
 			return
 		}
 	}
-	if expansion_key.len > 0 {
+	if expansion_key != 0 {
 		if expanding[expansion_key] {
-			if typ is types.Struct {
-				if type_name := g.recursive_drop_helpers[expansion_key] {
-					helper_name := g.ownership_recursive_drop_helper_name(type_name)
-					g.writeln('${helper_name}(&(${expr}));')
+			if typ is types.Struct || typ is types.SumType {
+				if type_name_source_id := g.recursive_drop_helpers[expansion_key] {
+					g.gen_ownership_drop_helper_call(type_name_source_id, expr)
 				}
 			}
 			return
@@ -1432,7 +1622,7 @@ fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, d
 		expanding[expansion_key] = true
 	}
 	defer {
-		if expansion_key.len > 0 {
+		if expansion_key != 0 {
 			expanding.delete(expansion_key)
 		}
 	}
@@ -1474,7 +1664,7 @@ fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, d
 		}
 		types.FnType {
 			if g.detached_spawn_drop {
-				g.writeln('${g.cname('closure.closure_try_destroy')}((void*)(${expr}));')
+				g.writeln('${g.closure_runtime_fn_c_name('closure_try_destroy')}((void*)(${expr}));')
 			}
 		}
 		types.Array {
@@ -1507,20 +1697,22 @@ fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, d
 		}
 		types.Map {
 			key_values := '(${expr}).data->key_values'
-			if g.ownership_type_requires_destruction(typ.key_type, depth + 1)
-				|| g.ownership_type_requires_destruction(typ.value_type, depth + 1) {
+			// map__free releases string keys through its callback, including nested fixed arrays.
+			key_needs_drop := g.ownership_type_requires_destruction(typ.key_type, depth + 1)
+				&& !ownership_map_key_freed_by_runtime(typ.key_type)
+			value_needs_drop := g.ownership_type_requires_destruction(typ.value_type, depth + 1)
+			if key_needs_drop || value_needs_drop {
 				idx := g.tmp_count
 				g.tmp_count++
 				g.writeln('for (int _drop_i${idx} = 0; _drop_i${idx} < ${key_values}.len; _drop_i${idx}++) {')
 				g.indent++
 				g.writeln('if (${key_values}.all_deleted && ${key_values}.all_deleted[_drop_i${idx}]) continue;')
-				if g.ownership_type_requires_destruction(typ.key_type, depth + 1)
-					&& typ.key_type !is types.String {
+				if key_needs_drop {
 					key_ct := g.map_key_temp_c_type(typ.key_type)
 					key_slot := '${key_values}.keys + _drop_i${idx} * ${key_values}.key_bytes'
 					g.gen_ownership_drop_value_inner(typ.key_type, '*(${key_ct}*)(${key_slot})', depth + 1, mut expanding)
 				}
-				if g.ownership_type_requires_destruction(typ.value_type, depth + 1) {
+				if value_needs_drop {
 					value_ct := g.value_c_type(typ.value_type)
 					value_slot := '${key_values}.values + _drop_i${idx} * ${key_values}.value_bytes'
 					g.gen_ownership_drop_value_inner(typ.value_type, '*(${value_ct}*)(${value_slot})', depth + 1, mut expanding)
@@ -1531,21 +1723,20 @@ fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, d
 			g.writeln('map__free(&(${expr}));')
 		}
 		types.Struct {
-			thread_name := trimmed_space(typ.name)
-			if g.detached_spawn_drop && (thread_name == 'thread'
-				|| thread_name.ends_with('.thread') || thread_name.starts_with('thread ')) {
+			thread_name := flat.source_type_syntax(typ.source_type_id()).trimmed()
+			if g.detached_spawn_drop && (thread_name == flat.source_type_id('thread')
+				|| flat.source_type_query(thread_name).has(.thread_suffix) || flat.source_type_shape(thread_name).has(.thread_type)) {
 				g.writeln(g.detached_spawn_result_cleanup(typ, expr, depth))
 				return
 			}
-			method_name := g.ownership_destructor_method_name()
-			method := g.resolve_method_name(typ.name, method_name)
+			method := g.ownership_struct_destructor_method(typ.source_type_id())
 			if method.len > 0 {
 				drop_cname := if g.tc.autofree_mode {
-					decl_module := g.tc.struct_module_for_type(typ.name)
+					decl_module := g.tc.struct_module_for_type(typ.source_type_id())
 					method_module := if decl_module.len > 0 {
 						decl_module
-					} else if typ.name.contains('.') {
-						typ.name.all_before_last('.')
+					} else if flat.source_type_shape(typ.source_type_id()).has(.dotted) {
+						flat.source_type_name(flat.source_type_syntax(typ.source_type_id()).qualifier())
 					} else {
 						g.tc.cur_module
 					}
@@ -1562,43 +1753,57 @@ fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, d
 				g.writeln('${drop_cname}(${drop_arg});')
 				return
 			}
-			for field in g.tc.struct_fields_for_type(typ.name) {
-				if g.tc.struct_field_is_shared(typ.name, field.name) {
+			packed := g.struct_decl_pack_for_name(typ.source_type_id()).len > 0
+			for field in g.tc.struct_fields_for_type(typ.source_type_id()) {
+				if g.tc.struct_field_is_shared(typ.source_type_id(), field.name) {
 					continue
 				}
 				if g.ownership_type_requires_destruction(field.typ, depth + 1) {
-					g.gen_ownership_drop_value_inner(field.typ, '(${expr}).${g.cname(field.name)}', depth + 1, mut expanding)
+					field_expr := '(${expr}).${g.cname(field.name)}'
+					if packed {
+						// Typed cleanup helpers require the field's natural alignment.
+						idx := g.tmp_count
+						g.tmp_count++
+						tmp := '_drop_packed${idx}'
+						g.writeln('${g.value_c_type(field.typ)} ${tmp};')
+						g.writeln('memcpy(&${tmp}, &(${field_expr}), sizeof(${tmp}));')
+						g.gen_ownership_drop_value_inner(field.typ, tmp, depth + 1, mut expanding)
+						g.writeln('memcpy(&(${field_expr}), &${tmp}, sizeof(${tmp}));')
+					} else {
+						g.gen_ownership_drop_value_inner(field.typ, field_expr, depth + 1, mut expanding)
+					}
 				}
 			}
 		}
 		types.Interface {
-			if g.is_ierror_type_name(typ.name) {
+			if g.is_ierror_type_name(typ.source_type_id()) {
 				g.gen_ownership_drop_result_error(expr, depth + 1, mut expanding)
 				return
 			}
-			mut iface_name := typ.name
-			if iface_name !in g.iface_impls {
-				qualified := g.tc.qualify_name(iface_name)
-				if qualified in g.iface_impls {
-					iface_name = qualified
+			mut iface_name_id := typ.source_type_id()
+			if iface_name_id !in g.iface_impls {
+				qualified_id := g.tc.qualify_type_name(iface_name_id)
+				if qualified_id in g.iface_impls {
+					iface_name_id = qualified_id
 				}
 			}
 			object := '((${expr})._object)'
 			g.writeln('if ((${expr})._object_is_boxed && ${object} != NULL) {')
 			g.indent++
 			g.writeln('switch ((${expr})._typ) {')
-			for concrete in g.iface_impls[iface_name] or { []string{} } {
-				id := g.iface_type_id(iface_name, concrete)
-				concrete_type := g.tc.parse_type(concrete)
+			for concrete_id in g.iface_impls[iface_name_id] or { []u32{} } {
+				id := g.iface_type_id(iface_name_id, concrete_id)
+				concrete_type := g.tc.parse_type(concrete_id)
 				if id == 0 || !g.ownership_type_requires_destruction(concrete_type, depth + 1) {
 					continue
 				}
 				concrete_ct := g.value_c_type(concrete_type)
-				g.writeln('case ${id}:')
+				g.writeln('case ${id}: {')
 				g.indent++
 				g.gen_ownership_drop_value_inner(concrete_type, '*((${concrete_ct}*)${object})', depth + 1, mut expanding)
 				g.writeln('break;')
 				g.indent--
+				g.writeln('}')
 			}
 			g.writeln('default: break;')
 			g.writeln('}')
@@ -1609,39 +1814,36 @@ fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, d
 			g.writeln('}')
 		}
 		types.SumType {
-			sum_name := g.resolve_sum_name(typ.name)
-			variants := g.tc.sum_types[sum_name] or { []string{} }
+			sum_name_id := g.resolve_sum_name(typ.source_type_id())
+			variants := g.tc.sum_types.type_ids(sum_name_id) or { []u32{} }
 			g.writeln('switch ((${expr}).typ) {')
 			for variant in variants {
-				resolved_variant := g.resolve_variant(sum_name, variant)
-				variant_type := g.tc.parse_type(resolved_variant)
-				idx := g.sum_type_index(sum_name, resolved_variant)
-				g.writeln('case ${idx}:')
+				resolved_variant := g.resolve_variant(sum_name_id, variant)
+				variant_type := g.tc.parse_canonical_type_cached(resolved_variant)
+				idx := g.sum_type_index(sum_name_id, resolved_variant)
+				g.writeln('case ${idx}: {')
 				g.indent++
-				clean_variant_type := select_receive_unalias_type(variant_type)
+				clean_variant_type := unalias_type(variant_type)
 				if clean_variant_type is types.Pointer {
-					field := g.sum_field_name(resolved_variant)
-					payload := '((${expr}).${field})'
+					field := sum_field_name(flat.source_type_name(resolved_variant))
+					payload := g.sum_pointer_payload_expr(variant_type, '((${expr}).${field})')
 					g.writeln('if ((${expr})._pointer_variant_is_owned && ${payload} != NULL) {')
 					g.indent++
 					g.gen_ownership_drop_value_inner(clean_variant_type.base_type, '*${payload}', depth + 1, mut expanding)
-					g.writeln(g.ownership_free_call(payload))
+					g.writeln(g.ownership_sum_pointer_free_call(clean_variant_type, payload))
 					g.indent--
 					g.writeln('}')
 					g.writeln('break;')
 					g.indent--
+					g.writeln('}')
 					continue
 				}
-				field := g.sum_field_name(resolved_variant)
+				field := sum_field_name(flat.source_type_name(resolved_variant))
 				payload := '((${expr}).${field})'
-				g.writeln('if (${payload} != NULL) {')
-				g.indent++
-				g.gen_ownership_drop_value_inner(variant_type, '*${payload}', depth + 1, mut expanding)
-				g.writeln(g.ownership_free_call(payload))
-				g.indent--
-				g.writeln('}')
+				g.gen_ownership_drop_value_inner(variant_type, payload, depth + 1, mut expanding)
 				g.writeln('break;')
 				g.indent--
+				g.writeln('}')
 			}
 			g.writeln('default: break;')
 			g.writeln('}')
@@ -1653,7 +1855,7 @@ fn (mut g FlatGen) gen_ownership_drop_value_inner(typ types.Type, expr string, d
 // gen_ownership_drop_result_error destroys the owned IError stored by a failed result.
 // Owned concrete objects are released. Borrowed pointer-backed
 // interfaces and the process-wide none and error-sentinel objects remain untouched.
-fn (mut g FlatGen) gen_ownership_drop_result_error(expr string, depth int, mut expanding map[string]bool) {
+fn (mut g FlatGen) gen_ownership_drop_result_error(expr string, depth int, mut expanding map[u64]bool) {
 	object := '((${expr})._object)'
 	// Drop helpers are emitted before global definitions. Local extern
 	// declarations keep the two process-wide sentinel comparisons valid there.
@@ -1662,20 +1864,20 @@ fn (mut g FlatGen) gen_ownership_drop_result_error(expr string, depth int, mut e
 	g.writeln('if ((${expr})._object_is_boxed && ${object} != NULL && ${object} != builtin__none__._object && ${object} != builtin__error_sentinel._object) {')
 	g.indent++
 	g.writeln('switch ((${expr})._typ) {')
-	mut iface_name := 'IError'
-	if iface_name !in g.iface_impls && 'builtin.IError' in g.iface_impls {
-		iface_name = 'builtin.IError'
+	mut iface_name_id := cgen_ierror_type_name_id
+	if iface_name_id !in g.iface_impls && cgen_builtin_ierror_type_name_id in g.iface_impls {
+		iface_name_id = cgen_builtin_ierror_type_name_id
 	}
-	for concrete in g.iface_impls[iface_name] or { []string{} } {
-		id := g.iface_type_id(iface_name, concrete)
-		concrete_type := g.tc.parse_type(concrete)
+	for concrete_id in g.iface_impls[iface_name_id] or { []u32{} } {
+		id := g.iface_type_id(iface_name_id, concrete_id)
+		concrete_type := g.tc.parse_type(concrete_id)
 		if id == 0 || !g.ownership_type_requires_destruction(concrete_type, depth + 1) {
 			continue
 		}
 		concrete_ct := g.value_c_type(concrete_type)
-		g.writeln('case ${id}:')
+		g.writeln('case ${id}: {')
 		g.indent++
-		if concrete in ['MessageError', 'builtin.MessageError'] {
+		if concrete_id in [cgen_message_error_source_type, cgen_builtin_message_error_source_type] {
 			// MessageError is introduced by generated result/error lowering and can be
 			// absent from markused's source-level call graph in tiny programs.
 			g.writeln('string__free(&(((${concrete_ct}*)${object})->msg));')
@@ -1684,6 +1886,7 @@ fn (mut g FlatGen) gen_ownership_drop_result_error(expr string, depth int, mut e
 		}
 		g.writeln('break;')
 		g.indent--
+		g.writeln('}')
 	}
 	g.writeln('default: break;')
 	g.writeln('}')
@@ -1710,29 +1913,30 @@ fn (mut g FlatGen) gen_ownership_clone_ierror(id flat.NodeId) {
 	g.writeln('if (${object} != NULL && ${object} != builtin__none__._object && ${object} != builtin__error_sentinel._object) {')
 	g.indent++
 	g.writeln('switch (${source}._typ) {')
-	mut iface_name := 'IError'
-	if iface_name !in g.iface_impls && 'builtin.IError' in g.iface_impls {
-		iface_name = 'builtin.IError'
+	mut iface_name_id := cgen_ierror_type_name_id
+	if iface_name_id !in g.iface_impls && cgen_builtin_ierror_type_name_id in g.iface_impls {
+		iface_name_id = cgen_builtin_ierror_type_name_id
 	}
-	for concrete in g.iface_impls[iface_name] or { []string{} } {
-		type_id := g.iface_type_id(iface_name, concrete)
+	for concrete_id in g.iface_impls[iface_name_id] or { []u32{} } {
+		type_id := g.iface_type_id(iface_name_id, concrete_id)
 		if type_id == 0 {
 			continue
 		}
-		concrete_type := g.tc.parse_type(concrete)
+		concrete_type := g.tc.parse_type(concrete_id)
 		concrete_ct := g.value_c_type(concrete_type)
 		g.writeln('case ${type_id}: {')
 		g.indent++
-		if concrete in ['MessageError', 'builtin.MessageError'] {
+		if concrete_id in [cgen_message_error_source_type, cgen_builtin_message_error_source_type] {
 			value := '_clone_ierror_value${tmp}'
 			g.writeln('${concrete_ct} ${value} = *((${concrete_ct}*)${object});')
 			g.writeln('${value}.msg = string__clone(${value}.msg);')
 			g.writeln('${result}._object = memdup(&${value}, sizeof(${concrete_ct}));')
 			g.writeln('${result}._object_is_boxed = true;')
 		} else {
-			clone_method := g.resolve_method_name(concrete, 'clone')
+			clone_method := g.resolve_method_name(concrete_id, 'clone')
+			pointer_type := types.Type(types.Pointer{ base_type: concrete_type })
 			has_compatible_clone := g.tc.ownership_type_has_clone_method(concrete_type)
-				|| g.tc.ownership_type_has_clone_method(types.Pointer{ base_type: concrete_type })
+				|| g.tc.ownership_type_has_clone_method(pointer_type)
 			if clone_method.len > 0 && has_compatible_clone {
 				params := g.tc.fn_param_types[clone_method] or { []types.Type{} }
 				receiver := if params.len > 0 && params[0] is types.Pointer {
@@ -1740,7 +1944,7 @@ fn (mut g FlatGen) gen_ownership_clone_ierror(id flat.NodeId) {
 				} else {
 					'*((${concrete_ct}*)${object})'
 				}
-				return_type := types.unalias_type(g.tc.fn_ret_types[clone_method] or { concrete_type })
+				return_type := types.unalias_type(g.tc.fn_ret_types[clone_method] or { *concrete_type })
 				if return_type is types.Pointer {
 					g.write('${result}._object = ')
 					g.gen_ownership_ierror_clone_method_call(clone_method, receiver, params)
@@ -1756,7 +1960,7 @@ fn (mut g FlatGen) gen_ownership_clone_ierror(id flat.NodeId) {
 					g.writeln('${result}._object_is_boxed = true;')
 				}
 			} else if g.ownership_type_requires_destruction(concrete_type, 0) {
-				message := 'cannot retain borrowed Result error: `${concrete}` requires ownership destruction but has no compatible `clone()` method'
+				message := 'cannot retain borrowed Result error: `${flat.source_type_name(concrete_id)}` requires ownership destruction but has no compatible `clone()` method'
 				g.writeln('v_panic(${g.interface_str_lit(message)});')
 			} else {
 				g.writeln('${result}._object = memdup(${object}, sizeof(${concrete_ct}));')
@@ -1786,7 +1990,8 @@ fn (mut g FlatGen) gen_ownership_ierror_clone_method_call(method string, receive
 		g.write(', ')
 		if is_variadic && i == params.len - 1 && param is types.Array {
 			c_elem := g.tc.c_type(param.elem_type)
-			g.write('new_array_from_c_array(0, 0, sizeof(${c_elem}), (${c_elem}[]){0})')
+			source := g.cpp_copy_source('(${c_elem}[]){0}')
+			g.write('new_array_from_c_array(0, 0, sizeof(${c_elem}), ${source})')
 		} else {
 			clean_param := types.unalias_type(param)
 			if clean_param is types.Pointer {
@@ -1799,7 +2004,7 @@ fn (mut g FlatGen) gen_ownership_ierror_clone_method_call(method string, receive
 	g.write(')')
 }
 
-fn (g &FlatGen) ownership_type_requires_destruction(typ types.Type, depth int) bool {
+fn (g &FlatGen) ownership_type_requires_destruction(typ &types.Type, depth int) bool {
 	if depth > 64 {
 		return false
 	}
@@ -1821,15 +2026,15 @@ fn (g &FlatGen) ownership_type_requires_destruction(typ types.Type, depth int) b
 			return g.detached_spawn_drop
 		}
 		types.Struct {
-			thread_name := trimmed_space(typ.name)
-			if g.detached_spawn_drop && (thread_name == 'thread'
-				|| thread_name.ends_with('.thread') || thread_name.starts_with('thread ')) {
+			thread_name := flat.source_type_syntax(typ.source_type_id()).trimmed()
+			if g.detached_spawn_drop && (thread_name == flat.source_type_id('thread')
+				|| flat.source_type_query(thread_name).has(.thread_suffix) || flat.source_type_shape(thread_name).has(.thread_type)) {
 				return true
 			}
-			if g.resolve_method_name(typ.name, g.ownership_destructor_method_name()).len > 0 {
+			if g.ownership_struct_destructor_method(typ.source_type_id()).len > 0 {
 				return true
 			}
-			for field in g.tc.struct_fields_for_type(typ.name) {
+			for field in g.tc.struct_fields_for_type(typ.source_type_id()) {
 				if g.ownership_type_requires_destruction(field.typ, depth + 1) {
 					return true
 				}
@@ -1841,7 +2046,7 @@ fn (g &FlatGen) ownership_type_requires_destruction(typ types.Type, depth int) b
 	return false
 }
 
-fn (g &FlatGen) ownership_type_needs_drop(typ types.Type, depth int) bool {
+fn (g &FlatGen) ownership_type_needs_drop(typ &types.Type, depth int) bool {
 	if depth > 64 {
 		return false
 	}
@@ -1866,17 +2071,19 @@ fn (g &FlatGen) ownership_type_needs_drop(typ types.Type, depth int) bool {
 				|| g.ownership_type_needs_drop(typ.value_type, depth + 1)
 		}
 		types.SumType {
-			for variant in g.tc.sum_types[g.resolve_sum_name(typ.name)] or { []string{} } {
-				if g.ownership_type_needs_drop(g.tc.parse_type(variant), depth + 1) {
+			for variant_source_id_3 in g.tc.sum_types.type_ids(g.resolve_sum_name(typ.source_type_id())) or { []u32{} } {
+				variant_source_id_4 := variant_source_id_3
+
+				if g.ownership_type_needs_drop(g.tc.parse_type(variant_source_id_4), depth + 1) {
 					return true
 				}
 			}
 		}
 		types.Struct {
-			if g.resolve_method_name(typ.name, g.ownership_destructor_method_name()).len > 0 {
+			if g.ownership_struct_destructor_method(typ.source_type_id()).len > 0 {
 				return true
 			}
-			for field in g.tc.struct_fields_for_type(typ.name) {
+			for field in g.tc.struct_fields_for_type(typ.source_type_id()) {
 				if g.ownership_type_needs_drop(field.typ, depth + 1) {
 					return true
 				}
@@ -1917,7 +2124,7 @@ fn (mut g FlatGen) gen_lock_body_stmt(node flat.Node) {
 }
 
 fn (g &FlatGen) lock_expr_result_type(node flat.Node) types.Type {
-	if node.typ.len > 0 {
+	if node.typ != 0 {
 		typ := g.parse_node_type(&node)
 		if typ !is types.Unknown && typ !is types.Void {
 			return typ
@@ -1935,14 +2142,14 @@ fn (g &FlatGen) lock_expr_result_type(node flat.Node) types.Type {
 		last_id := g.a.child(&body, body.children_count - 1)
 		last := g.a.nodes[int(last_id)]
 		if last.kind == .expr_stmt && last.children_count > 0 {
-			return g.usable_expr_type(g.a.child(&last, 0))
+			return *g.usable_expr_type(g.a.child(&last, 0))
 		}
-		return g.usable_expr_type(last_id)
+		return *g.usable_expr_type(last_id)
 	}
 	if body.kind == .expr_stmt && body.children_count > 0 {
-		return g.usable_expr_type(g.a.child(&body, 0))
+		return *g.usable_expr_type(g.a.child(&body, 0))
 	}
-	return g.usable_expr_type(body_id)
+	return *g.usable_expr_type(body_id)
 }
 
 fn (mut g FlatGen) gen_lock_expr_result_assign(tmp string, result_type types.Type, id flat.NodeId) {
@@ -1956,9 +2163,7 @@ fn (mut g FlatGen) gen_lock_expr_result_assign(tmp string, result_type types.Typ
 		}
 	}
 	if node.kind == .expr_stmt && node.children_count > 0 {
-		g.write('${tmp} = ')
-		g.gen_expr_with_expected_type(g.a.child(&node, 0), result_type)
-		g.writeln(';')
+		g.gen_lock_expr_result_value_assign(tmp, result_type, g.a.child(&node, 0))
 		return
 	}
 	if node.kind == .block {
@@ -1973,12 +2178,21 @@ fn (mut g FlatGen) gen_lock_expr_result_assign(tmp string, result_type types.Typ
 		return
 	}
 	if g.is_expr_kind(node.kind) {
-		g.write('${tmp} = ')
-		g.gen_expr_with_expected_type(id, result_type)
-		g.writeln(';')
+		g.gen_lock_expr_result_value_assign(tmp, result_type, id)
 		return
 	}
 	g.gen_node(id)
+}
+
+fn (mut g FlatGen) gen_lock_expr_result_value_assign(tmp string, result_type types.Type, value_id flat.NodeId) {
+	if fixed := array_fixed_type(result_type) {
+		// C arrays are not assignable; the result is a wrapper struct (see gen_lock_expr).
+		g.gen_fixed_array_copy_from_node('${tmp}.ret_arr', value_id, fixed)
+		return
+	}
+	g.write('${tmp} = ')
+	g.gen_expr_with_expected_type(value_id, result_type)
+	g.writeln(';')
 }
 
 fn (mut g FlatGen) gen_lock_expr_multi_return_assign(tmp string, result_type types.MultiReturn, _id flat.NodeId, node flat.Node) bool {
@@ -2095,8 +2309,17 @@ fn (mut g FlatGen) gen_lock_expr(id flat.NodeId, node flat.Node) {
 		g.write('0;})')
 		return
 	}
-	ct := g.value_c_type(result_type)
+	// A fixed array is returned in a one-field struct, as an `if` expression does: a C
+	// array can neither be assigned nor be the value of a statement expression (it would
+	// decay to the address of the block-scoped temporary).
+	fixed := array_fixed_type(result_type)
+	ct := if fixed_type := fixed {
+		'struct { ${g.fixed_array_c_type(fixed_type)} ret_arr; }'
+	} else {
+		g.value_c_type(result_type)
+	}
 	tmp := g.tmp_name()
+	result_expr := if fixed != none { '${tmp};}).ret_arr' } else { '${tmp};})' }
 	g.write('({ ${ct} ${tmp};')
 	active := g.gen_lock_enter(int(id), node) or {
 		if node.children_count > 0 {
@@ -2105,7 +2328,7 @@ fn (mut g FlatGen) gen_lock_expr(id flat.NodeId, node flat.Node) {
 				g.gen_lock_expr_result_assign(tmp, result_type, body_id)
 			}
 		}
-		g.write('${tmp};})')
+		g.write(result_expr)
 		return
 	}
 	g.active_locks << active
@@ -2132,7 +2355,7 @@ fn (mut g FlatGen) gen_lock_expr(id flat.NodeId, node flat.Node) {
 	}
 	g.active_locks.delete_last()
 	g.gen_lock_leave(active)
-	g.write('${tmp};})')
+	g.write(result_expr)
 }
 
 struct FlatSelectCase {
@@ -2148,10 +2371,10 @@ struct FlatSelectCase {
 fn (g &FlatGen) select_channel_elem_type(channel_id flat.NodeId, value_id flat.NodeId) types.Type {
 	channel_type := concrete_receiver_type(g.usable_expr_type(channel_id))
 	if channel_type is types.Channel {
-		return channel_type.elem_type
+		return *channel_type.elem_type
 	}
 	if int(value_id) >= 0 {
-		return g.usable_expr_type(value_id)
+		return *g.usable_expr_type(value_id)
 	}
 	return types.Unknown{}
 }
@@ -2237,6 +2460,8 @@ fn (mut g FlatGen) gen_select(id flat.NodeId, node flat.Node, is_expr bool) {
 				g.gen_expr_with_expected_type(select_case.value_id, elem_type)
 				g.writeln(';')
 			}
+		} else if array_fixed_type(elem_type) != none {
+			g.writeln('${ct} ${tmp} = {0};')
 		} else {
 			g.writeln('${ct} ${tmp} = (${ct}){0};')
 		}
@@ -2256,7 +2481,7 @@ fn (mut g FlatGen) gen_select(id flat.NodeId, node flat.Node, is_expr bool) {
 			g.writeln('Array ${directions} = array_new(sizeof(int), 0, 0);')
 			g.writeln('Array ${objects} = array_new(sizeof(void*), 0, 0);')
 		} else {
-			g.write('Array ${channels} = new_array_from_c_array(${cases.len}, ${cases.len}, sizeof(sync__Channel*), (sync__Channel*[]){')
+			g.write('Array ${channels} = new_array_from_c_array(${cases.len}, ${cases.len}, sizeof(sync__Channel*), ${g.cpp_copy_source_prefix()}(sync__Channel*[]){')
 			for i, select_case in cases {
 				if i > 0 {
 					g.write(', ')
@@ -2265,23 +2490,23 @@ fn (mut g FlatGen) gen_select(id flat.NodeId, node flat.Node, is_expr bool) {
 				g.gen_channel_try_receiver(select_case.channel_id)
 				g.write(')')
 			}
-			g.writeln('});')
-			g.write('Array ${directions} = new_array_from_c_array(${cases.len}, ${cases.len}, sizeof(int), (int[]){')
+			g.writeln('}${g.cpp_copy_source_suffix()});')
+			g.write('Array ${directions} = new_array_from_c_array(${cases.len}, ${cases.len}, sizeof(int), ${g.cpp_copy_source_prefix()}(int[]){')
 			for i, select_case in cases {
 				if i > 0 {
 					g.write(', ')
 				}
 				g.write(if select_case.is_push { '1' } else { '0' })
 			}
-			g.writeln('});')
-			g.write('Array ${objects} = new_array_from_c_array(${cases.len}, ${cases.len}, sizeof(void*), (void*[]){')
+			g.writeln('}${g.cpp_copy_source_suffix()});')
+			g.write('Array ${objects} = new_array_from_c_array(${cases.len}, ${cases.len}, sizeof(void*), ${g.cpp_copy_source_prefix()}(void*[]){')
 			for i, tmp in temps {
 				if i > 0 {
 					g.write(', ')
 				}
 				g.write('(void*)&${tmp}')
 			}
-			g.writeln('});')
+			g.writeln('}${g.cpp_copy_source_suffix()});')
 		}
 		select_fn := if is_expr { 'sync__channel_select' } else { 'sync__channel_select_lang' }
 		g.write('int ${select_result} = ${select_fn}(&${channels}, ${directions}, &${objects}, ')
@@ -2329,7 +2554,7 @@ fn (mut g FlatGen) gen_select(id flat.NodeId, node flat.Node, is_expr bool) {
 						g.writeln(' = ${temps[i]};')
 					}
 					if lhs.kind == .ident {
-						owner := g.tc.cur_scope.insert_with_owner(lhs.value, elem_types[i])
+						owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, elem_types[i])
 						g.track_local_pointer_storage_decl(lhs, owner, elem_types[i], ct)
 					}
 				} else {
@@ -2396,8 +2621,8 @@ fn (mut g FlatGen) gen_select(id flat.NodeId, node flat.Node, is_expr bool) {
 }
 
 fn (mut g FlatGen) gen_select_receive_value(expr string, actual types.Type, expected types.Type) {
-	expected_base := select_receive_unalias_type(expected)
-	actual_base := select_receive_unalias_type(actual)
+	expected_base := unalias_type(expected)
+	actual_base := unalias_type(actual)
 	if expected_base is types.OptionType || expected_base is types.ResultType {
 		if actual_base is types.OptionType || actual_base is types.ResultType {
 			expected_payload := if expected_base is types.OptionType {
@@ -2459,27 +2684,20 @@ fn (mut g FlatGen) gen_select_receive_value(expr string, actual types.Type, expe
 	g.write(expr)
 }
 
-fn select_receive_unalias_type(typ types.Type) types.Type {
-	if typ is types.Alias {
-		return select_receive_unalias_type(typ.base_type)
-	}
-	return typ
-}
-
 fn (mut g FlatGen) gen_select_receive_array_value(expr string, actual types.Type, expected types.Type) bool {
 	if expected !is types.Array {
 		return false
 	}
 	expected_array := expected as types.Array
-	expected_elem := select_receive_unalias_type(expected_array.elem_type)
+	expected_elem := unalias_type(expected_array.elem_type)
 	mut actual_elem := types.Type(types.void_)
 	mut source := ''
 	mut source_len := ''
 	mut source_value := ''
 	mut free_source := false
 	if actual is types.Array {
-		actual_elem = select_receive_unalias_type(actual.elem_type)
-		if actual_elem.name() == expected_elem.name() {
+		actual_elem = unalias_type(actual.elem_type)
+		if actual_elem.source_type_id() == expected_elem.source_type_id() {
 			return false
 		}
 		source = g.tmp_name()
@@ -2488,7 +2706,7 @@ fn (mut g FlatGen) gen_select_receive_array_value(expr string, actual types.Type
 		source_value = '*(${actual_elem_ct}*)array_get(${source}, '
 		free_source = true
 	} else if actual is types.ArrayFixed {
-		actual_elem = select_receive_unalias_type(actual.elem_type)
+		actual_elem = unalias_type(actual.elem_type)
 		source_len = g.fixed_array_len_value(actual)
 		source_value = '${expr}['
 	} else {
@@ -2523,11 +2741,11 @@ fn (mut g FlatGen) gen_select_receive_map_value(expr string, actual types.Type, 
 	}
 	actual_map := actual as types.Map
 	expected_map := expected as types.Map
-	actual_key := select_receive_unalias_type(actual_map.key_type)
-	expected_key := select_receive_unalias_type(expected_map.key_type)
-	actual_value := select_receive_unalias_type(actual_map.value_type)
-	expected_value := select_receive_unalias_type(expected_map.value_type)
-	if actual_key.name() == expected_key.name() && actual_value.name() == expected_value.name() {
+	actual_key := unalias_type(actual_map.key_type)
+	expected_key := unalias_type(expected_map.key_type)
+	actual_value := unalias_type(actual_map.value_type)
+	expected_value := unalias_type(expected_map.value_type)
+	if actual_key.source_type_id() == expected_key.source_type_id() && actual_value.source_type_id() == expected_value.source_type_id() {
 		return false
 	}
 	source := g.tmp_name()
@@ -2558,24 +2776,23 @@ fn (mut g FlatGen) gen_select_receive_map_value(expr string, actual types.Type, 
 }
 
 fn (mut g FlatGen) gen_select_receive_interface_value(expr string, actual types.Type, expected types.Type) bool {
-	iface_type := if expected is types.Alias { expected.base_type } else { expected }
+	iface_type := if expected is types.Alias { *expected.base_type } else { expected }
 	if iface_type !is types.Interface {
 		return false
 	}
 	iface := iface_type as types.Interface
-	actual_clean := if actual is types.Pointer { actual.base_type } else { actual }
+	actual_clean := if actual is types.Pointer { *actual.base_type } else { actual }
 	actual_base := actual_clean
 	if actual_base is types.Interface {
 		return false
 	}
-	concrete_name := actual_base.name()
-	if concrete_name.len == 0 {
+	if actual_base.source_type_id() == 0 {
 		return false
 	}
-	type_id := g.iface_type_id_for_concrete(iface.name, actual_clean)
-	ct := g.tc.c_type(iface)
+	type_id := g.iface_type_id_for_concrete(iface.source_type_id(), actual_clean)
+	ct := g.tc.c_type(types.Type(iface))
 	concrete_ct := g.tc.c_type(actual_base)
-	fields := g.interface_cached_fields(iface.name)
+	fields := g.interface_cached_fields(iface.source_type_id())
 	if fields.len > 0 {
 		tmp := g.tmp_count
 		g.tmp_count++
@@ -2606,39 +2823,37 @@ fn (mut g FlatGen) gen_select_receive_interface_value(expr string, actual types.
 }
 
 fn (mut g FlatGen) gen_select_receive_sum_value(expr string, actual types.Type, expected types.Type) bool {
-	sum_type0 := if expected is types.Alias { expected.base_type } else { expected }
+	sum_type0 := if expected is types.Alias { *expected.base_type } else { expected }
 	if sum_type0 !is types.SumType {
 		return false
 	}
 	raw_actual := actual
-	actual_base := if raw_actual is types.Alias { raw_actual.base_type } else { raw_actual }
+	actual_base := if raw_actual is types.Alias { *raw_actual.base_type } else { raw_actual }
 	if actual_base is types.SumType {
 		return false
 	}
 	sum_type := sum_type0 as types.SumType
-	sum_name := g.resolve_sum_name(sum_type.name)
-	variants := g.tc.sum_types[sum_name] or { return false }
+	sum_name_id := g.resolve_sum_name(sum_type.source_type_id())
+	variants := g.tc.sum_types.type_ids(sum_name_id) or { return false }
 	mut actual_type := raw_actual
-	mut variant := g.resolve_variant(sum_name, actual_type.name())
-	if variant !in variants {
+	mut variant_id := g.resolve_variant(sum_name_id, actual_type.source_type_id())
+	if variant_id !in variants {
 		actual_type = actual_base
-		variant = g.resolve_variant(sum_name, actual_type.name())
+		variant_id = g.resolve_variant(sum_name_id, actual_type.source_type_id())
 	}
-	if variant !in variants {
+	if variant_id !in variants {
 		return false
 	}
-	variant_type := g.tc.parse_type(variant)
-	inner_ct := g.value_c_type(variant_type)
+	variant_type := g.tc.parse_type(variant_id)
 	ct := g.tc.c_type(sum_type0)
-	idx := g.sum_type_index(sum_name, variant)
-	field := g.sum_field_name(variant)
-	g.write('(${ct}){.typ = ${idx}, .${field} = ')
+	idx := g.sum_type_index(sum_name_id, variant_id)
+	field := sum_field_name(flat.source_type_name(variant_id))
+	g.write(g.sum_initializer_prefix(sum_name_id, ct, idx, field, false))
 	if actual_type is types.Pointer && g.type_names_match(actual_type.base_type, variant_type) {
-		g.write(expr)
-	} else {
-		g.write('(${inner_ct}*)memdup(&${expr}, sizeof(${inner_ct}))')
+		g.write('*')
 	}
-	g.write('}')
+	g.write(expr)
+	g.write(g.sum_initializer_suffix(false))
 	return true
 }
 
@@ -2690,7 +2905,7 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 					g.gen_array_push_many_stmt(lhs_id, rhs_id)
 				} else if child.value == 'push' {
 					push_rhs_id := g.a.child(&child, 1)
-					mut c_elem := if child.typ.len > 0 {
+					mut c_elem := if child.typ != 0 {
 						g.tc.c_type(g.tc.parse_resolution_type(child.typ))
 					} else {
 						'string'
@@ -2775,6 +2990,9 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 					return
 				}
 				g.track_ierror_array_push_call_alias(child)
+				if g.gen_autofree_print_fresh_arg(child_id, child) {
+					return
+				}
 				if g.gen_autofree_discarded_owned_call(child_id, child) {
 					return
 				}
@@ -2801,15 +3019,18 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 				g.cur_return_node_id = old_return_node_id
 				g.cur_return_drops = old_return_drops
 			}
+			if g.gen_sum_local_transfer_return(node, id) {
+				return
+			}
 			if g.cur_fn_ret is types.Enum {
-				g.expected_enum = g.cur_fn_ret.name
+				g.expected_enum = g.cur_fn_ret.source_type_id()
 			}
 			has_return_cleanup := g.has_pending_defers() || g.active_locks.len > 0
 				|| g.profile_fn_active || g.cur_return_drops.len > 0
 				|| g.loop_control_copybacks.len > 0
 			if node.children_count > 0 && has_return_cleanup {
 				g.gen_return_with_defers(node)
-				g.expected_enum = ''
+				g.expected_enum = 0
 				return
 			}
 			g.gen_return_cleanup()
@@ -2817,17 +3038,17 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 				ret_id := g.a.child(&node, 0)
 				if int(ret_id) < 0 || int(ret_id) >= g.a.nodes.len {
 					g.gen_default_return_stmt()
-					g.expected_enum = ''
+					g.expected_enum = 0
 					return
 				}
 				if g.is_noreturn_call(ret_id) {
 					g.gen_noreturn_return(ret_id)
-					g.expected_enum = ''
+					g.expected_enum = 0
 					return
 				}
 				ret_node := g.a.nodes[int(ret_id)]
 				if g.expr_is_error_call(ret_id)
-					&& cgen_unalias_type(g.cur_fn_ret) !is types.OptionType {
+					&& unalias_type(g.cur_fn_ret) !is types.OptionType {
 					if g.cur_fn_ret_is_optional {
 						ct := g.optional_type_name(g.cur_fn_ret)
 						g.write('return ')
@@ -2859,7 +3080,7 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 						if err := g.result_error_from_expr_string(err_id) {
 							g.write(err)
 						} else {
-							g.gen_expr_with_expected_type(err_id, g.tc.parse_type('IError'))
+							g.gen_expr_with_expected_type(err_id, g.tc.parse_type(flat.source_type_id('IError')))
 						}
 						g.writeln('};')
 						return
@@ -2973,14 +3194,13 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 							base_ct := g.value_c_type(base)
 							expr_ct := g.return_payload_compare_c_type(expr_value_type)
 							struct_init_ct := if ret_node.kind == .struct_init {
-								g.struct_init_c_type_name(ret_node.value)
+								g.struct_init_c_type_name(ret_node.source_value_id())
 							} else {
 								''
 							}
-							expr_value_name := expr_value_type.name()
 							is_alias_value := expr_value_type is types.Alias
-								|| expr_value_name in g.tc.type_aliases
-								|| g.tc.qualify_name(expr_value_name) in g.tc.type_aliases
+								|| g.tc.type_aliases.contains(expr_value_type.source_type_id())
+								|| g.tc.qualify_type_name(expr_value_type.source_type_id()) in g.tc.type_aliases.ids
 							pointer_value_expr := g.pointer_value_return_expr_string(ret_id, base) or {
 								''
 							}
@@ -3095,7 +3315,7 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 			} else {
 				g.gen_default_return_stmt()
 			}
-			g.expected_enum = ''
+			g.expected_enum = 0
 		}
 		.defer_stmt {
 			if node.value == 'function' {
@@ -3108,7 +3328,7 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 				g.fn_defers << id
 			} else {
 				body_id := g.a.child(&node, 0)
-				if g.cur_fn_panic_owner {
+				if g.cur_fn_panic_owner && node.value != flat.fn_contract_runtime_marker {
 					g.gen_block_defer_panic_frame(body_id)
 				}
 				g.defers << body_id
@@ -3132,7 +3352,12 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 		.break_stmt {
 			g.gen_loop_control_copybacks(node.value)
 			defer_end := g.gen_branch_lock_cleanup(node.value)
-			g.gen_loop_control_cleanup(node.value, defer_end)
+			if node.skip_ownership_drops() {
+				// A generated condition break has no checker cleanup snapshot.
+				g.gen_loop_control_defers(node.value, defer_end)
+			} else {
+				g.gen_loop_control_cleanup(node.value, defer_end)
+			}
 			if node.value.len > 0 {
 				g.writeln('goto ${g.loop_control_c_label(node.value, false)};')
 			} else {
@@ -3178,7 +3403,7 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 			g.gen_if(node)
 		}
 		.assert_stmt {
-			if g.is_prod {
+			if g.is_prod && !g.keeps_prod_assert(node) {
 				return
 			}
 			if g.show_test_stats && g.test_files.len > 0 {
@@ -3226,7 +3451,12 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 				if g.cur_fn_assert_continues {
 					g.writeln('__test_failures++;')
 				} else {
-					g.gen_all_defers()
+					// A failed assert ends the current test. Release this function's locks
+					// like a `return` does, or a later test that locks them blocks forever.
+					was_contract_return := g.in_contract_return_cleanup
+					g.in_contract_return_cleanup = false
+					g.gen_fn_exit_lock_leaves_and_defers()
+					g.in_contract_return_cleanup = was_contract_return
 					g.writeln('extern void __v_test_fail_transfer(void);')
 					g.writeln('__v_test_fail_transfer();')
 				}
@@ -3298,6 +3528,16 @@ fn (mut g FlatGen) gen_node(id flat.NodeId) {
 	}
 }
 
+// keeps_prod_assert reports whether a `-prod` build has the assert statement `node`: it is one
+// of a test file.
+fn (g &FlatGen) keeps_prod_assert(node &flat.Node) bool {
+	if g.test_files.len == 0 {
+		return false
+	}
+	file := g.a.source_files[node.pos.id] or { return false }
+	return !g.tc.removes_asserts_of(file.name)
+}
+
 const assert_infix_values_marker = '__v3_assert_infix_values:'
 
 struct AssertSourceDetail {
@@ -3353,12 +3593,12 @@ fn (g &FlatGen) assert_reported_value_ids(node flat.Node) ?(flat.NodeId, flat.No
 // assert_operand_shares_storage reports whether a C copy of an assert operand still
 // shares storage with the operand, like the elements of an array field.
 fn (g &FlatGen) assert_operand_shares_storage(id flat.NodeId) bool {
-	mut seen := map[string]bool{}
+	mut seen := map[u32]bool{}
 	return g.assert_type_shares_storage(g.usable_expr_type(id), mut seen)
 }
 
-fn (g &FlatGen) assert_type_shares_storage(typ types.Type, mut seen map[string]bool) bool {
-	clean := types.unalias_type(typ)
+fn (g &FlatGen) assert_type_shares_storage(typ &types.Type, mut seen map[u32]bool) bool {
+	clean := types.Type(*unalias_type(typ))
 	match clean {
 		types.Array, types.Map, types.Pointer, types.Channel, types.SumType, types.Interface {
 			return true
@@ -3373,11 +3613,11 @@ fn (g &FlatGen) assert_type_shares_storage(typ types.Type, mut seen map[string]b
 			return g.assert_type_shares_storage(clean.base_type, mut seen)
 		}
 		types.Struct {
-			if clean.name in seen {
+			if clean.source_type_id() in seen {
 				return false
 			}
-			seen[clean.name] = true
-			for field in g.tc.struct_fields_for_type(clean.name) {
+			seen[clean.source_type_id()] = true
+			for field in g.tc.struct_fields_for_type(clean.source_type_id()) {
 				if g.assert_type_shares_storage(field.typ, mut seen) {
 					return true
 				}
@@ -3457,12 +3697,12 @@ fn (g &FlatGen) assert_operand_is_pure(id flat.NodeId) bool {
 // Besides its field values, the literal also evaluates the defaults of the fields it
 // does not set, including those of nested and embedded structs, which cgen fills in.
 fn (g &FlatGen) assert_struct_init_is_pure(id flat.NodeId, node flat.Node) bool {
-	clean := default_init_unalias_type(g.usable_expr_type(id))
+	clean := unalias_type(g.usable_expr_type(id))
 	if clean !is types.Struct {
 		return false
 	}
-	type_name := (clean as types.Struct).name
-	fields := g.struct_fields_for_type(type_name) or { return false }
+	type_name_id := (clean as types.Struct).source_type_id()
+	fields := g.struct_fields_for_type(type_name_id) or { return false }
 	mut set_fields := map[string]bool{}
 	for i in 0 .. node.children_count {
 		field := g.a.child_node(&node, i)
@@ -3475,35 +3715,35 @@ fn (g &FlatGen) assert_struct_init_is_pure(id flat.NodeId, node flat.Node) bool 
 			set_fields[fields[i].name] = true
 		}
 	}
-	mut seen := map[string]bool{}
-	return g.assert_struct_defaults_are_pure(type_name, set_fields, mut seen)
+	mut seen := map[u32]bool{}
+	return g.assert_struct_defaults_are_pure(type_name_id, set_fields, mut seen)
 }
 
 // assert_struct_defaults_are_pure reports whether the fields of a struct that are not
 // in `set_fields` get their default values without side effects.
-fn (g &FlatGen) assert_struct_defaults_are_pure(type_name string, set_fields map[string]bool, mut seen map[string]bool) bool {
-	if seen[type_name] {
+fn (g &FlatGen) assert_struct_defaults_are_pure(type_name_id u32, set_fields map[string]bool, mut seen map[u32]bool) bool {
+	if seen[type_name_id] {
 		return true
 	}
-	seen[type_name] = true
-	fields := g.struct_fields_for_type(type_name) or { return false }
+	seen[type_name_id] = true
+	fields := g.struct_fields_for_type(type_name_id) or { return false }
 	for field in fields {
 		if field.name in set_fields {
 			continue
 		}
 		if field.has_default {
-			default_id := g.assert_struct_field_default(type_name, field.name) or { return false }
+			default_id := g.assert_struct_field_default(type_name_id, field.name) or { return false }
 			if !g.assert_operand_is_pure(default_id) {
 				return false
 			}
 			continue
 		}
-		mut clean := default_init_unalias_type(field.typ)
+		mut clean := unalias_type(field.typ)
 		for clean is types.ArrayFixed {
-			clean = default_init_unalias_type(clean.elem_type)
+			clean = unalias_type(clean.elem_type)
 		}
 		if clean is types.Struct {
-			if !g.assert_struct_defaults_are_pure(clean.name, map[string]bool{}, mut seen) {
+			if !g.assert_struct_defaults_are_pure(clean.source_type_id(), map[string]bool{}, mut seen) {
 				return false
 			}
 		}
@@ -3512,8 +3752,8 @@ fn (g &FlatGen) assert_struct_defaults_are_pure(type_name string, set_fields map
 }
 
 // assert_struct_field_default returns the default value expression of a struct field.
-fn (g &FlatGen) assert_struct_field_default(type_name string, field_name string) ?flat.NodeId {
-	info := g.find_struct_decl(type_name)?
+fn (g &FlatGen) assert_struct_field_default(type_name_id u32, field_name string) ?flat.NodeId {
+	info := g.find_struct_decl(type_name_id)?
 	for i in 0 .. info.node.children_count {
 		field := g.a.child_node(&info.node, i)
 		if field.kind == .field_decl && field.value == field_name && field.children_count > 0 {
@@ -3615,7 +3855,8 @@ fn (g &FlatGen) assert_operand_is_constant(id flat.NodeId) bool {
 fn (mut g FlatGen) assert_capture_c_type(id flat.NodeId) ?(string, bool) {
 	typ := g.usable_expr_type(id)
 	clean := g.value_unalias_type(typ)
-	is_number := clean.is_integer() || clean.is_float()
+	// Wide integers can be C structs; copy their values without a scalar cast.
+	is_number := (clean.is_integer() || clean.is_float()) && int128_signedness(clean) == none
 	match clean {
 		types.Primitive, types.String, types.Char, types.Rune, types.ISize, types.USize,
 		types.Enum, types.Struct, types.Array, types.Map, types.SumType, types.Interface,
@@ -3784,14 +4025,14 @@ fn (mut g FlatGen) gen_assert_value_string(id flat.NodeId) {
 		g.write(g.interface_str_lit('<value>'))
 		return
 	}
-	mut stack := []string{}
+	mut stack := []InterfaceStringifyVisit{}
 	value := g.interface_implicit_str_expr(typ, expr, false, mut stack) or {
 		g.interface_str_lit('<value>')
 	}
 	g.write(value)
 }
 
-fn (g &FlatGen) assert_value_type_is_compact(typ types.Type) bool {
+fn (g &FlatGen) assert_value_type_is_compact(typ &types.Type) bool {
 	mut budget := AssertValueTypeBudget{
 		remaining: 64
 	}
@@ -3801,11 +4042,11 @@ fn (g &FlatGen) assert_value_type_is_compact(typ types.Type) bool {
 struct AssertValueTypeBudget {
 mut:
 	remaining int
-	stack     []string
+	stack     []u64
 	nested    bool
 }
 
-fn (g &FlatGen) consume_assert_value_type_budget(typ types.Type, mut budget AssertValueTypeBudget) bool {
+fn (g &FlatGen) consume_assert_value_type_budget(typ &types.Type, mut budget AssertValueTypeBudget) bool {
 	budget.remaining--
 	if budget.remaining < 0 {
 		return false
@@ -3841,14 +4082,14 @@ fn (g &FlatGen) consume_assert_value_type_budget(typ types.Type, mut budget Asse
 		types.Struct {
 			// The V declaration of a C struct need not match its C layout, like for
 			// anonymous struct members, so it can not be printed field by field.
-			if clean.name.starts_with('C.') {
+			if flat.source_type_query(clean.source_type_id()).has(.c_prefix) {
 				return false
 			}
-			key := 'struct:${clean.name}'
+			key := u64(clean.name_id) << 1
 			if key in budget.stack {
 				return true
 			}
-			fields := g.struct_fields_for_type(clean.name) or { return true }
+			fields := g.struct_fields_for_type(clean.source_type_id()) or { return true }
 			budget.remaining -= fields.len
 			if budget.remaining < 0 {
 				return false
@@ -3864,12 +4105,12 @@ fn (g &FlatGen) consume_assert_value_type_budget(typ types.Type, mut budget Asse
 			}
 		}
 		types.SumType {
-			name := g.resolve_sum_name(clean.name)
-			key := 'sum:${name}'
+			name_id := g.resolve_sum_name(clean.source_type_id())
+			key := u64(name_id) << 1 | 1
 			if key in budget.stack {
 				return true
 			}
-			variants := g.tc.sum_types[name] or { return true }
+			variants := g.tc.sum_types.type_ids(name_id) or { return true }
 			budget.remaining -= variants.len
 			if budget.remaining < 0 {
 				return false
@@ -3879,7 +4120,7 @@ fn (g &FlatGen) consume_assert_value_type_budget(typ types.Type, mut budget Asse
 				budget.stack.delete_last()
 			}
 			for variant in variants {
-				variant_type := g.tc.parse_type(g.resolve_variant(name, variant))
+				variant_type := g.tc.parse_type(g.resolve_variant(name_id, variant))
 				if !g.consume_assert_value_type_budget(variant_type, mut budget) {
 					return false
 				}
@@ -3890,7 +4131,7 @@ fn (g &FlatGen) consume_assert_value_type_budget(typ types.Type, mut budget Asse
 	return true
 }
 
-fn assert_value_type_is_scalar(typ types.Type) bool {
+fn assert_value_type_is_scalar(typ &types.Type) bool {
 	return typ is types.Primitive || typ is types.String || typ is types.Char || typ is types.Rune
 		|| typ is types.ISize || typ is types.USize || typ is types.Enum
 }
@@ -3918,8 +4159,8 @@ fn (mut g FlatGen) gen_test_assert_failure(node flat.Node) {
 	g.gen_assert_value_string(rhs_id)
 	g.writeln(';')
 	g.writeln('v3_eprint_lit("   > assert ${c_escape(expression)}\\n");')
-	g.writeln('fprintf(stderr, "     Left value (len: %lld): `%.*s`\\n", (long long)${lhs}.len, (int)${lhs}.len, (char*)${lhs}.str);')
-	g.writeln('fprintf(stderr, "    Right value (len: %lld): `%.*s`\\n", (long long)${rhs}.len, (int)${rhs}.len, (char*)${rhs}.str);')
+	g.writeln('v3_eprintf("     Left value (len: %lld): `%.*s`\\n", (long long)${lhs}.len, (int)${lhs}.len, (char*)${lhs}.str);')
+	g.writeln('v3_eprintf("    Right value (len: %lld): `%.*s`\\n", (long long)${rhs}.len, (int)${rhs}.len, (char*)${rhs}.str);')
 	g.gen_test_assert_message(node)
 	g.writeln('v3_eprint_lit("\\n");')
 }
@@ -3930,7 +4171,7 @@ fn (mut g FlatGen) gen_test_assert_message(node flat.Node) {
 	g.write('string ${message} = ')
 	g.gen_expr(message_id)
 	g.writeln(';')
-	g.writeln('fprintf(stderr, "        Message: %.*s\\n", (int)${message}.len, (char*)${message}.str);')
+	g.writeln('v3_eprintf("        Message: %.*s\\n", (int)${message}.len, (char*)${message}.str);')
 }
 
 // gen_assert_failure reports a failed assert outside of test builds, in the format of
@@ -3955,7 +4196,7 @@ fn (mut g FlatGen) gen_assert_failure(node flat.Node) {
 		g.write('string ${message} = ')
 		g.gen_expr(message_id)
 		g.writeln(';')
-		g.writeln('fprintf(stderr, "      message: %.*s\\n", (int)${message}.len, (char*)${message}.str);')
+		g.writeln('v3_eprintf("      message: %.*s\\n", (int)${message}.len, (char*)${message}.str);')
 	}
 	if !g.cur_fn_assert_continues {
 		g.writeln('v3_eprint_lit("V panic: Assertion failed...\\n");')
@@ -3965,7 +4206,7 @@ fn (mut g FlatGen) gen_assert_failure(node flat.Node) {
 // assert_fn_name returns the module qualified name of the current function, like `main.main`.
 fn (g &FlatGen) assert_fn_name() string {
 	module_name := if g.tc.cur_module.len > 0 { g.tc.cur_module } else { 'main' }
-	if g.cur_fn_name.starts_with('${module_name}.') {
+	if has_module_prefix(g.cur_fn_name, module_name) {
 		return g.cur_fn_name
 	}
 	return '${module_name}.${g.cur_fn_name}'
@@ -3985,14 +4226,14 @@ fn (mut g FlatGen) gen_assert_failure_value(prefix string, id flat.NodeId, label
 	g.gen_assert_value_string(id)
 	g.writeln(';')
 	if label.len == 0 {
-		g.writeln('fprintf(stderr, "%s: %.*s\\n", "${c_escape(prefix)}", (int)${value}.len, (char*)${value}.str);')
+		g.writeln('v3_eprintf("%s: %.*s\\n", "${c_escape(prefix)}", (int)${value}.len, (char*)${value}.str);')
 		return
 	}
 	escaped_label := c_escape(label)
 	g.writeln('if (${value}.len == ${label.len} && memcmp(${value}.str, "${escaped_label}", ${label.len}) == 0) {')
 	g.writeln('\tv3_eprint_lit("${c_escape(prefix)}: ${escaped_label}\\n");')
 	g.writeln('} else {')
-	g.writeln('\tfprintf(stderr, "%s: %s = %.*s\\n", "${c_escape(prefix)}", "${escaped_label}", (int)${value}.len, (char*)${value}.str);')
+	g.writeln('\tv3_eprintf("%s: %s = %.*s\\n", "${c_escape(prefix)}", "${escaped_label}", (int)${value}.len, (char*)${value}.str);')
 	g.writeln('}')
 }
 
@@ -4002,7 +4243,7 @@ fn (mut g FlatGen) gen_unsupported_node(node flat.Node) {
 	} else {
 		''
 	}
-	eprintln('gen_node: unsupported node kind: ${node.kind}; fn=${g.cur_fn_name}; source=${source_name}:${node.pos.offset}; value=${node.value}; typ=${node.typ}; op=${node.op}; children=${node.children_count}')
+	eprintln('gen_node: unsupported node kind: ${node.kind}; fn=${g.cur_fn_name}; source=${source_name}:${node.pos.offset}; value=${node.value}; typ=${node.typ_text()}; op=${node.op}; children=${node.children_count}')
 }
 
 // gen_comptime_branch_stmts emits one retained `$if` branch. The branch keeps its
@@ -4140,7 +4381,7 @@ fn (g &FlatGen) c_inline_asm_wide_x86_aliases(block CInlineAsmBlock, node flat.N
 }
 
 fn (g &FlatGen) c_inline_asm_operand_is_wider_than_32(id flat.NodeId) bool {
-	typ := cgen_unalias_type(g.usable_expr_type(id))
+	typ := unalias_type(g.usable_expr_type(id))
 	return match typ {
 		types.Primitive {
 			if typ.size == 0 { g.target.pointer_bits > 32 } else { typ.size > 32 }
@@ -4388,6 +4629,16 @@ fn c_inline_asm_goto_branch_label_operand_index(instruction string, arch string,
 	if arch in ['arm64', 'aarch64'] && (name == 'b' || name == 'bl'
 		|| name.starts_with('b.') || name.starts_with('cb') || name.starts_with('tb')) {
 		return operand_count - 1
+	}
+	if arch in ['rv64', 'riscv64'] {
+		// Far jumps put the target before their optional scratch register.
+		if name in ['tail', 'jump'] {
+			return 0
+		}
+		if name in ['beq', 'bne', 'blt', 'bge', 'bltu', 'bgeu', 'bgt', 'ble', 'bgtu', 'bleu', 'beqz',
+			'bnez', 'blez', 'bgez', 'bltz', 'bgtz', 'j', 'jal', 'call', 'c.j', 'c.beqz', 'c.bnez'] {
+			return operand_count - 1
+		}
 	}
 	return -1
 }
@@ -4837,7 +5088,17 @@ fn split_c_inline_asm_operands(source string) []string {
 fn lower_c_inline_asm_operand(source string, arch string, aliases map[string]bool, is_extended bool, is_directive bool) string {
 	operand := source.trim_space()
 	if operand.len >= 2 && operand[0] == `\`` && operand[operand.len - 1] == `\`` {
-		return "'${operand[1..operand.len - 1]}'"
+		literal := "'${operand[1..operand.len - 1]}'"
+		return if !is_directive && is_c_inline_asm_x86_arch(arch) {
+			'\$${literal}'
+		} else {
+			literal
+		}
+	}
+	// RISC-V's floating-point registers overlap V's forward-label spelling (`f1`).
+	if arch in ['rv64', 'riscv64'] && operand.len > 1 && operand[0] == `f`
+		&& operand[1..].bytes().all(it.is_digit()) && operand[1..].int() < 32 {
+		return lower_c_inline_asm_atoms(operand, arch, aliases, is_extended)
 	}
 	if label := c_inline_asm_local_label_reference(operand) {
 		return label
@@ -4915,7 +5176,7 @@ fn lower_c_inline_asm_address(source string, arch string, aliases map[string]boo
 	if arch in ['arm64', 'aarch64'] {
 		return '[${lower_c_inline_asm_atoms(source.trim_space(), arch, aliases, is_extended)}]'
 	}
-	if !is_c_inline_asm_x86_arch(arch) {
+	if !is_c_inline_asm_x86_arch(arch) && arch !in ['rv64', 'riscv64'] {
 		return '[${source}]'
 	}
 	parts := source.split('+')
@@ -5108,7 +5369,7 @@ struct DebuggerScopeVar {
 
 struct DebuggerSmartcastVar {
 	expr_id      flat.NodeId
-	value_type   string
+	value_type   u32
 	display_type string
 }
 
@@ -5149,34 +5410,47 @@ fn (g &FlatGen) debugger_var_expr(name string) string {
 	return g.cname(name)
 }
 
-fn debugger_type_name(typ types.Type) string {
-	mut name := typ.name()
-	if name.starts_with('builtin.') {
-		name = name.all_after_last('.')
-	}
-	return name
+fn debugger_type_name(typ &types.Type) string {
+	name_id := typ.source_type_id()
+	syntax := flat.source_type_syntax(name_id)
+	return flat.source_type_name(if syntax.builtin_prefix() {
+		syntax.unqualified()
+	} else {
+		name_id
+	})
 }
 
 fn debugger_string_literal(value string) string {
-	return '(string){"${c_escape(value)}", ${value.len}, 1}'
+	return '(string){(u8*)"${c_escape(value)}", ${value.len}, 1}'
 }
 
 fn (g &FlatGen) debugger_smartcast_vars(node flat.Node) map[string]DebuggerSmartcastVar {
 	params := node.generic_params()
+	value_types := node.debugger_value_type_ids()
 	if params.len == 0 || params[0] != debugger_smartcast_marker
-		|| params.len != 1 + int(node.children_count) * 3 {
+		|| params.len != 1 + int(node.children_count) * 2
+		|| value_types.len != int(node.children_count) {
 		return map[string]DebuggerSmartcastVar{}
 	}
 	mut result := map[string]DebuggerSmartcastVar{}
 	for i in 0 .. node.children_count {
-		param_idx := 1 + int(i) * 3
+		param_idx := 1 + int(i) * 2
 		result[params[param_idx]] = DebuggerSmartcastVar{
 			expr_id:      g.a.child(&node, int(i))
-			value_type:   params[param_idx + 1]
-			display_type: params[param_idx + 2]
+			value_type:   value_types[int(i)]
+			display_type: params[param_idx + 1]
 		}
 	}
 	return result
+}
+
+// Use the loaded runtime identity, which can retain the canonical module name
+// instead of its declared short name when imports need to remain distinct.
+fn (g &FlatGen) debugger_runtime_module_name() string {
+	if 'v.debug.g_debugger' in g.global_types {
+		return 'v.debug'
+	}
+	return 'debug'
 }
 
 fn (mut g FlatGen) gen_debugger_stmt(node flat.Node) {
@@ -5185,11 +5459,12 @@ fn (mut g FlatGen) gen_debugger_stmt(node flat.Node) {
 	smartcast_vars := g.debugger_smartcast_vars(node)
 	scope_name := '__v3_debug_scope_${g.tmp_count}'
 	g.tmp_count++
-	info_type := g.cname('debug.DebugContextInfo')
-	var_type := g.cname('debug.DebugContextVar')
-	debugger_type := g.cname('debug.Debugger')
-	interact_fn := g.cname('debug.Debugger.interact')
-	debugger_global := g.cname('debug.g_debugger')
+	runtime_module := g.debugger_runtime_module_name()
+	info_type := g.cname('${runtime_module}.DebugContextInfo')
+	var_type := g.cname('${runtime_module}.DebugContextVar')
+	debugger_type := g.cname('${runtime_module}.Debugger')
+	interact_fn := g.fn_c_name_in_module(runtime_module, 'Debugger.interact')
+	debugger_global := g.global_c_name('${runtime_module}.g_debugger')
 	file_literal := debugger_string_literal(position.filename)
 	module_literal := debugger_string_literal(if g.tc.cur_module.len > 0 {
 		g.tc.cur_module
@@ -5215,6 +5490,8 @@ fn (mut g FlatGen) gen_debugger_stmt(node flat.Node) {
 			value_type = semantic_type
 			display_type = debugger_type_name(semantic_type)
 			expr = '*(${expr})'
+		} else if g.local_storage_needs_implicit_deref(v.name) {
+			expr = '*(${expr})'
 		} else if g.current_param_is_mut(v.name) {
 			expr = '*(${expr})'
 			if v.typ is types.Pointer && !(g.cur_explicit_mut_pointer_params[v.name] or {
@@ -5229,7 +5506,7 @@ fn (mut g FlatGen) gen_debugger_stmt(node flat.Node) {
 			expr = g.expr_to_string(smartcast.expr_id).trim_space()
 		}
 		type_literal := debugger_string_literal(display_type)
-		mut stack := []string{}
+		mut stack := []InterfaceStringifyVisit{}
 		value_expr := g.interface_implicit_str_expr(value_type, expr, false, mut stack) or {
 			g.interface_str_lit('<value>')
 		}
@@ -5259,8 +5536,8 @@ fn (mut g FlatGen) gen_bare_value_pointer_return_expr(ret_id flat.NodeId, expect
 	return false
 }
 
-fn (g &FlatGen) bare_value_pointer_return_expr_matches(ret_id flat.NodeId, expected types.Type) bool {
-	expected0 := cgen_unalias_type(expected)
+fn (g &FlatGen) bare_value_pointer_return_expr_matches(ret_id flat.NodeId, expected &types.Type) bool {
+	expected0 := unalias_type(expected)
 	expected_ptr := match expected0 {
 		types.Pointer { expected0 }
 		else {
@@ -5271,8 +5548,8 @@ fn (g &FlatGen) bare_value_pointer_return_expr_matches(ret_id flat.NodeId, expec
 	if !g.expr_is_addressable(source_id) {
 		return false
 	}
-	base := cgen_unalias_type(expected_ptr.base_type)
-	actual := cgen_unalias_type(g.usable_expr_type(source_id))
+	base := unalias_type(expected_ptr.base_type)
+	actual := unalias_type(g.usable_expr_type(source_id))
 	return actual !is types.Pointer && (g.type_names_match(actual, base)
 		|| g.tc.c_type(actual) == g.tc.c_type(base))
 }
@@ -5281,7 +5558,7 @@ fn (mut g FlatGen) bare_value_pointer_return_expr(ret_id flat.NodeId, expected t
 	if !g.bare_value_pointer_return_expr_matches(ret_id, expected) {
 		return none
 	}
-	expected0 := cgen_unalias_type(expected)
+	expected0 := unalias_type(expected)
 	expected_ptr := match expected0 {
 		types.Pointer { expected0 }
 		else {
@@ -5289,7 +5566,7 @@ fn (mut g FlatGen) bare_value_pointer_return_expr(ret_id flat.NodeId, expected t
 		}
 	}
 	source_id := g.pointer_value_return_source_id(ret_id)
-	base := cgen_unalias_type(expected_ptr.base_type)
+	base := unalias_type(expected_ptr.base_type)
 	expr := g.expr_to_string(source_id).trim_space()
 	// Smartcasted pointer-backed interface values have a value type in the checker,
 	// but their C expression is already the address of the concrete payload.
@@ -5324,21 +5601,21 @@ fn (mut g FlatGen) write_pointer_value_return_expr(ret_id flat.NodeId, expected 
 	if g.source_mut_pointer_param_deref_type(source_id) != none {
 		return false
 	}
-	actual := cgen_unalias_type(g.usable_expr_type(source_id))
-	expected0 := cgen_unalias_type(expected)
+	actual := unalias_type(g.usable_expr_type(source_id))
+	expected0 := unalias_type(expected)
 	if expected0 is types.Pointer {
 		return false
 	}
 	if actual is types.Pointer {
 		// Heap storage can point to an alias of the returned value type.
-		if g.type_names_match(cgen_unalias_type(actual.base_type), expected0) {
+		if g.type_names_match(unalias_type(actual.base_type), expected0) {
 			g.write('*(')
 			g.gen_expr(source_id)
 			g.write(')')
 			return true
 		}
 	}
-	if pointer_value_type_names_match(actual.name(), expected0.name()) {
+	if pointer_value_type_names_match(actual.source_type_id(), expected0.source_type_id()) {
 		g.write('*(')
 		g.gen_expr(source_id)
 		g.write(')')
@@ -5369,18 +5646,14 @@ fn (g &FlatGen) pointer_value_return_source_id(id flat.NodeId) flat.NodeId {
 	return id
 }
 
-fn pointer_value_type_names_match(actual string, expected string) bool {
-	if !actual.starts_with('&') {
-		return false
-	}
-	clean_actual := actual[1..]
-	if clean_actual == expected {
-		return true
-	}
-	return clean_actual.all_after_last('.') == expected.all_after_last('.')
+fn pointer_value_type_names_match(actual_id u32, expected_id u32) bool {
+	if !flat.source_type_shape(actual_id).has(.pointer) { return false }
+	clean_actual_id := flat.source_type_syntax(actual_id).raw_base()
+	return clean_actual_id == expected_id
+		|| flat.source_type_syntax(clean_actual_id).unqualified() == flat.source_type_syntax(expected_id).unqualified()
 }
 
-fn (g &FlatGen) pointer_payload_return_expr_matches(actual types.Type, expected types.Type) bool {
+fn (g &FlatGen) pointer_payload_return_expr_matches(actual &types.Type, expected &types.Type) bool {
 	if actual !is types.Pointer || expected !is types.Pointer {
 		return false
 	}
@@ -5544,19 +5817,20 @@ fn (mut g FlatGen) return_c_type() string {
 // currently emitted function body.
 fn (g &FlatGen) local_ident_type(name string) ?types.Type {
 	if typ := g.current_param_type(name) {
-		return typ
+		return *typ
 	}
-	if g.cur_scope_has_local_name(name) {
-		if typ := g.tc.cur_scope.lookup(name) {
-			if typ !is types.Void {
-				return typ
-			}
+	// The nearest binding below the file scope is the one a full lookup finds
+	// once such a local exists; search that part of the chain only once.
+	name_id := flat.source_type_existing_id(name)?
+	if typ := g.tc.cur_scope.lookup_before_id(name_id, g.tc.file_scope) {
+		if typ !is types.Void {
+			return typ
 		}
 	}
 	return none
 }
 
-fn (g &FlatGen) local_address_source_name(id flat.NodeId, expected_base types.Type) ?string {
+fn (g &FlatGen) local_address_source_name(id flat.NodeId, expected_base &types.Type) ?string {
 	if int(id) < 0 || int(id) >= g.a.nodes.len {
 		return none
 	}
@@ -5690,25 +5964,35 @@ fn (mut g FlatGen) merge_local_pointer_alias_source_for_assignment(owner types.S
 	g.declare_local_pointer_alias_source_kind(owner, existing, false)
 }
 
-fn (g &FlatGen) heap_local_memdup_expr(source_expr string, base_type types.Type, base_ct string, source_is_pointer bool) string {
+fn (g &FlatGen) heap_local_memdup_expr(source_expr string, base_type &types.Type, base_ct string, source_is_pointer bool) string {
 	src := if source_is_pointer { source_expr } else { '&${source_expr}' }
 	clean_base := default_init_unalias_type(base_type)
-	mut names := []string{}
-	for name in [clean_base.name(), base_type.name(), base_ct] {
-		if name.len > 0 && name !in names {
-			names << name
+	mut name_ids := []u32{}
+	for name_id in [clean_base.source_type_id(), base_type.source_type_id()] {
+		if name_id != 0 && name_id !in name_ids {
+			name_ids << name_id
 		}
 	}
-	for name in names {
-		if align := g.struct_decl_alignment_for_name(name) {
-			align_ct := g.struct_decl_alignment_c_type(clean_base.name(), base_ct)
+	for name_id in name_ids {
+		if align := g.struct_decl_alignment_for_name(name_id) {
+			align_ct := g.struct_decl_alignment_c_type(clean_base.source_type_id(), base_ct)
 			align_arg := struct_decl_alignment_memdup_arg(align, align_ct)
 			return '(${base_ct}*)v3_aligned_memdup(${src}, sizeof(${base_ct}), ${align_arg})'
 		}
 	}
-	mut seen := map[string]bool{}
-	if g.global_fixed_array_type_has_aligned_struct(clean_base, mut seen) {
-		return '(${base_ct}*)v3_aligned_memdup(${src}, sizeof(${base_ct}), __alignof__(${base_ct}))'
+	if base_ct.len > 0 {
+		base_ct_id := flat.source_type_id(base_ct)
+		if base_ct_id !in name_ids {
+			if align := g.struct_decl_alignment_for_name(base_ct_id) {
+				align_ct := g.struct_decl_alignment_c_type(clean_base.source_type_id(), base_ct)
+				align_arg := struct_decl_alignment_memdup_arg(align, align_ct)
+				return '(${base_ct}*)v3_aligned_memdup(${src}, sizeof(${base_ct}), ${align_arg})'
+			}
+		}
+	}
+	mut seen := map[u32]bool{}
+	if g.tc.requires_aligned_allocation(clean_base) || g.global_fixed_array_type_has_aligned_struct(clean_base, mut seen) {
+		return '(${base_ct}*)v3_aligned_memdup(${src}, sizeof(${base_ct}), V_ALIGNOF(${base_ct}))'
 	}
 	return '(${base_ct}*)memdup(${src}, sizeof(${base_ct}))'
 }
@@ -5724,7 +6008,7 @@ fn (mut g FlatGen) heap_local_address_expr(ret_id flat.NodeId, expected types.Ty
 	mut addr_id := ret_id
 	mut expected_type := expected
 	if node.kind == .cast_expr && node.children_count == 1 {
-		cast_type := g.tc.parse_type(node.value)
+		cast_type := g.tc.parse_type(node.source_value_id())
 		if cast_type is types.Pointer {
 			expected_type = cast_type
 			addr_id = g.a.child(&node, 0)
@@ -5757,7 +6041,7 @@ fn (mut g FlatGen) heap_local_address_expr(ret_id flat.NodeId, expected types.Ty
 	} else {
 		return none
 	}
-	base_type := ptr.base_type
+	base_type := *ptr.base_type
 	local_ct := g.tc.c_type(local_type)
 	base_ct := g.tc.c_type(base_type)
 	if base_ct.len == 0 || base_ct == 'void' {
@@ -5801,11 +6085,11 @@ fn (g &FlatGen) selector_address_crosses_pointer(id flat.NodeId) bool {
 			return false
 		}
 		base := g.a.nodes[int(base_id)]
-		mut base_type := g.usable_expr_type(base_id)
+		mut base_type := *g.usable_expr_type(base_id)
 		if base_type is types.Unknown || base_type is types.Void {
 			base_type = g.parse_node_type(&base)
 		}
-		if cgen_unalias_type(base_type) is types.Pointer {
+		if unalias_type(base_type) is types.Pointer {
 			return true
 		}
 		node = base
@@ -5862,7 +6146,7 @@ fn (mut g FlatGen) optional_forward_return_abi_wrap_expr(source_ct string, expec
 // optional_forward_return_abi_expr resolves the source and destination ABI wrappers
 // for a directly forwarded option/result expression.
 fn (mut g FlatGen) optional_forward_return_abi_expr(ret_id flat.NodeId, expected_ct string) ?string {
-	mut source_type := g.usable_expr_type(ret_id)
+	mut source_type := *g.usable_expr_type(ret_id)
 	declared := g.declared_call_return_type(ret_id)
 	if type_is_optional_result(declared) {
 		source_type = declared
@@ -5876,9 +6160,9 @@ fn (mut g FlatGen) optional_forward_return_abi_expr(ret_id flat.NodeId, expected
 	}
 	clean_type := optional_result_unalias_type(source_type)
 	base := if clean_type is types.OptionType {
-		clean_type.base_type
+		*clean_type.base_type
 	} else if clean_type is types.ResultType {
-		clean_type.base_type
+		*clean_type.base_type
 	} else {
 		return none
 	}
@@ -5903,7 +6187,7 @@ fn optional_error_payload_return_expr(value_expr string, base_ct string, opt_ct 
 // return_expr_string supports return expr string handling for FlatGen.
 fn (mut g FlatGen) return_expr_string(node flat.Node, ret_id flat.NodeId, ret_node flat.Node, ct string) string {
 	if g.expr_is_error_call(ret_id)
-		&& cgen_unalias_type(g.cur_fn_ret) !is types.OptionType {
+		&& unalias_type(g.cur_fn_ret) !is types.OptionType {
 		if g.cur_fn_ret_is_optional {
 			return g.optional_error_from_call_string(ct, ret_node)
 		}
@@ -5920,7 +6204,7 @@ fn (mut g FlatGen) return_expr_string(node flat.Node, ret_id flat.NodeId, ret_no
 		}
 		if err_id := g.optional_error_payload_err_expr(ret_id) {
 			err := g.result_error_from_expr_string(err_id) or {
-				g.expr_to_string_with_expected_type(err_id, g.tc.parse_type('IError'))
+				g.expr_to_string_with_expected_type(err_id, g.tc.parse_type(flat.source_type_id('IError')))
 			}
 			return '(${ct}){.ok = false, .err = ${err}}'
 		}
@@ -6006,7 +6290,7 @@ fn (mut g FlatGen) return_expr_string(node flat.Node, ret_id flat.NodeId, ret_no
 		base_ct := g.value_c_type(base)
 		expr_ct := g.return_payload_compare_c_type(expr_value_type)
 		struct_init_ct := if ret_node.kind == .struct_init {
-			g.struct_init_c_type_name(ret_node.value)
+			g.struct_init_c_type_name(ret_node.source_value_id())
 		} else {
 			''
 		}
@@ -6102,48 +6386,48 @@ fn (mut g FlatGen) return_expr_string(node flat.Node, ret_id flat.NodeId, ret_no
 }
 
 fn (mut g FlatGen) sum_constructor_return_expr_string(ret_id flat.NodeId, ret_node flat.Node, expected types.Type) ?string {
-	sum_type0 := if expected is types.Alias { expected.base_type } else { expected }
+	sum_type0 := if expected is types.Alias { *expected.base_type } else { expected }
 	if sum_type0 !is types.SumType || ret_node.kind != .call || ret_node.children_count < 2 {
 		return none
 	}
 	sum_type := sum_type0 as types.SumType
 	callee := g.a.child_node(&ret_node, 0)
-	if !g.call_callee_names_sum_base(callee, sum_type.name) {
+	if !g.call_callee_names_sum_base(callee, sum_type.source_type_id()) {
 		return none
 	}
 	return g.expr_to_string_with_expected_type(ret_id, expected)
 }
 
-fn (g &FlatGen) type_can_return_as_ierror(typ types.Type) bool {
+fn (g &FlatGen) type_can_return_as_ierror(typ &types.Type) bool {
 	clean := types.unwrap_pointer(typ)
 	if clean is types.Alias {
 		return g.type_can_return_as_ierror(clean.base_type)
 	}
 	if clean is types.Interface {
-		return g.is_ierror_type_name(clean.name)
+		return g.is_ierror_type_name(clean.source_type_id())
 	}
 	if clean is types.Struct {
-		if g.is_ierror_type_name(clean.name) {
+		if g.is_ierror_type_name(clean.source_type_id()) {
 			return true
 		}
-		if g.tc.named_type_implements_interface(clean.name, 'IError') {
+		if g.tc.named_type_implements_interface(clean.source_type_id(), flat.source_type_id('IError')) {
 			return true
 		}
-		return g.struct_type_embeds_error(clean.name)
+		return g.struct_type_embeds_error(clean.source_type_id())
 	}
 	return false
 }
 
-fn (g &FlatGen) struct_type_embeds_error(type_name string) bool {
-	if type_name == 'Error' || type_name.ends_with('.Error') {
+fn (g &FlatGen) struct_type_embeds_error(type_name_id u32) bool {
+	if flat.source_type_syntax(type_name_id).unqualified() == flat.source_type_id('Error') {
 		return true
 	}
-	for field in g.struct_embedded_fields(type_name) {
-		embedded_type_name := g.embedded_field_type_name(field)
-		if embedded_type_name.len == 0 {
+	for field in g.struct_embedded_fields(type_name_id) {
+		embedded_type_name_id := g.embedded_field_type_name(field)
+		if embedded_type_name_id == 0 {
 			continue
 		}
-		if g.struct_type_embeds_error(embedded_type_name) {
+		if g.struct_type_embeds_error(embedded_type_name_id) {
 			return true
 		}
 	}
@@ -6161,15 +6445,15 @@ fn (mut g FlatGen) result_error_from_expr_string(id flat.NodeId) ?string {
 	} else if expr_type is types.ResultType {
 		expr_value_type = expr_type.base_type
 	}
-	if g.is_ierror_type_name(expr_value_type.name()) {
-		return g.expr_to_string_with_expected_type(id, g.tc.parse_type('IError')).trim_space()
+	if g.is_ierror_type_name(expr_value_type.source_type_id()) {
+		return g.expr_to_string_with_expected_type(id, g.tc.parse_type(flat.source_type_id('IError'))).trim_space()
 	}
 	if !g.type_can_return_as_ierror(expr_value_type) {
 		return none
 	}
 	iface := g.ierror_interface_name() or { return none }
 	return g.interface_value_to_string(id, types.Type(types.Interface{
-		name: iface
+		name_id: iface
 	}))
 }
 
@@ -6181,13 +6465,18 @@ fn (g &FlatGen) local_fn_call_return_type(call_id flat.NodeId, call_node flat.No
 	// Monomorphization rewrites a generic call and records its concrete return
 	// on the call node. The checker resolution still names the open template,
 	// so prefer the rewritten annotation over that stale `!T`/`?T` signature.
-	if call_node.typ.len > 0 {
+	if call_node.typ != 0 {
 		node_type = g.parse_node_type(&call_node)
 		if node_type is types.OptionType || node_type is types.ResultType {
 			return node_type
 		}
 	}
-	if name := g.tc.resolved_call_name(call_id) {
+	if name := g.resolved_call_name(call_id) {
+		if name.starts_with('C.') {
+			if ret := g.module_c_fn_return_type(name) {
+				return ret
+			}
+		}
 		if !name.contains('.') {
 			if ret := g.fn_decl_return_type_in_current_module(name) {
 				return ret
@@ -6222,7 +6511,7 @@ fn (g &FlatGen) local_fn_call_return_type(call_id flat.NodeId, call_node flat.No
 			return ret
 		}
 	}
-	if typ := g.tc.cur_scope.lookup(fn_node.value) {
+	if typ := g.tc.cur_scope.lookup_id(fn_node.name_id()) {
 		return fn_type_return_type(typ)
 	}
 	typ := g.tc.resolve_type(g.a.child(&call_node, 0))
@@ -6236,45 +6525,187 @@ fn (g &FlatGen) local_fn_call_return_type(call_id flat.NodeId, call_node flat.No
 // declared_call_return_type returns the *declared* return type of a (possibly
 // lowered) call's target function, preserving type aliases. Method calls are
 // lowered to ident calls (`Recv__method(recv, ...)`) before codegen, and the
-// call node's own `.typ` annotation has aliases resolved away (e.g. `?NodeId`
+// call node's own `.typ_text()` annotation has aliases resolved away (e.g. `?NodeId`
 // becomes `?int`), which makes the optional C type name appear to differ from
 // the callee's signature. The declared type read from `fn_ret_types`/the fn decl
 // keeps the alias, so propagating `return call()` is recognised as valid.
+@[direct_array_access]
 fn (g &FlatGen) declared_call_return_type(call_id flat.NodeId) types.Type {
+	idx := int(call_id)
+	if idx >= 0 {
+		mut memo := g.body_context_type_memo()
+		if !isnil(memo) && memo.call_ret_gens.len > 0 {
+			slot := idx & usable_expr_type_memo_mask
+			if memo.call_ret_gens[slot] == memo.generation && memo.call_ret_ids[slot] == idx {
+				return *memo.call_ret_values[slot]
+			}
+			result, canonical := g.declared_call_return_type_uncached(call_id)
+			memo.call_ret_ids[slot] = idx
+			memo.call_ret_gens[slot] = memo.generation
+			memo.call_ret_values[slot] = if isnil(canonical) {
+				g.tc.intern_type_reference(result)
+			} else {
+				canonical
+			}
+			return result
+		}
+	}
+	result, _ := g.declared_call_return_type_uncached(call_id)
+	return result
+}
+
+// body_resolve_type is tc.resolve_type memoized for the nodes of the active body,
+// like usable_expr_type. Results with an unknown part stay uncached, as in the
+// checker's own resolve memo: a later registration can still resolve them.
+@[direct_array_access]
+fn (g &FlatGen) body_resolve_type(id flat.NodeId) types.Type {
+	idx := int(id)
+	if idx >= 0 {
+		mut memo := g.body_context_type_memo()
+		if !isnil(memo) && memo.resolve_gens.len > 0 {
+			slot := idx & usable_expr_type_memo_mask
+			if memo.resolve_gens[slot] == memo.generation && memo.resolve_ids[slot] == idx {
+				return *memo.resolve_values[slot]
+			}
+			result := g.tc.resolve_type(id)
+			if !cgen_type_contains_unknown(result) {
+				memo.resolve_ids[slot] = idx
+				memo.resolve_gens[slot] = memo.generation
+				memo.resolve_values[slot] = g.tc.intern_type_reference(result)
+			}
+			return result
+		}
+	}
+	return g.tc.resolve_type(id)
+}
+
+// body_resolve_type_reference preserves the canonical reference on body memo hits.
+// Unknown results remain uncached, just as in body_resolve_type.
+@[direct_array_access]
+fn (g &FlatGen) body_resolve_type_reference(id flat.NodeId) &types.Type {
+	idx := int(id)
+	if idx >= 0 {
+		mut memo := g.body_context_type_memo()
+		if !isnil(memo) && memo.resolve_gens.len > 0 {
+			slot := idx & usable_expr_type_memo_mask
+			if memo.resolve_gens[slot] == memo.generation && memo.resolve_ids[slot] == idx {
+				return memo.resolve_values[slot]
+			}
+			result := g.tc.resolve_type_reference(id)
+			if !cgen_type_contains_unknown(result) {
+				memo.resolve_ids[slot] = idx
+				memo.resolve_gens[slot] = memo.generation
+				memo.resolve_values[slot] = result
+			}
+			return result
+		}
+	}
+	return g.tc.resolve_type_reference(id)
+}
+
+// cgen_type_contains_unknown reports an unknown type anywhere in `typ`.
+fn cgen_type_contains_unknown(typ types.Type) bool {
+	match typ {
+		types.Primitive, types.Struct {
+			return false
+		}
+		types.Unknown {
+			return true
+		}
+		types.Alias {
+			return cgen_type_contains_unknown(typ.base_type)
+		}
+		types.Array {
+			return cgen_type_contains_unknown(typ.elem_type)
+		}
+		types.ArrayFixed {
+			return cgen_type_contains_unknown(typ.elem_type)
+		}
+		types.Map {
+			return cgen_type_contains_unknown(typ.key_type)
+				|| cgen_type_contains_unknown(typ.value_type)
+		}
+		types.Pointer {
+			return cgen_type_contains_unknown(typ.base_type)
+		}
+		types.OptionType {
+			return cgen_type_contains_unknown(typ.base_type)
+		}
+		types.ResultType {
+			return cgen_type_contains_unknown(typ.base_type)
+		}
+		types.FnType {
+			for param in typ.params {
+				if cgen_type_contains_unknown(param.typ) {
+					return true
+				}
+			}
+			return cgen_type_contains_unknown(typ.return_type)
+		}
+		types.MultiReturn {
+			for part in typ.types {
+				if cgen_type_contains_unknown(part) {
+					return true
+				}
+			}
+			return false
+		}
+		else {
+			return false
+		}
+	}
+}
+
+// body_context_type_memo returns the active body memo while the generator is in
+// that body's own declaration context, or nil (const initializers and struct
+// defaults resolve names in another context).
+@[inline]
+fn (g &FlatGen) body_context_type_memo() &UsableExprTypeMemo {
+	memo := g.usable_expr_type_memo
+	if isnil(memo) || !memo.active || g.const_init_depth > 0 || g.struct_default_module.len > 0 {
+		return unsafe { nil }
+	}
+	// The memo's module and file usually are the checker's own string objects:
+	// compare the bytes only when they are not.
+	cur_module := g.tc.cur_module
+	if memo.module.len != cur_module.len
+		|| (unsafe { memo.module.str != cur_module.str } && memo.module != cur_module) {
+		return unsafe { nil }
+	}
+	cur_file := g.tc.cur_file
+	if memo.file.len != cur_file.len
+		|| (unsafe { memo.file.str != cur_file.str } && memo.file != cur_file) {
+		return unsafe { nil }
+	}
+	return memo
+}
+
+// declared_call_return_type_uncached also returns the canonical interned reference of
+// the result when the lookup already holds one (declared fns), else nil.
+fn (g &FlatGen) declared_call_return_type_uncached(call_id flat.NodeId) (types.Type, &types.Type) {
 	if int(call_id) < 0 {
-		return types.Type(types.void_)
+		return types.Type(types.void_), unsafe { nil }
 	}
 	call_node_ref := g.a.node(call_id)
 	call_node := g.a.nodes[int(call_id)]
 	if call_node.kind != .call || call_node.children_count == 0 {
-		return types.Type(types.void_)
+		return types.Type(types.void_), unsafe { nil }
 	}
 	fn_node := g.a.child_node(call_node_ref, 0)
 	if fn_node.kind == .selector {
 		if ret := g.selector_call_return_type(fn_node) {
-			return ret
+			return ret, unsafe { nil }
 		}
 	} else if fn_node.kind == .ident {
 		// A local or parameter fn value takes precedence over same-named declarations.
 		if local_type := g.local_ident_type(fn_node.value) {
 			if local_fn := fn_type_from(local_type) {
-				return local_fn.return_type
+				return *local_fn.return_type, unsafe { nil }
 			}
 		}
-		if ret := g.module_c_fn_return_type(fn_node.value) {
-			return ret
-		}
-		if ret := g.fn_decl_return_type_for_call_name(fn_node.value) {
-			return ret
-		}
-		if ret := g.tc.fn_ret_types[fn_node.value] {
-			return ret
-		}
-		cfn := g.cname(fn_node.value)
-		if cfn != fn_node.value {
-			if ret := g.tc.fn_ret_types[cfn] {
-				return ret
-			}
+		found, ret, canonical := g.ident_callee_declared_return_type(fn_node.value)
+		if found {
+			return ret, canonical
 		}
 	}
 	// Indirect call through an fn-pointer value (local var, param, or struct field
@@ -6282,14 +6713,60 @@ fn (g &FlatGen) declared_call_return_type(call_id flat.NodeId) types.Type {
 	// and read the fn type's return. Unwrap alias (`type MakeArr = fn () [2]string`)
 	// and pointer layers first. Lets fixed-array-returning callbacks unwrap `.ret_arr`
 	// at the call site whether reached through a local, a param, or a struct field.
-	mut callee_t := types.unwrap_pointer(g.tc.resolve_type(g.a.child(&call_node, 0)))
+	mut callee_t := types.unwrap_pointer(g.body_resolve_type(g.a.child(&call_node, 0)))
 	for callee_t is types.Alias {
 		callee_t = types.unwrap_pointer((callee_t as types.Alias).base_type)
 	}
 	if callee_t is types.FnType {
-		return callee_t.return_type
+		return *callee_t.return_type, unsafe { nil }
 	}
-	return types.Type(types.void_)
+	return types.Type(types.void_), unsafe { nil }
+}
+
+// ident_callee_declared_return_type is the declaration part of
+// declared_call_return_type_uncached for a plain callee name: the module C
+// function table, the collected declarations and the checker signatures, in
+// that order. The answer depends only on the name and the body's module, so it
+// is memoized per body; a body calls the same few names many times.
+fn (g &FlatGen) ident_callee_declared_return_type(name string) (bool, types.Type, &types.Type) {
+	mut memo := g.body_context_type_memo()
+	if isnil(memo) || memo.callee_returns.len == 0 {
+		return g.ident_callee_declared_return_type_uncached(name)
+	}
+	slot := c_name_recent_slot(name) & (body_callee_return_slots - 1)
+	// The masked slot is in bounds; borrow the entry without copying its type.
+	entry := unsafe { &memo.callee_returns[slot] }
+	if entry.generation == memo.name_generation && entry.name == name {
+		return entry.found, entry.value, entry.canonical
+	}
+	found, ret, canonical := g.ident_callee_declared_return_type_uncached(name)
+	memo.callee_returns[slot] = BodyCalleeReturnQuery{
+		name:       name
+		generation: memo.name_generation
+		found:      found
+		value:      ret
+		canonical:  canonical
+	}
+	return found, ret, canonical
+}
+
+fn (g &FlatGen) ident_callee_declared_return_type_uncached(name string) (bool, types.Type, &types.Type) {
+	if ret := g.module_c_fn_return_type(name) {
+		return true, ret, unsafe { nil }
+	}
+	if rt := g.fn_decl_return_type_reference_for_call_name(name) {
+		return true, *rt, rt
+	}
+	if ret := g.tc.fn_ret_types[name] {
+		return true, ret, unsafe { nil }
+	}
+	cfn := g.cname(name)
+	if cfn != name {
+		if ret := g.tc.fn_ret_types[cfn] {
+			return true, ret, unsafe { nil }
+		}
+	}
+	return false, types.Type(types.void_), unsafe { nil }
 }
 
 fn (g &FlatGen) selector_call_return_type(fn_node flat.Node) ?types.Type {
@@ -6308,9 +6785,9 @@ fn (g &FlatGen) selector_call_return_type(fn_node flat.Node) ?types.Type {
 	// has no value type, so resolve it the same way gen_call does and read the declared return
 	// type. Without this a fixed-array such call's `_v_ret_*` wrapper is never unwrapped.
 	if base_node.kind == .ident && base_node.value.len > 0 {
-		base_is_local := g.tc.cur_scope.lookup(base_node.value) or { types.Type(types.void_) } !is types.Void
+		base_is_local := g.tc.cur_scope.lookup_id(base_node.name_id()) or { types.Type(types.void_) } !is types.Void
 		if !base_is_local {
-			if static_fn := g.static_method_fn_name(base_node.value, fn_node.value) {
+			if static_fn := g.static_method_fn_name(base_node.source_value_id(), fn_node.value) {
 				if ret := g.tc.fn_ret_types[static_fn] {
 					return ret
 				}
@@ -6326,27 +6803,21 @@ fn (g &FlatGen) selector_call_return_type(fn_node flat.Node) ?types.Type {
 	base_type := if base_type0 is types.Unknown || base_type0 is types.Void {
 		g.tc.resolve_type(base_id)
 	} else {
-		base_type0
+		*base_type0
 	}
 	clean_type := types.unwrap_pointer(base_type)
 	if fn_node.value == 'clone' && (clean_type is types.Array || clean_type is types.Map) {
 		return clean_type
 	}
-	mut receiver_name := clean_type.name()
-	if clean_type is types.Struct {
-		receiver_name = clean_type.name
-	} else if clean_type is types.Interface {
-		receiver_name = clean_type.name
-	} else if clean_type is types.Alias {
-		receiver_name = clean_type.name
-	}
+	receiver_name_id := clean_type.source_type_id()
+	receiver_name := flat.source_type_name(receiver_name_id)
 	if receiver_name.len == 0 {
 		return none
 	}
 	if ret := g.selector_fn_field_return_type(fn_node) {
 		return ret
 	}
-	if decl_key := g.interface_method_signature_key(receiver_name, fn_node.value) {
+	if decl_key := g.interface_method_signature_key(receiver_name_id, fn_node.value) {
 		if ret := g.tc.fn_ret_types[decl_key] {
 			return ret
 		}
@@ -6355,8 +6826,8 @@ fn (g &FlatGen) selector_call_return_type(fn_node flat.Node) ?types.Type {
 	if ret := g.tc.fn_ret_types[method_name] {
 		return ret
 	}
-	if receiver_name.contains('.') {
-		short_name := receiver_name.all_after_last('.')
+	if flat.source_type_shape(receiver_name_id).has(.dotted) {
+		short_name := flat.source_type_name(flat.source_type_syntax(receiver_name_id).unqualified())
 		short_method := '${short_name}.${fn_node.value}'
 		if ret := g.tc.fn_ret_types[short_method] {
 			return ret
@@ -6366,14 +6837,75 @@ fn (g &FlatGen) selector_call_return_type(fn_node flat.Node) ?types.Type {
 }
 
 fn (g &FlatGen) module_c_fn_return_type(name string) ?types.Type {
-	if !name.starts_with('C.') {
-		// A bare `getenv()` inside `os` calls os.getenv, not the same-named C.getenv.
-		if _ := g.fn_decl_return_type_in_current_module(name) {
-			return none
-		}
+	if name.starts_with('C.') {
+		module_name := g.tc.visible_c_fn_module(name) or { return none }
+		return module_keyed_type(g.tc.c_fn_module_ret_types, module_name, '', name)
 	}
-	raw_name := if name.starts_with('C.') { name } else { 'C.${name}' }
-	return g.tc.c_fn_module_ret_types['${g.tc.cur_module}\x01${raw_name}'] or { none }
+	// Most calls do not name a module C function; probe that table first.
+	ret := module_keyed_type(g.tc.c_fn_module_ret_types, g.tc.cur_module, 'C.', name) or {
+		return none
+	}
+	// A bare `getenv()` inside `os` calls os.getenv, not the same-named C.getenv.
+	if _ := g.fn_decl_return_type_reference_in_current_module(name) {
+		return none
+	}
+	return ret
+}
+
+const module_key_view_cap = 256
+
+// module_keyed_type reads `module\x01prefix+name` from a module-keyed table. Map
+// reads do not keep their key, so a short key is joined in a stack buffer instead
+// of a fresh allocation per lookup.
+@[direct_array_access]
+fn module_keyed_type(table map[string]types.Type, module_name string, prefix string, name string) ?types.Type {
+	key_len := module_name.len + 1 + prefix.len + name.len
+	if key_len > module_key_view_cap {
+		return table['${module_name}\x01${prefix}${name}'] or { none }
+	}
+	mut buf := [module_key_view_cap]u8{}
+	key := unsafe { joined_key_view(&buf[0], module_name, 1, prefix, 0, name) }
+	return table[key] or { none }
+}
+
+@[direct_array_access]
+fn module_keyed_type_reference(table map[string]&types.Type, module_name string, prefix string, name string) ?&types.Type {
+	key_len := module_name.len + 1 + prefix.len + name.len
+	if key_len > module_key_view_cap {
+		return table['${module_name}\x01${prefix}${name}'] or { none }
+	}
+	mut buf := [module_key_view_cap]u8{}
+	key := unsafe { joined_key_view(&buf[0], module_name, 1, prefix, 0, name) }
+	return table[key] or { none }
+}
+
+// joined_key_view writes `a`, the `sep` byte, `b`, the `sep2` byte (unless it is
+// zero) and `c` to `buf`, and returns a string over those bytes. The caller checks
+// that they fit. Map reads do not keep the view, and map inserts clone it.
+@[unsafe]
+fn joined_key_view(buf &u8, a string, sep u8, b string, sep2 u8, c string) string {
+	unsafe {
+		mut n := 0
+		if a.len > 0 {
+			vmemcpy(buf, a.str, a.len)
+			n = a.len
+		}
+		buf[n] = sep
+		n++
+		if b.len > 0 {
+			vmemcpy(buf + n, b.str, b.len)
+			n += b.len
+		}
+		if sep2 != 0 {
+			buf[n] = sep2
+			n++
+		}
+		if c.len > 0 {
+			vmemcpy(buf + n, c.str, c.len)
+			n += c.len
+		}
+		return tos(buf, n)
+	}
 }
 
 fn (g &FlatGen) selector_fn_field_return_type(fn_node flat.Node) ?types.Type {
@@ -6381,33 +6913,40 @@ fn (g &FlatGen) selector_fn_field_return_type(fn_node flat.Node) ?types.Type {
 		return none
 	}
 	base_type := types.unwrap_all_pointers(g.usable_expr_type(g.a.child(&fn_node, 0)))
-	receiver_name := base_type.name()
-	if receiver_name.len == 0 {
+	receiver_name_id := base_type.source_type_id()
+	if receiver_name_id == 0 {
 		return none
 	}
-	field_type := g.struct_field_type(receiver_name, fn_node.value) or { return none }
+	field_type := g.struct_field_type(receiver_name_id, fn_node.value) or { return none }
 	fn_type := fn_type_from(field_type) or { return none }
-	return fn_type.return_type
+	return *fn_type.return_type
 }
 
 fn (g &FlatGen) fn_decl_return_type_for_call_name(name string) ?types.Type {
+	rt := g.fn_decl_return_type_reference_for_call_name(name) or { return none }
+	return *rt
+}
+
+// fn_decl_return_type_reference_for_call_name returns the canonical interned return
+// type registered for the fn declaration that a call name refers to.
+fn (g &FlatGen) fn_decl_return_type_reference_for_call_name(name string) ?&types.Type {
 	if name.len == 0 {
 		return none
 	}
 	if !name.contains('.') {
-		if rt := g.fn_decl_return_type_in_current_module(name) {
+		if rt := g.fn_decl_return_type_reference_in_current_module(name) {
 			return rt
 		}
-	}
-	if !name.contains('.') && g.tc.cur_module.len > 0 && g.tc.cur_module !in ['main', 'builtin'] {
-		qname := '${g.tc.cur_module}.${name}'
-		if rt := g.fn_decl_ret_types[qname] {
-			return rt
-		}
-		cqname := g.cname(qname)
-		if cqname != qname {
-			if rt := g.fn_decl_ret_types[cqname] {
+		if g.tc.cur_module.len > 0 && g.tc.cur_module !in ['main', 'builtin'] {
+			qname := '${g.tc.cur_module}.${name}'
+			if rt := g.fn_decl_ret_types[qname] {
 				return rt
+			}
+			cqname := g.cname(qname)
+			if cqname != qname {
+				if rt := g.fn_decl_ret_types[cqname] {
+					return rt
+				}
 			}
 		}
 	}
@@ -6426,22 +6965,31 @@ fn (g &FlatGen) fn_decl_return_type_for_call_name(name string) ?types.Type {
 }
 
 fn (g &FlatGen) fn_decl_return_type_in_current_module(name string) ?types.Type {
-	if rt := g.fn_decl_ret_types[fn_decl_module_key(g.tc.cur_module, name)] {
+	rt := g.fn_decl_return_type_reference_in_current_module(name) or { return none }
+	return *rt
+}
+
+fn (g &FlatGen) fn_decl_return_type_reference_in_current_module(name string) ?&types.Type {
+	if rt := module_keyed_type_reference(g.fn_decl_ret_types, g.tc.cur_module, '', name) {
 		return rt
 	}
 	// Empty and `main` are equivalent source-module spellings.
 	if g.tc.cur_module == '' {
-		return g.fn_decl_ret_types[fn_decl_module_key('main', name)] or { none }
+		if rt := module_keyed_type_reference(g.fn_decl_ret_types, 'main', '', name) {
+			return rt
+		}
 	}
 	if g.tc.cur_module == 'main' {
-		return g.fn_decl_ret_types[fn_decl_module_key('', name)] or { none }
+		if rt := module_keyed_type_reference(g.fn_decl_ret_types, '', '', name) {
+			return rt
+		}
 	}
 	return none
 }
 
 fn fn_type_return_type(typ types.Type) types.Type {
 	if typ is types.FnType {
-		return typ.return_type
+		return *typ.return_type
 	}
 	if typ is types.Alias {
 		return fn_type_return_type(typ.base_type)
@@ -6475,7 +7023,7 @@ fn (g &FlatGen) expr_really_returns_optional(id flat.NodeId) bool {
 		return g.expr_really_returns_optional(g.a.child(&node, 0))
 	}
 	if node.kind == .ident {
-		typ := g.local_ident_type(node.value) or { g.usable_expr_type(id) }
+		typ := g.local_ident_type(node.value) or { *g.usable_expr_type(id) }
 		return type_is_optional_result(typ)
 	}
 	if node.kind == .call {
@@ -6492,7 +7040,7 @@ fn (g &FlatGen) expr_really_returns_optional(id flat.NodeId) bool {
 		if declared is types.OptionType || declared is types.ResultType {
 			return true
 		}
-		if fname := g.tc.resolved_call_name(id) {
+		if fname := g.resolved_call_name(id) {
 			ret_type := g.tc.fn_ret_types[fname] or { return false }
 			return ret_type is types.OptionType || ret_type is types.ResultType
 		}
@@ -6501,7 +7049,7 @@ fn (g &FlatGen) expr_really_returns_optional(id flat.NodeId) bool {
 }
 
 // optional_result_matches_base supports optional result matches base handling for FlatGen.
-fn (g &FlatGen) optional_result_matches_base(expr_type types.Type, base types.Type) bool {
+fn (g &FlatGen) optional_result_matches_base(expr_type &types.Type, base &types.Type) bool {
 	mut inner := types.Type(types.void_)
 	if expr_type is types.OptionType {
 		inner = expr_type.base_type
@@ -6520,7 +7068,7 @@ fn (g &FlatGen) optional_result_matches_base(expr_type types.Type, base types.Ty
 	return g.option_c_name_for_base(inner) == g.option_c_name_for_base(base)
 }
 
-fn (g &FlatGen) clone_call_matches_base(call_node flat.Node, base types.Type) bool {
+fn (g &FlatGen) clone_call_matches_base(call_node flat.Node, base &types.Type) bool {
 	mut node := call_node
 	for node.kind in [.expr_stmt, .paren] && node.children_count > 0 {
 		node = *g.a.child_node(&node, 0)
@@ -6542,7 +7090,7 @@ fn (g &FlatGen) clone_call_matches_base(call_node flat.Node, base types.Type) bo
 	receiver_type := if receiver_type0 is types.Unknown || receiver_type0 is types.Void {
 		g.tc.resolve_type(base_id)
 	} else {
-		receiver_type0
+		*receiver_type0
 	}
 	clean_receiver := types.unwrap_pointer(receiver_type)
 	clean_base := types.unwrap_pointer(base)
@@ -6555,12 +7103,12 @@ fn (g &FlatGen) clone_call_matches_base(call_node flat.Node, base types.Type) bo
 		return true
 	}
 	receiver := if clean_receiver is types.Alias {
-		clean_receiver.base_type
+		*clean_receiver.base_type
 	} else {
 		clean_receiver
 	}
 	expected := if clean_base is types.Alias {
-		clean_base.base_type
+		*clean_base.base_type
 	} else {
 		clean_base
 	}
@@ -6583,22 +7131,131 @@ fn (g &FlatGen) clone_call_matches_base(call_node flat.Node, base types.Type) bo
 
 // option_c_name_for_base returns the C optional type name used for a `?base`/`!base`
 // value, mirroring optional_type_name without its side effects.
-fn (g &FlatGen) option_c_name_for_base(base types.Type) string {
+fn (g &FlatGen) option_c_name_for_base(base &types.Type) string {
 	if base is types.Void {
 		return '__v_option'
 	}
-	inner_ct := g.tc.c_type(base)
+	inner_ct := g.enum_pointer_c_type(base) or { g.tc.c_type(base) }
 	if inner_ct == 'int' {
 		return '__v_option'
 	}
 	return '__v_option_' + inner_ct.replace('*', 'ptr').replace(' ', '_')
 }
 
-fn (g &FlatGen) expr_is_nil_pointer_payload(id flat.NodeId, base types.Type) bool {
+fn (g &FlatGen) expr_is_nil_pointer_payload(id flat.NodeId, base &types.Type) bool {
 	if !g.type_accepts_nil_pointer(base) {
 		return false
 	}
 	return g.expr_is_nil_value(id)
+}
+
+// gen_autofree_print_fresh_arg frees a fresh string passed straight to a
+// print-family builtin, as in `println(i)` (lowered to `println(int.str(i))`) or
+// `println(a + b)`. The print builtins only read their argument, and the argument
+// is a call that always returns new storage (or a literal), so nothing else can
+// refer to it after the call.
+fn (mut g FlatGen) gen_autofree_print_fresh_arg(id flat.NodeId, node flat.Node) bool {
+	if !g.tc.autofree_mode || node.kind != .call || node.children_count != 2 {
+		return false
+	}
+	fn_id := g.a.child(&node, 0)
+	fn_node := g.a.nodes[int(fn_id)]
+	if fn_node.kind != .ident || fn_node.value !in ['println', 'print', 'eprintln', 'eprint'] {
+		return false
+	}
+	resolved := g.resolved_call_name(id) or { '' }
+	if resolved !in ['', fn_node.value, 'builtin.${fn_node.value}']
+		|| g.fn_value_call_param_types(fn_id) != none {
+		return false
+	}
+	arg_id := g.a.child(&node, 1)
+	if g.usable_expr_type(arg_id) !is types.String || !g.autofree_expr_is_fresh_string(arg_id) {
+		return false
+	}
+	tmp := '__print_fresh_arg_${g.tmp_count}'
+	g.tmp_count++
+	g.assert_expr_overrides[int(arg_id)] = tmp
+	call := g.expr_to_string(id).trim_left(' \t')
+	g.assert_expr_overrides.delete(int(arg_id))
+	if !call.contains(tmp) {
+		return false
+	}
+	g.writeln('{')
+	g.indent++
+	g.write('string ${tmp} = ')
+	g.gen_expr(arg_id)
+	g.writeln(';')
+	g.write(call)
+	g.writeln(';')
+	g.writeln('string__free(&${tmp});')
+	g.indent--
+	g.writeln('}')
+	return true
+}
+
+// autofree_expr_is_fresh_string reports whether the string expression `id` always
+// evaluates to newly allocated storage (or a literal, which `string.free` skips),
+// so a caller that only reads it can free it right after the call.
+fn (g &FlatGen) autofree_expr_is_fresh_string(id flat.NodeId) bool {
+	if int(id) < 0 || int(id) >= g.a.nodes.len {
+		return false
+	}
+	node := g.a.nodes[int(id)]
+	match node.kind {
+		.string_interp {
+			return true
+		}
+		.paren {
+			return node.children_count == 1 && g.autofree_expr_is_fresh_string(g.a.child(&node, 0))
+		}
+		.call {
+			fn_id := g.a.child(&node, 0)
+			fn_node := g.a.nodes[int(fn_id)]
+			if fn_node.kind != .ident || g.fn_value_call_param_types(fn_id) != none {
+				return false
+			}
+			name := g.call_target_name(fn_id)
+			resolved := g.resolved_call_name(id) or { name }
+			return name == resolved && (autofree_fresh_string_fn(name)
+				|| g.autofree_stdlib_fresh_string_fn(name))
+		}
+		else {
+			return false
+		}
+	}
+}
+
+// Integer.str returns the decimal bytestr copy, or the static zero literal.
+// Bind this existing fresh-result contract to the shipped declaration: a user
+// module may also declare a big.Integer.str method that returns borrowed text.
+fn (g &FlatGen) autofree_stdlib_fresh_string_fn(name string) bool {
+	if name !in ['big.Integer.str', 'math.big.Integer.str'] || g.compiler_vroot.len == 0 {
+		return false
+	}
+	declared_file := g.tc.fn_type_files[name] or { return false }
+	expected_file := os.join_path(g.compiler_vroot, 'vlib', 'math', 'big', 'integer.v')
+	return os.real_path(declared_file) == os.real_path(expected_file)
+}
+
+// autofree_fresh_string_fn reports whether the builtin `name` always returns a
+// newly allocated string (or a literal). Most string methods may return their
+// receiver or a slice of it, so they are not listed.
+fn autofree_fresh_string_fn(name string) bool {
+	if name in ['string__plus', 'string.plus', 'string.clone', 'string__clone', 'string.str',
+		'string__str', 'strconv__format_int', 'strconv.format_int', 'strconv__format_uint',
+		'strconv.format_uint'] {
+		return true
+	}
+	if name.ends_with('.str') || name.ends_with('__str') {
+		receiver := if name.ends_with('.str') {
+			name.all_before_last('.')
+		} else {
+			name.all_before_last('__')
+		}
+		return receiver in ['i8', 'i16', 'i32', 'int', 'i64', 'isize', 'u8', 'byte', 'u16', 'u32',
+			'u64', 'uint', 'f32', 'f64', 'rune', 'bool', 'int_literal', 'float_literal']
+	}
+	return false
 }
 
 fn (mut g FlatGen) gen_autofree_discarded_owned_call(id flat.NodeId, node flat.Node) bool {
@@ -6630,7 +7287,7 @@ fn (mut g FlatGen) gen_autofree_discarded_owned_call(id flat.NodeId, node flat.N
 	return true
 }
 
-fn (g &FlatGen) type_accepts_nil_pointer(typ types.Type) bool {
+fn (g &FlatGen) type_accepts_nil_pointer(typ &types.Type) bool {
 	if typ is types.Pointer {
 		return true
 	}
@@ -6682,22 +7339,21 @@ fn (g &FlatGen) generated_variant_access_type(id flat.NodeId) ?types.Type {
 	if int(id) < 0 || int(id) >= g.a.nodes.len {
 		return none
 	}
-	node := g.a.nodes[int(id)]
+	// Called for most expression nodes; borrow the node instead of copying it.
+	node := unsafe { &g.a.nodes[int(id)] }
 	if node.kind == .selector {
-		params := node.generic_params()
-		for i, param in params {
-			if param == '__v3_generated_variant_access' && i + 1 < params.len {
-				if node.typ.starts_with('&') {
-					return g.parse_node_type(&node)
-				}
-				return g.tc.parse_type(params[i + 1])
+		variant_id := node.generated_variant_type_id()
+		if variant_id != 0 {
+			if flat.source_type_shape(node.typ).has(.pointer) {
+				return g.parse_node_type(node)
 			}
+			return *g.tc.parse_type(variant_id)
 		}
 	}
 	if node.kind in [.prefix, .paren] && node.children_count > 0 {
-		if typ := g.generated_variant_access_type(g.a.child(&node, 0)) {
+		if typ := g.generated_variant_access_type(g.a.child(node, 0)) {
 			if node.kind == .prefix && node.op == .mul && typ is types.Pointer {
-				return typ.base_type
+				return *typ.base_type
 			}
 			return typ
 		}
@@ -6737,8 +7393,8 @@ fn (mut g FlatGen) gen_generated_variant_access_selector(node flat.Node, base_id
 	return true
 }
 
-@[direct_array_access]
-fn (g &FlatGen) usable_expr_type(id flat.NodeId) types.Type {
+@[direct_array_access; inline]
+fn (g &FlatGen) usable_expr_type(id flat.NodeId) &types.Type {
 	idx := int(id)
 	if idx >= 0 && !isnil(g.usable_expr_type_memo) {
 		mut memo := g.usable_expr_type_memo
@@ -6747,29 +7403,43 @@ fn (g &FlatGen) usable_expr_type(id flat.NodeId) types.Type {
 			if memo.gens[slot] == memo.generation && memo.ids[slot] == idx {
 				return memo.values[slot]
 			}
-			result := g.usable_expr_type_uncached(id)
+		}
+	}
+	return g.usable_expr_type_memo_miss(id)
+}
+
+@[direct_array_access]
+fn (g &FlatGen) usable_expr_type_memo_miss(id flat.NodeId) &types.Type {
+	idx := int(id)
+	if idx >= 0 && !isnil(g.usable_expr_type_memo) {
+		mut memo := g.usable_expr_type_memo
+		if memo.active {
+			slot := idx & usable_expr_type_memo_mask
+			result := g.usable_expr_type_reference_uncached(id)
 			memo.ids[slot] = idx
 			memo.gens[slot] = memo.generation
 			memo.values[slot] = result
 			return result
 		}
 	}
-	return g.usable_expr_type_uncached(id)
+	return g.usable_expr_type_reference_uncached(id)
 }
 
-fn (g &FlatGen) usable_expr_type_uncached(id flat.NodeId) types.Type {
+// usable_expr_type_reference_uncached retains checker and child references so
+// repeated resolution does not copy and reintern an already canonical type.
+fn (g &FlatGen) usable_expr_type_reference_uncached(id flat.NodeId) &types.Type {
 	if int(id) >= 0 && int(id) < g.a.nodes.len {
 		// Type resolution reads this AST; borrowing avoids promoting a copied node.
 		node := unsafe { &g.a.nodes[int(id)] }
 		if node.kind in [.string_literal, .string_interp] {
-			return types.builtin_type_value('string')
+			return g.tc.intern_type_reference(types.builtin_type_value('string'))
 		}
 		if node.kind == .prefix && node.children_count > 0 {
 			// Lowering can insert a storage dereference around mutable map values.
 			// Its child keeps the source value type while the prefix annotation is
 			// the semantic type after removing only the hidden C storage layer.
 			// Prefer that exact annotation before deriving a source-level `*p` type.
-			if node.typ.len > 0 {
+			if node.typ != 0 {
 				annotated := g.tc.parse_type(node.typ)
 				usable_pointer := annotated is types.Pointer
 					&& !decl_annotation_is_unusable(annotated, node.typ)
@@ -6777,18 +7447,23 @@ fn (g &FlatGen) usable_expr_type_uncached(id flat.NodeId) types.Type {
 					return annotated
 				}
 			}
-			child_type := g.usable_expr_type(g.a.child(node, 0))
-			if node.op == .amp {
-				return types.Type(types.Pointer{
-					base_type: child_type
-				})
-			}
-			if node.op == .mul && child_type is types.Pointer {
-				return child_type.base_type
+			if node.op in [.amp, .mul] {
+				child_type := g.usable_expr_type(g.a.child(node, 0))
+				if node.op == .amp {
+					return g.tc.intern_type_reference(types.Type(types.Pointer{
+						base_type: child_type
+					}))
+				}
+				pointer := unalias_type(child_type)
+				if pointer is types.Pointer {
+					return pointer.base_type
+				}
 			}
 		}
-		if typ := g.generated_variant_access_type(id) {
-			return typ
+		if node.kind in [.selector, .prefix, .paren] {
+			if typ := g.generated_variant_access_type(id) {
+				return g.tc.intern_type_reference(typ)
+			}
 		}
 		if node.kind in [.expr_stmt, .paren] && node.children_count > 0 {
 			return g.usable_expr_type(g.a.child(node, 0))
@@ -6797,40 +7472,52 @@ fn (g &FlatGen) usable_expr_type_uncached(id flat.NodeId) types.Type {
 			return g.usable_expr_type(g.a.child(node, node.children_count - 1))
 		}
 		if node.kind == .lock_expr {
-			return g.tc.expr_type(id) or { g.lock_expr_result_type(*node) }
+			return g.tc.expr_type_reference(id) or { g.tc.intern_type_reference(g.lock_expr_result_type(*node)) }
 		}
-		if node.kind in [.as_expr, .cast_expr] && node.value.len > 0 {
-			target_type := g.canonical_import_alias_type_in_file(node.value, g.node_source_file(node))
-			if !decl_annotation_is_unusable(target_type, node.value) {
-				return target_type
+		if node.kind in [.as_expr, .cast_expr] {
+			target_id := node.source_value_id()
+			if target_id != 0 {
+				target_type := g.canonical_import_alias_type_in_file(target_id, g.node_source_file(node))
+				if !decl_annotation_is_unusable(target_type, target_id) {
+					return g.tc.intern_type_reference(target_type)
+				}
 			}
 		}
 		if node.kind == .fn_literal || node.kind == .lambda_expr {
-			if typ := g.tc.expr_type(id) {
+			if typ := g.tc.expr_type_reference(id) {
 				if fnt := fn_type_from(typ) {
-					return types.Type(fnt)
+					return g.tc.intern_type_reference(types.Type(fnt))
 				}
 			}
-			resolved := g.tc.resolve_type(id)
+			resolved := g.body_resolve_type(id)
 			if fnt := fn_type_from(resolved) {
-				return types.Type(fnt)
+				return g.tc.intern_type_reference(types.Type(fnt))
 			}
 		}
 		if node.kind == .ident {
 			if typ := g.current_param_type(node.value) {
-				return typ
-			}
-			if typ := g.tc.expr_type(id) {
-				if typ !is types.Unknown && typ !is types.Void
-					&& !g.type_contains_generic_placeholder(typ) {
-					return typ
+				// *A `shared T` parameter is typed `&T` (its wrapper pointer), but the
+				// identifier is emitted as the wrapper's `val`, a `T` value, as for a
+				// `shared` local.
+				if typ is types.Pointer && g.local_shared_storage_by_owner.len > 0
+					&& g.local_storage_is_shared(node.value) {
+					return typ.base_type
 				}
+				return typ
 			}
 			// A global's C declaration follows its registered storage type. Its
 			// lowered annotation can name a different view (`&[3]int` for storage
 			// declared as `int*`), so indexing must not switch to that view.
-			if !g.ident_is_local_binding(node.value) {
+			// Reannotation can also retain the type of a same-named guard local.
+			is_local := g.cur_scope_has_local_name(node.value)
+			if !is_local {
 				if typ := g.global_type_for_ident(node.value) {
+					return g.tc.intern_type_reference(typ)
+				}
+			}
+			if typ := g.tc.expr_type_reference(id) {
+				if typ !is types.Unknown && typ !is types.Void
+					&& !g.type_contains_generic_placeholder(typ) {
 					return typ
 				}
 			}
@@ -6839,28 +7526,28 @@ fn (g &FlatGen) usable_expr_type_uncached(id flat.NodeId) types.Type {
 			// longer follows the lexical scope of this identifier. A `shared T`
 			// annotation parses as `T`, without the pointer the local is stored as,
 			// so `&local` would be taken once more.
-			if node.typ.len > 0 && !node.typ.trim_space().starts_with('shared ') {
-				annotated := g.parse_node_type(node)
-				if !decl_annotation_is_unusable(annotated, node.typ)
-					&& !g.type_contains_generic_placeholder(annotated) {
+			if node.typ != 0 {
+				if annotated := g.usable_ident_annotation_type(node.typ) {
 					return annotated
 				}
 			}
 			// The checker's current scope can contain a same-named local from a
 			// different function (`batch := []Request` versus `batch := []Response`).
-			if typ := g.tc.cur_scope.lookup(node.value) {
+			if typ := g.tc.cur_scope.lookup_id(node.name_id()) {
 				if typ !is types.Void {
-					return typ
+					return g.tc.intern_type_reference(typ)
 				}
 			}
-			if typ := g.global_type_for_ident(node.value) {
-				return typ
+			if is_local {
+				if typ := g.global_type_for_ident(node.value) {
+					return g.tc.intern_type_reference(typ)
+				}
 			}
 			if typ := g.const_ident_type(node.value) {
-				return typ
+				return g.tc.intern_type_reference(typ)
 			}
 			if typ := g.fn_value_type_for_ident(node.value) {
-				return typ
+				return g.tc.intern_type_reference(typ)
 			}
 		}
 		if node.kind == .selector && node.children_count > 0 {
@@ -6869,55 +7556,48 @@ fn (g &FlatGen) usable_expr_type_uncached(id flat.NodeId) types.Type {
 				if storage := g.current_module_selector_const_name(base_node.value, node.value) {
 					if typ := g.tc.const_types[storage] {
 						if typ !is types.Unknown && typ !is types.Void {
-							return typ
+							return g.tc.intern_type_reference(typ)
 						}
 					}
 				}
 			}
 			base_type0 := g.usable_expr_type(g.a.child(node, 0))
 			base_type := types.unwrap_pointer(base_type0)
-			collection_base_type := cgen_unalias_type(base_type)
+			collection_base_type := unalias_type(base_type)
 			if collection_base_type is types.Array || collection_base_type is types.ArrayFixed {
-				if typ := g.usable_struct_field_type('array', node.value) {
+				if typ := g.usable_struct_field_type_reference(flat.source_type_id('array'), node.value) {
 					return typ
 				}
 			}
 			if collection_base_type is types.Map {
-				if typ := g.usable_struct_field_type('map', node.value) {
+				if typ := g.usable_struct_field_type_reference(flat.source_type_id('map'), node.value) {
 					return typ
 				}
 			}
+			// usable_struct_field_type consults checker_struct_field_type first, so a
+			// miss there is a miss of the checker's field table as well.
 			if base_type is types.Struct {
-				if typ := g.usable_struct_field_type(base_type.name, node.value) {
-					return typ
-				}
-				if typ := g.checker_struct_field_type(base_type.name, node.value) {
+				if typ := g.usable_struct_field_type_reference(base_type.source_type_id(), node.value) {
 					return typ
 				}
 			}
 			if base_type is types.Alias {
 				if base_type.base_type is types.Struct {
-					if typ := g.usable_struct_field_type(base_type.base_type.name, node.value) {
-						return typ
-					}
-					if typ := g.checker_struct_field_type(base_type.base_type.name, node.value) {
+					if typ := g.usable_struct_field_type_reference(base_type.base_type.source_type_id(), node.value) {
 						return typ
 					}
 				}
 			}
 			if base_type is types.String {
-				if typ := g.usable_struct_field_type('string', node.value) {
-					return typ
-				}
-				if typ := g.checker_struct_field_type('string', node.value) {
+				if typ := g.usable_struct_field_type_reference(flat.source_type_string, node.value) {
 					return typ
 				}
 			}
 			if typ := g.sum_shared_field_type(base_type0, node.value) {
-				return typ
+				return g.tc.intern_type_reference(typ)
 			}
 			if info := g.sum_unique_variant_field_info(base_type0, node.value) {
-				return info.typ
+				return g.tc.intern_type_reference(info.typ)
 			}
 		}
 		if node.kind == .index && node.children_count > 0 {
@@ -6928,15 +7608,15 @@ fn (g &FlatGen) usable_expr_type_uncached(id flat.NodeId) types.Type {
 			if is_slice {
 				slice_type := base_type
 				if base_type is types.Array {
-					return slice_type
+					return g.tc.intern_type_reference(slice_type)
 				}
 				if base_type is types.ArrayFixed {
-					return types.Type(types.Array{
+					return g.tc.intern_type_reference(types.Type(types.Array{
 						elem_type: base_type.elem_type
-					})
+					}))
 				}
 				if base_type is types.String {
-					return types.builtin_type_value('string')
+					return g.tc.intern_type_reference(types.builtin_type_value('string'))
 				}
 			}
 			if base_type is types.Array {
@@ -6949,30 +7629,30 @@ fn (g &FlatGen) usable_expr_type_uncached(id flat.NodeId) types.Type {
 				return base_type.value_type
 			}
 			if base_type is types.String {
-				return types.builtin_type_value('u8')
+				return g.tc.intern_type_reference(types.builtin_type_value('u8'))
 			}
 		}
 		if node.kind == .call && node.children_count > 0 {
 			fn_node := g.a.child_node(node, 0)
 			if fn_node.kind == .ident && fn_node.value == 'malloc' {
-				if typ := g.tc.expr_type(id) {
+				if typ := g.tc.expr_type_reference(id) {
 					if typ !is types.Unknown && typ !is types.Void {
 						return typ
 					}
 				}
 			}
 			if ret := g.specialized_selector_method_call_return_type(*node, fn_node) {
-				return ret
+				return g.tc.intern_type_reference(ret)
 			}
-			if node.typ.len > 0 {
-				node_type := g.parse_node_type(node)
+			if node.typ != 0 {
+				node_type := g.parse_node_type_reference(node)
 				if !decl_annotation_is_unusable(node_type, node.typ) {
 					if node_type is types.Pointer && node_type.base_type is types.Char
 						&& fn_node.kind == .ident {
 						if ret := g.fn_decl_return_type_for_call_name(fn_node.value) {
 							is_string := ret is types.String
 							if is_string {
-								return ret
+								return g.tc.intern_type_reference(ret)
 							}
 						}
 					}
@@ -6980,32 +7660,89 @@ fn (g &FlatGen) usable_expr_type_uncached(id flat.NodeId) types.Type {
 				}
 			}
 			if map_return_type := g.array_map_call_return_type(*node, fn_node) {
-				return map_return_type
+				return g.tc.intern_type_reference(map_return_type)
 			}
 			if arr_return_type := g.array_method_call_return_type(fn_node) {
-				return arr_return_type
+				return g.tc.intern_type_reference(arr_return_type)
 			}
 			if fn_node.kind == .ident {
-				if typ := g.tc.cur_scope.lookup(fn_node.value) {
+				if typ := g.tc.cur_scope.lookup_id(fn_node.name_id()) {
 					ret := fn_type_return_type(typ)
 					if ret !is types.Unknown && ret !is types.Void {
-						return ret
+						return g.tc.intern_type_reference(ret)
 					}
 				}
 				if ret := g.fn_decl_return_type_for_call_name(fn_node.value) {
 					if ret !is types.Unknown && ret !is types.Void {
-						return ret
+						return g.tc.intern_type_reference(ret)
 					}
 				}
 			}
 		}
 	}
-	if typ := g.tc.expr_type(id) {
+	if typ := g.tc.expr_type_reference(id) {
 		if typ !is types.Unknown && typ !is types.Void {
 			return typ
 		}
+	} else {
+		// Without a checked type, resolve_type_reference reaches resolve_type_slow,
+		// whose answer for these kinds is fixed by the node alone; skip the body
+		// memo and the checker's dispatch for them.
+		if int(id) >= 0 && int(id) < g.a.nodes.len {
+			if fixed := g.fixed_unchecked_node_type(unsafe { &g.a.nodes[int(id)] }) {
+				return g.tc.intern_type_reference(fixed)
+			}
+		}
 	}
-	return g.tc.resolve_type(id)
+	return g.body_resolve_type_reference(id)
+}
+
+// fixed_unchecked_node_type mirrors the checker's resolution of a node that has
+// no checked expression type when that resolution does not depend on operands,
+// scopes or memos: resolve_type_slow's literal table, the comparison/logical
+// operator rule of resolve_type_nonliteral, which precedes every operand read
+// (and is only bypassed by a diagnostic on the node, so it is skipped when any
+// diagnostics exist), and its rule for an unannotated `!x`, which only the
+// address-of and translated-file arithmetic rules precede.
+fn (g &FlatGen) fixed_unchecked_node_type(node &flat.Node) ?types.Type {
+	match node.kind {
+		.int_literal {
+			if g.tc.translated_files.len == 0 {
+				return types.Type(types.int_)
+			}
+		}
+		.float_literal {
+			return types.Type(types.f64_)
+		}
+		.bool_literal {
+			return types.Type(types.bool_)
+		}
+		.char_literal {
+			if !node.value.starts_with('c:') {
+				return types.Type(types.rune_)
+			}
+		}
+		.nil_literal {
+			return types.Type(types.voidptr_)
+		}
+		.sizeof_expr, .offsetof_expr {
+			return types.Type(types.u32_)
+		}
+		.infix {
+			if g.tc.errors.len == 0
+				&& node.op in [.eq, .ne, .lt, .gt, .le, .ge, .logical_and, .logical_or] {
+				return types.Type(types.bool_)
+			}
+		}
+		.prefix {
+			// An unannotated `!x` is a bool before its operand is read.
+			if node.op == .not && node.typ == 0 {
+				return types.Type(types.bool_)
+			}
+		}
+		else {}
+	}
+	return none
 }
 
 fn (g &FlatGen) specialized_selector_method_call_return_type(node flat.Node, fn_node flat.Node) ?types.Type {
@@ -7013,33 +7750,88 @@ fn (g &FlatGen) specialized_selector_method_call_return_type(node flat.Node, fn_
 		return none
 	}
 	receiver_type := types.unwrap_pointer(g.usable_expr_type(g.a.child(&fn_node, 0)))
-	mut receiver_names := [receiver_type.name()]
-	if receiver_type is types.Alias {
-		receiver_names << receiver_type.base_type.name()
+	if ret := g.specialized_receiver_method_call_return_type(node, receiver_type.source_type_id(), fn_node.value) {
+		return ret
 	}
-	for receiver_name in receiver_names {
-		if receiver_name.len == 0 {
-			continue
-		}
-		if decl_key := g.tc.interface_method_signature_key(receiver_name, fn_node.value) {
-			_, ret := g.tc.specialized_interface_method_signature(receiver_name, decl_key)
-			if ret !is types.Unknown && ret !is types.Void {
-				return ret
-			}
-		}
-		resolved_method := g.resolve_method_name(receiver_name, fn_node.value)
-		method_name := if resolved_method.len > 0 {
-			resolved_method
-		} else {
-			'${receiver_name}.${fn_node.value}'
-		}
-		if specialized := g.specialized_generic_method_name_for_call_args(node, method_name, int(node.children_count)) {
-			if ret := g.tc.fn_ret_types[specialized] {
-				return ret
-			}
+	if receiver_type is types.Alias {
+		return g.specialized_receiver_method_call_return_type(node, receiver_type.base_type.source_type_id(),
+			fn_node.value)
+	}
+	return none
+}
+
+fn (g &FlatGen) specialized_receiver_method_call_return_type(node flat.Node, receiver_id u32, method string) ?types.Type {
+	if receiver_id == 0 {
+		return none
+	}
+	query := g.receiver_method_query(receiver_id, method)
+	if query.has_ret {
+		return query.ret
+	}
+	if specialized := g.specialized_generic_method_name_for_call_args(node, query.method_name, int(node.children_count)) {
+		if ret := g.tc.fn_ret_types[specialized] {
+			return ret
 		}
 	}
 	return none
+}
+
+// receiver_method_query resolves the call-independent part of a method call on a
+// receiver spelling: an interface signature's return type, or the method's name.
+// Method calls on one receiver type recur within a body, so it is memoized there.
+@[direct_array_access]
+fn (g &FlatGen) receiver_method_query(receiver_id u32, method string) BodyMethodQuery {
+	mut memo := g.body_context_type_memo()
+	if isnil(memo) || memo.method_queries.len == 0 {
+		return g.receiver_method_query_uncached(receiver_id, method)
+	}
+	slot := body_owner_member_slot(receiver_id, method, body_method_query_slots)
+	// The masked slot is in bounds; borrow the entry without copying it.
+	entry := unsafe { &memo.method_queries[slot] }
+	if entry.generation == memo.name_generation && entry.type_id == receiver_id
+		&& entry.method == method {
+		return *entry
+	}
+	mut query := g.receiver_method_query_uncached(receiver_id, method)
+	query.generation = memo.name_generation
+	memo.method_queries[slot] = query
+	return query
+}
+
+fn (g &FlatGen) receiver_method_query_uncached(receiver_id u32, method string) BodyMethodQuery {
+	if decl_key := g.tc.interface_method_signature_key(receiver_id, method) {
+		_, ret := g.tc.specialized_interface_method_signature(receiver_id, decl_key)
+		if ret !is types.Unknown && ret !is types.Void {
+			return BodyMethodQuery{
+				type_id: receiver_id
+				method:  method
+				has_ret: true
+				ret:     ret
+			}
+		}
+	}
+	resolved_method := g.resolve_method_name(receiver_id, method)
+	return BodyMethodQuery{
+		type_id:     receiver_id
+		method:      method
+		method_name: if resolved_method.len > 0 {
+			resolved_method
+		} else {
+			'${flat.source_type_name(receiver_id)}.${method}'
+		}
+	}
+}
+
+// body_owner_member_slot hashes an owner spelling ID and a member name into a
+// power-of-two slot table; the entries compare the complete key.
+@[inline]
+fn body_owner_member_slot(owner_id u32, member string, slots int) int {
+	mut hash := owner_id * 16777619 ^ u32(member.len)
+	if member.len > 0 {
+		hash = hash * 16777619 ^ u32(member[0])
+		hash = hash * 16777619 ^ u32(member[member.len - 1])
+	}
+	return int((hash ^ (hash >> 15)) & u32(slots - 1))
 }
 
 fn (g &FlatGen) fn_value_type_for_ident(name string) ?types.Type {
@@ -7059,22 +7851,15 @@ fn (g &FlatGen) fn_value_type_for_ident(name string) ?types.Type {
 	for candidate in candidates {
 		params := g.fn_decl_param_types[candidate] or { continue }
 		ret := g.fn_decl_ret_types[candidate] or {
-			g.tc.fn_ret_types[candidate] or { types.Type(types.void_) }
+			fallback := g.tc.fn_ret_types[candidate] or { types.Type(types.void_) }
+			g.tc.intern_type_reference(fallback)
 		}
-		return types.Type(types.FnType{
-			params:      params.clone()
-			is_variadic: g.fn_decl_variadic[candidate] or { false }
-			return_type: ret
-		})
+		return types.Type(g.tc.variadic_fn_type(params, ret, []bool{}, g.fn_decl_variadic[candidate] or { false }))
 	}
 	for candidate in candidates {
 		params := g.tc.fn_param_types[candidate] or { continue }
 		ret := g.tc.fn_ret_types[candidate] or { types.Type(types.void_) }
-		return types.Type(types.FnType{
-			params:      params.clone()
-			is_variadic: g.tc.fn_variadic[candidate] or { false }
-			return_type: ret
-		})
+		return types.Type(g.tc.variadic_fn_type(params, &ret, []bool{}, g.tc.fn_variadic[candidate] or { false }))
 	}
 	return none
 }
@@ -7082,7 +7867,7 @@ fn (g &FlatGen) fn_value_type_for_ident(name string) ?types.Type {
 fn (g &FlatGen) decl_rhs_fn_value_type(rhs_id flat.NodeId) ?types.Type {
 	rhs_type := g.usable_expr_type(rhs_id)
 	if _ := fn_type_from(rhs_type) {
-		return rhs_type
+		return *rhs_type
 	}
 	return none
 }
@@ -7095,7 +7880,7 @@ fn (g &FlatGen) array_method_call_return_type(fn_node &flat.Node) ?types.Type {
 	receiver_arr := array_like_type(receiver_type) or { return none }
 	match fn_node.value {
 		'first', 'last', 'pop', 'pop_left' {
-			return receiver_arr.elem_type
+			return *receiver_arr.elem_type
 		}
 		'filter', 'clone', 'reverse', 'sort', 'sorted', 'repeat', 'repeat_to_depth' {
 			return types.Type(receiver_arr)
@@ -7125,64 +7910,128 @@ fn (g &FlatGen) array_map_call_return_type(node flat.Node, fn_node &flat.Node) ?
 }
 
 // type_names_match returns type names match data for FlatGen.
-fn (g &FlatGen) type_names_match(a types.Type, b types.Type) bool {
-	a_name := a.name()
-	b_name := b.name()
-	if a_name.len == 0 || b_name.len == 0 {
+fn (g &FlatGen) type_names_match(a &types.Type, b &types.Type) bool {
+	a_id := a.source_type_id()
+	b_id := b.source_type_id()
+	if a_id == 0 || b_id == 0 {
 		return false
 	}
-	if a_name == b_name {
+	if a_id == b_id {
 		return true
 	}
-	return short_module_type_texts_equal(a_name, b_name)
+	return short_module_type_ids_equal(a_id, b_id)
 }
 
-fn (g &FlatGen) array_abi_types_match(a types.Type, b types.Type) bool {
+// optional_interface_assignment_boxes_payload returns the C expression boxing a
+// successful `?T` payload into a `?I` on assignment, mirroring what
+// gen_interface_dispatch_wrapped_return already does for a returning method.
+// Without it the option is copied as-is, and the interface loses its metadata.
+fn (mut g FlatGen) optional_interface_assignment_boxes_payload(lhs_optional types.Type, rhs_optional types.Type, rhs_id flat.NodeId) ?string {
+	if lhs_optional !is types.OptionType || rhs_optional !is types.OptionType {
+		return none
+	}
+	lhs_iface_type := cgen_unalias_type(optional_result_wrapped_base(lhs_optional))
+	if lhs_iface_type !is types.Interface {
+		return none
+	}
+	expected_iface := lhs_iface_type as types.Interface
+	rhs_clean := cgen_unalias_type(optional_result_wrapped_base(rhs_optional))
+	actual_value := if rhs_clean is types.Pointer {
+		rhs_clean.base_type
+	} else {
+		rhs_clean
+	}
+	if cgen_unalias_type(actual_value) is types.Interface {
+		return none
+	}
+	type_id := g.iface_type_id_for_concrete(expected_iface.source_type_id(), actual_value)
+	if type_id == 0 {
+		return none
+	}
+	source_ct := g.optional_type_name_for_expr(rhs_id, rhs_optional)
+	destination_ct := g.optional_type_name(lhs_optional)
+	src := g.tmp_name()
+	out := g.tmp_name()
+	iface_ct := g.tc.c_type(lhs_iface_type)
+	concrete_ct := g.tc.c_type(actual_value)
+	expr := g.expr_to_string_with_expected_type(rhs_id, g.usable_expr_type(rhs_id))
+	mut boxed := ''
+	if rhs_clean is types.Pointer {
+		boxed = '${src}.value, ._object_is_boxed = false'
+	} else {
+		boxed = 'memdup(&${src}.value, sizeof(${concrete_ct})), ._object_is_boxed = true'
+	}
+	for field in g.interface_cached_fields(expected_iface.source_type_id()) {
+		field_ct := g.tc.c_type(field.typ)
+		field_name := g.cname(field.name)
+		if rhs_clean is types.Pointer {
+			boxed += ', .${field_name} = ${src}.value ? ${src}.value->${field_name} : (${field_ct}){0}'
+		} else {
+			boxed += ', .${field_name} = ${src}.value.${field_name}'
+		}
+	}
+	return '({ ${source_ct} ${src} = ${expr}; ${destination_ct} ${out} = {.ok = ${src}.ok}; if (${src}.ok) { ${out}.value = (${iface_ct}){._typ = ${type_id}, ._object = ${boxed}}; } ${out}; })'
+}
+
+fn optional_result_wrapped_base(typ types.Type) types.Type {
+	clean := cgen_unalias_type(typ)
+	match clean {
+		types.OptionType, types.ResultType {
+			return *cgen_unalias_type(clean.base_type)
+		}
+		else {
+			return types.Type(types.void_)
+		}
+	}
+}
+
+fn (g &FlatGen) array_abi_types_match(a &types.Type, b &types.Type) bool {
 	a0 := if a is types.Alias { a.base_type } else { a }
 	b0 := if b is types.Alias { b.base_type } else { b }
 	if a0 is types.Array && b0 is types.Array {
 		return true
 	}
 	if a0 is types.Array {
-		return generated_array_type_name(b0.name())
+		return generated_array_type_name(b0.source_type_id())
 	}
 	if b0 is types.Array {
-		return generated_array_type_name(a0.name())
+		return generated_array_type_name(a0.source_type_id())
 	}
 	return false
 }
 
-fn generated_array_type_name(name string) bool {
-	clean := name.all_after_last('.')
-	return clean.starts_with('Array_') && !clean.starts_with('Array_fixed_')
+fn generated_array_type_name(name_id u32) bool {
+	clean := flat.source_type_syntax(name_id).unqualified()
+	return flat.source_type_query(clean).has(.c_array_prefix)
+		&& flat.source_type_id('Array_fixed') !in flat.source_type_syntax(clean).underscore_prefixes()
 }
 
-fn (g &FlatGen) map_abi_types_match(a types.Type, b types.Type) bool {
+fn (g &FlatGen) map_abi_types_match(a &types.Type, b &types.Type) bool {
 	a0 := if a is types.Alias { a.base_type } else { a }
 	b0 := if b is types.Alias { b.base_type } else { b }
 	if a0 is types.Map && b0 is types.Map {
 		return true
 	}
 	if a0 is types.Map {
-		return generated_map_type_name(b0.name())
+		return generated_map_type_name(b0.source_type_id())
 	}
 	if b0 is types.Map {
-		return generated_map_type_name(a0.name())
+		return generated_map_type_name(a0.source_type_id())
 	}
 	return false
 }
 
-fn generated_map_type_name(name string) bool {
-	return name.all_after_last('.').starts_with('Map_')
+fn generated_map_type_name(name_id u32) bool {
+	return flat.source_type_query(flat.source_type_syntax(name_id).unqualified()).has(.c_map_prefix)
 }
 
-fn (g &FlatGen) or_value_temp_matches_array_return(node flat.Node, expected types.Type) bool {
+fn (g &FlatGen) or_value_temp_matches_array_return(node flat.Node, expected &types.Type) bool {
 	expected0 := if expected is types.Alias { expected.base_type } else { expected }
 	return expected0 is types.Array && node.kind == .ident && node.value.starts_with('__or_val_')
 }
 
 // type_can_wrap_as_sum returns type can wrap as sum data for FlatGen.
-fn (g &FlatGen) type_can_wrap_as_sum(actual types.Type, expected types.Type) bool {
+fn (g &FlatGen) type_can_wrap_as_sum(actual &types.Type, expected &types.Type) bool {
 	expected0 := if expected is types.Alias { expected.base_type } else { expected }
 	if expected0 !is types.SumType {
 		return false
@@ -7192,38 +8041,38 @@ fn (g &FlatGen) type_can_wrap_as_sum(actual types.Type, expected types.Type) boo
 		return false
 	}
 	sum_type := expected0 as types.SumType
-	sum_name := g.resolve_sum_name(sum_type.name)
-	variant := g.resolve_variant(sum_name, actual0.name())
-	variants := g.tc.sum_types[sum_name] or { return false }
-	return variant in variants
+	sum_name_id := g.resolve_sum_name(sum_type.source_type_id())
+	variant_id := g.resolve_variant(sum_name_id, actual0.source_type_id())
+	variants := g.tc.sum_types.type_ids(sum_name_id) or { return false }
+	return variant_id in variants
 }
 
-fn (g &FlatGen) type_can_wrap_as_ierror_payload(actual types.Type, expected types.Type) bool {
+fn (g &FlatGen) type_can_wrap_as_ierror_payload(actual &types.Type, expected &types.Type) bool {
 	expected0 := if expected is types.Alias { expected.base_type } else { expected }
-	if expected0 !is types.Interface || !g.is_ierror_type_name(expected0.name()) {
+	if expected0 !is types.Interface || !g.is_ierror_type_name(expected0.source_type_id()) {
 		return false
 	}
 	actual_base := g.ierror_payload_concrete_type(actual)
 	if actual_base is types.Interface {
 		return false
 	}
-	concrete := actual_base.name()
-	if concrete.len == 0 {
+	concrete_id := actual_base.source_type_id()
+	if concrete_id == 0 {
 		return false
 	}
-	return g.type_can_box_as_ierror(concrete)
+	return g.type_can_box_as_ierror(concrete_id)
 }
 
 // types_numeric_compatible compares numeric payloads through their aliases.
-fn (g &FlatGen) types_numeric_compatible(a types.Type, b types.Type) bool {
+fn (g &FlatGen) types_numeric_compatible(a &types.Type, b &types.Type) bool {
 	_ = g
-	a0 := cgen_unalias_type(a)
-	b0 := cgen_unalias_type(b)
+	a0 := unalias_type(a)
+	b0 := unalias_type(b)
 	return (a0.is_integer() || a0.is_float()) && (b0.is_integer() || b0.is_float())
 }
 
 // call_constructs_type updates call constructs type state for FlatGen.
-fn (g &FlatGen) call_constructs_type(id flat.NodeId, target types.Type) bool {
+fn (g &FlatGen) call_constructs_type(id flat.NodeId, target &types.Type) bool {
 	if int(id) < 0 {
 		return false
 	}
@@ -7235,12 +8084,12 @@ fn (g &FlatGen) call_constructs_type(id flat.NodeId, target types.Type) bool {
 	if fn_node.kind != .ident {
 		return false
 	}
-	target_name := target.name()
-	if target_name.len == 0 {
+	target_name_id := target.source_type_id()
+	if target_name_id == 0 {
 		return false
 	}
-	short_target := target_name.all_after_last('.')
-	return fn_node.value == target_name || fn_node.value == short_target
+	return fn_node.source_value_id() == target_name_id
+		|| fn_node.source_value_id() == flat.source_type_syntax(target_name_id).unqualified()
 }
 
 fn (g &FlatGen) multi_return_expr_type(id flat.NodeId) ?types.MultiReturn {
@@ -7305,7 +8154,7 @@ fn (mut g FlatGen) gen_static_local_lazy_init(lhs_id flat.NodeId, rhs_id flat.No
 	// reads/writes of a static local shadowing a global still target the global.
 	lhs := g.a.nodes[int(lhs_id)]
 	if lhs.kind == .ident && lhs.value.len > 0 {
-		owner := g.tc.cur_scope.insert_with_owner(lhs.value, var_type)
+		owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, var_type)
 		g.track_local_pointer_storage_decl(lhs, owner, var_type, ct)
 	}
 	guard := '${name}_v3_static_inited'
@@ -7341,12 +8190,12 @@ fn (mut g FlatGen) gen_large_heap_struct_decl(lhs_id flat.NodeId, rhs_id flat.No
 	if lhs.kind != .ident || rhs.kind != .struct_init {
 		return false
 	}
-	base_type := default_init_unalias_type(pointer_type.base_type)
+	base_type := unalias_type(pointer_type.base_type)
 	if base_type !is types.Struct {
 		return false
 	}
-	lookup_name := g.struct_init_fields_key(g.struct_init_lookup_type_name(rhs.value),
-		base_type.name)
+	lookup_name := g.struct_init_fields_key(g.struct_init_lookup_type_name(rhs.source_value_id()),
+		base_type.source_type_id())
 	if !g.struct_has_large_fixed_array(lookup_name) {
 		return false
 	}
@@ -7419,12 +8268,12 @@ fn (mut g FlatGen) gen_large_heap_struct_decl(lhs_id flat.NodeId, rhs_id flat.No
 		}
 		g.restore_struct_default_context(old_ctx)
 	}
-	owner := g.tc.cur_scope.insert_with_owner(lhs.value, v_type)
+	owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, v_type)
 	g.track_local_pointer_storage_decl(lhs, owner, v_type, ct)
 	g.track_ierror_owned_pointer_decl(owner, rhs_id, v_type)
 	g.track_local_pointer_alias_source(lhs, owner, rhs_id, v_type)
 	g.track_local_fn_value_decl(lhs, owner, rhs)
-	g.declare_local_raw_type(owner, rhs.value)
+	g.declare_local_raw_type(owner, rhs.source_value_id())
 	return true
 }
 
@@ -7432,12 +8281,48 @@ fn (mut g FlatGen) static_local_initializer_needs_runtime(id flat.NodeId) bool {
 	if !g.is_const_expr(id) {
 		return true
 	}
-	unaliased := cgen_unalias_type(g.usable_expr_type(id))
+	unaliased := unalias_type(g.usable_expr_type(id))
 	if unaliased is types.String {
 		return true
 	}
 	expr := g.const_expr_to_string(id, []string{})
 	return g.const_expr_needs_runtime_storage(expr)
+}
+
+fn (mut g FlatGen) gen_staging_value_decl(node flat.Node) {
+	lhs_id := g.a.child(&node, 0)
+	lhs := g.a.nodes[int(lhs_id)]
+	typ := g.tc.parse_resolution_type(node.typ)
+	ct := g.value_c_type(typ)
+	name := g.decl_lhs_str(lhs_id)
+	owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, typ)
+	g.declare_local_raw_type(owner, node.typ)
+	if alignment := g.tinyc_stack_value_alignment(typ, ct) {
+		align := g.tmp_name()
+		storage := g.tmp_name()
+		address := g.tmp_name()
+		g.writeln('size_t ${align} = (size_t)(${alignment});')
+		g.writeln('void* ${storage} = alloca(sizeof(${ct}) + ${align} - 1);')
+		g.writeln('uintptr_t ${address} = (uintptr_t)${storage} + ${align} - 1;')
+		g.writeln('${ct}* ${name} = (${ct}*)(${address} / ${align} * ${align});')
+		g.track_local_pointer_storage_decl(lhs, owner, typ, '${ct}*')
+		g.writeln('memset(${name}, 0, sizeof(${ct}));')
+		g.declare_local_indirect_value_type(owner, typ)
+		g.declare_local_implicit_deref(owner, true)
+		return
+	}
+	g.track_local_pointer_storage_decl(lhs, owner, typ, ct)
+	if fixed := array_fixed_type(typ) {
+		element, dimensions := g.fixed_array_decl_parts(fixed)
+		g.write('${element} ${name}${dimensions}')
+	} else {
+		g.write('${ct} ${name}')
+	}
+	if g.has_zero_sized_leading_init_slot(typ) {
+		g.writeln(' = {};')
+	} else {
+		g.writeln(' = {0};')
+	}
 }
 
 // gen_decl_assign emits decl assign output for c.
@@ -7447,6 +8332,11 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 	g.current_decl_is_mut = node.is_mut
 	defer {
 		g.current_decl_is_mut = old_decl_is_mut
+	}
+	if node.value == '__v3_zeroed_stack_value_decl'
+		&& g.a.node(g.a.child(&node, 0)).value !in g.defer_capture_types {
+		g.gen_staging_value_decl(node)
+		return
 	}
 	if node.children_count >= 3 {
 		if _ := g.multi_return_expr_type_for_lhs_count(g.a.child(&node, 1), node.children_count - 1) {
@@ -7468,10 +8358,10 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 				parts << '${i}:empty'
 			} else {
 				child := g.a.nodes[int(child_id)]
-				parts << '${i}:${child.kind}:${child.value}:${child.typ}'
+				parts << '${i}:${child.kind}:${child.value_text()}:${child.typ_text()}'
 			}
 		}
-		panic('internal error: odd decl_assign in ${g.cur_fn_name}: count=${node.children_count} typ=${node.typ} value=${node.value} children=${parts.join('|')}')
+		panic('internal error: odd decl_assign in ${g.cur_fn_name}: count=${node.children_count} typ=${node.typ_text()} value=${node.value} children=${parts.join('|')}')
 	}
 	decl_prefix := if node.value == 'static' {
 		'static '
@@ -7521,28 +8411,28 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 		}
 		va_list_init := g.a.node(va_list_init_id)
 		if va_list_init.kind == .struct_init
-			&& g.struct_init_effective_type_name(va_list_init_id, va_list_init).trim_left('&') == 'C.va_list'
+			&& flat.source_type_syntax(g.struct_init_effective_type_name(va_list_init_id, va_list_init)).pointer_raw_base() == flat.source_type_id('C.va_list')
 			&& lhs.kind == .ident {
 			if !lhs_is_defer_capture {
 				g.write('${decl_prefix}va_list ')
 			}
 			g.gen_decl_lhs(lhs_id)
 			g.writeln(';')
-			va_type := g.tc.parse_type('C.va_list')
-			owner := g.tc.cur_scope.insert_with_owner(lhs.value, va_type)
+			va_type := g.tc.parse_type(flat.source_type_id('C.va_list'))
+			owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, va_type)
 			g.track_local_pointer_storage_decl(lhs, owner, va_type, 'va_list')
-			g.declare_local_raw_type(owner, 'C.va_list')
+			g.declare_local_raw_type(owner, flat.source_type_id('C.va_list'))
 			i += 2
 			continue
 		}
 		if rhs.kind in [.cast_expr, .as_expr] && rhs.children_count > 0 {
-			target_type := g.tc.parse_type(rhs.value)
+			target_type := g.tc.parse_type(rhs.source_value_id())
 			mut fixed := types.ArrayFixed{}
 			mut has_fixed := false
 			if direct_fixed := array_fixed_type(target_type) {
 				fixed = direct_fixed
 				has_fixed = true
-			} else if alias_fixed := g.fixed_array_type_from_alias_text(rhs.value) {
+			} else if alias_fixed := g.fixed_array_type_from_alias_text(rhs.source_value_id()) {
 				fixed = alias_fixed
 				has_fixed = true
 			}
@@ -7554,7 +8444,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 				}
 				g.gen_fixed_array_copy_from_node(lhs_str, g.a.child(&rhs, 0), fixed)
 				if lhs.kind == .ident {
-					owner := g.tc.cur_scope.insert_with_owner(lhs.value, target_type)
+					owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, target_type)
 					g.track_local_pointer_storage_decl(lhs, owner, target_type, '')
 				}
 				i += 2
@@ -7563,42 +8453,48 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 		}
 		if rhs.kind == .array_literal {
 			mut rhs_v_type := g.tc.resolve_type(rhs_id)
-			if rhs.typ.len > 0 {
+			if rhs.typ != 0 {
 				annotated_type := g.parse_node_type(&rhs)
 				if !(rhs.children_count == 0 && annotated_type is types.ArrayFixed
 					&& rhs_v_type is types.Array) {
 					rhs_v_type = annotated_type
 				}
 			}
-			if node.typ.len > 0 {
+			if node.typ != 0 {
 				decl_type := g.tc.parse_resolution_type(node.typ)
-				if _ := array_like_type(decl_type) {
-					rhs_v_type = decl_type
-				} else if _ := array_fixed_type(decl_type) {
-					rhs_v_type = decl_type
+				if !g.type_contains_generic_placeholder(decl_type) {
+					if _ := array_like_type(decl_type) {
+						rhs_v_type = decl_type
+					} else if _ := array_fixed_type(decl_type) {
+						rhs_v_type = decl_type
+					}
 				}
 			}
-			if lhs.typ.len > 0 {
+			if lhs.typ != 0 {
 				lhs_decl_type := g.parse_node_type(&lhs)
-				if _ := array_like_type(lhs_decl_type) {
-					rhs_v_type = lhs_decl_type
-				} else if _ := array_fixed_type(lhs_decl_type) {
-					rhs_v_type = lhs_decl_type
+				if !g.type_contains_generic_placeholder(lhs_decl_type) {
+					if _ := array_like_type(lhs_decl_type) {
+						rhs_v_type = lhs_decl_type
+					} else if _ := array_fixed_type(lhs_decl_type) {
+						rhs_v_type = lhs_decl_type
+					}
 				}
 			}
 			if lhs.kind == .ident {
 				lhs_type := g.usable_expr_type(lhs_id)
-				if _ := array_like_type(lhs_type) {
-					rhs_v_type = lhs_type
-				} else if _ := array_fixed_type(lhs_type) {
-					rhs_v_type = lhs_type
+				if !g.type_contains_generic_placeholder(lhs_type) {
+					if _ := array_like_type(lhs_type) {
+						rhs_v_type = lhs_type
+					} else if _ := array_fixed_type(lhs_type) {
+						rhs_v_type = lhs_type
+					}
 				}
 			}
 			if arr := array_like_type(rhs_v_type) {
 				canonical_elem := g.canonical_import_alias_type_for_node(arr.elem_type, &rhs)
-				if canonical_elem.name() != arr.elem_type.name() {
+				if canonical_elem.source_type_id() != arr.elem_type.source_type_id() {
 					rhs_v_type = types.Type(types.Array{
-						elem_type: canonical_elem
+						elem_type: types.new_type_reference(types.Type(canonical_elem))
 					})
 				}
 			}
@@ -7610,14 +8506,14 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 				}
 				g.gen_fixed_array_copy_from_node(lhs_str, rhs_id, fixed)
 				if lhs.kind == .ident {
-					owner := g.tc.cur_scope.insert_with_owner(lhs.value, rhs_v_type)
+					owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, rhs_v_type)
 					g.track_local_pointer_storage_decl(lhs, owner, rhs_v_type, '')
 				}
 				i += 2
 				continue
 			}
 			elem_type := if rhs_arr := array_like_type(rhs_v_type) {
-				rhs_arr.elem_type
+				*rhs_arr.elem_type
 			} else if rhs.children_count > 0 {
 				g.tc.resolve_type(g.a.child(&rhs, 0))
 			} else {
@@ -7632,25 +8528,25 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 			g.writeln(';')
 			if lhs.kind == .ident {
 				arr_type := types.Type(types.Array{
-					elem_type: elem_type
+					elem_type: types.new_type_reference(types.Type(elem_type))
 				})
-				owner := g.tc.cur_scope.insert_with_owner(lhs.value, arr_type)
+				owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, arr_type)
 				g.track_local_pointer_storage_decl(lhs, owner, arr_type, 'Array')
 			}
 		} else if rhs.kind == .or_expr {
 			g.gen_decl_or_expr(lhs, rhs)
 		} else if rhs.kind == .array_init {
 			mut resolved_init_type := g.tc.resolve_type(rhs_id)
-			raw_init_type := g.canonical_import_alias_type_in_file(rhs.value, g.node_source_file(&node))
+			raw_init_type := g.canonical_import_alias_type_in_file(rhs.source_value_id(), g.node_source_file(&node))
 			mut init_type := raw_init_type
-			if node.typ.len > 0 {
+			if node.typ != 0 {
 				decl_type := g.tc.parse_resolution_type(node.typ)
 				if arr := array_like_type(decl_type) {
 					resolved_init_type = decl_type
 					init_type = arr.elem_type
 				}
 			}
-			if lhs.typ.len > 0 {
+			if lhs.typ != 0 {
 				lhs_decl_type := g.parse_node_type(&lhs)
 				if arr := array_like_type(lhs_decl_type) {
 					resolved_init_type = lhs_decl_type
@@ -7658,8 +8554,8 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 				}
 			}
 			init_type = g.canonical_import_alias_type_for_node(init_type, &node)
-			is_dynamic_array_init := resolved_init_type is types.Array || rhs.typ.starts_with('[]')
-				|| node.typ.starts_with('[]') || lhs.typ.starts_with('[]')
+			is_dynamic_array_init := resolved_init_type is types.Array || flat.source_type_shape(rhs.typ).has(.array_type)
+				|| flat.source_type_shape(node.typ).has(.array_type) || flat.source_type_shape(lhs.typ).has(.array_type)
 			if init_type is types.ArrayFixed && !is_dynamic_array_init {
 				lhs_str := g.decl_lhs_str(lhs_id)
 				if node.value == 'static' && rhs.children_count == 0 {
@@ -7672,7 +8568,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					g.gen_fixed_array_copy_from_node(lhs_str, rhs_id, init_type)
 				}
 				if lhs.kind == .ident {
-					owner := g.tc.cur_scope.insert_with_owner(lhs.value, raw_init_type)
+					owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, raw_init_type)
 					g.track_local_pointer_storage_decl(lhs, owner, raw_init_type, '')
 				}
 			} else {
@@ -7687,7 +8583,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 				mut init_cap := '0'
 				mut init_val := ''
 				for j in 0 .. rhs.children_count {
-					child := g.a.child_node(&rhs, j)
+					child := g.a.node(g.a.child(&rhs, j))
 					if child.kind == .field_init {
 						if child.value == 'len' {
 							init_len = g.expr_to_string(g.a.child(child, 0))
@@ -7699,13 +8595,15 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					}
 				}
 				lhs_str := g.decl_lhs_str(lhs_id)
-				if node.value == '__v3_zeroed_stack_value_decl' && !lhs_is_defer_capture {
-					// Every continuing branch overwrites this staging array header.
-					g.writeln('${decl_prefix}Array ${lhs_str} = {0};')
-				} else if lhs_is_defer_capture {
-					g.writeln('${lhs_str} = array_new(sizeof(${c_elem}), ${init_len}, ${init_cap});')
+				allocation := if shared_array_inner_type_text(raw_decl_type) != none {
+					'array_new(sizeof(${c_elem}), ${init_len}, ${init_cap})'
 				} else {
-					g.writeln('${decl_prefix}Array ${lhs_str} = array_new(sizeof(${c_elem}), ${init_len}, ${init_cap});')
+					g.array_allocation_expr(init_type, init_len, init_cap)
+				}
+				if lhs_is_defer_capture {
+					g.writeln('${lhs_str} = ${allocation};')
+				} else {
+					g.writeln('${decl_prefix}Array ${lhs_str} = ${allocation};')
 				}
 				if init_val.len > 0 {
 					g.writeln('for (int _ai = 0; _ai < ${lhs_str}.len; _ai++) ((${c_elem}*)${lhs_str}.data)[_ai] = ${init_val};')
@@ -7715,12 +8613,12 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					// if-expression arm is miscompiled by the bootstrap compiler and
 					// boxes the value with a wrong sum tag.
 					mut arr_type := types.Type(types.Array{
-						elem_type: init_type
+						elem_type: types.new_type_reference(types.Type(init_type))
 					})
 					if resolved_init_type is types.Array {
 						arr_type = resolved_init_type
 					}
-					owner := g.tc.cur_scope.insert_with_owner(lhs.value, arr_type)
+					owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, arr_type)
 					g.track_local_pointer_storage_decl(lhs, owner, arr_type, 'Array')
 					g.declare_local_raw_type(owner, raw_decl_type)
 				}
@@ -7728,7 +8626,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 		} else if init_type := g.fixed_array_zero_init_block_type(rhs) {
 			g.gen_fixed_array_zero_init_decl(lhs_id, init_type, decl_prefix, lhs_is_defer_capture)
 			if lhs.kind == .ident {
-				owner := g.tc.cur_scope.insert_with_owner(lhs.value, init_type)
+				owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, init_type)
 				g.track_local_pointer_storage_decl(lhs, owner, init_type, '')
 			}
 		} else if init_type := g.fixed_array_init_block_type(rhs) {
@@ -7739,7 +8637,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 			}
 			g.gen_fixed_array_copy_from_node(lhs_str, rhs_id, init_type)
 			if lhs.kind == .ident {
-				owner := g.tc.cur_scope.insert_with_owner(lhs.value, init_type)
+				owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, init_type)
 				g.track_local_pointer_storage_decl(lhs, owner, init_type, '')
 			}
 		} else if rhs.kind == .map_init {
@@ -7753,21 +8651,16 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 			}
 			g.gen_decl_lhs(lhs_id)
 			g.write(' = ')
-			if node.value == '__v3_zeroed_stack_value_decl' && !lhs_is_defer_capture {
-				// Every continuing branch overwrites this staging map header.
-				g.write('{0}')
-			} else {
-				g.gen_expr_with_expected_type(rhs_id, v_type)
-			}
+			g.gen_expr_with_expected_type(rhs_id, v_type)
 			g.writeln(';')
 			if lhs.kind == .ident {
-				owner := g.tc.cur_scope.insert_with_owner(lhs.value, v_type)
+				owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, v_type)
 				g.track_local_pointer_storage_decl(lhs, owner, v_type, c_typ)
 			}
 		} else {
 			mut v_type := if rhs_fn_type := g.decl_rhs_fn_value_type(rhs_id) {
 				rhs_fn_type
-			} else if lhs.typ.len > 0 {
+			} else if lhs.typ != 0 {
 				decl_type := g.parse_node_type(&lhs)
 				if decl_type is types.Unknown || decl_annotation_is_unusable(decl_type, lhs.typ)
 					|| g.type_contains_generic_placeholder(decl_type)
@@ -7781,10 +8674,10 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 				} else {
 					decl_type
 				}
-			} else if node.typ.len > 0 {
+			} else if node.typ != 0 {
 				decl_type := g.tc.parse_resolution_type(node.typ)
-				if decl_type is types.Struct && decl_type.name == 'array' {
-					g.usable_expr_type(rhs_id)
+				if decl_type is types.Struct && decl_type.source_type_id() == cgen_array_source_type {
+					*g.usable_expr_type(rhs_id)
 				} else if sum_field_type := g.selector_sum_shared_field_type(rhs_id) {
 					sum_field_type
 				} else if decl_type is types.Unknown
@@ -7805,12 +8698,12 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					decl_type
 				}
 			} else if rhs.kind == .if_expr {
-				g.if_expr_type(&rhs)
+				g.if_expr_type(rhs_id, &rhs)
 			} else {
-				g.usable_expr_type(rhs_id)
+				*g.usable_expr_type(rhs_id)
 			}
 			// Generic rewriting can qualify the declaration type after the LHS was built.
-			if node.typ != lhs.typ && canonical_annotation_leaf(node.typ).contains('.') {
+			if node.typ != lhs.typ && flat.source_type_shape(node.typ).has(.dotted) {
 				decl_type := g.tc.parse_canonical_type(node.typ)
 				rhs_type := g.usable_expr_type(rhs_id)
 				if decl_type !is types.Unknown && decl_type !is types.Void
@@ -7818,10 +8711,10 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					v_type = decl_type
 				}
 			}
-			if rhs.kind == .call && lhs.typ.starts_with('(') && lhs.typ.contains(',') {
+			if rhs.kind == .call && flat.source_type_syntax(lhs.typ).paren_prefix() && flat.source_type_syntax(lhs.typ).tuple_contains_comma() {
 				mut declared_ret := g.declared_call_return_type(rhs_id)
 				if rhs.children_count > 0 {
-					callee := g.a.child_node(&rhs, 0)
+					callee := g.a.node(g.a.child(&rhs, 0))
 					if specialized_ret := g.specialized_selector_method_call_return_type(rhs, callee) {
 						declared_ret = specialized_ret
 					}
@@ -7831,7 +8724,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 				}
 			}
 			if rhs.kind == .call && rhs.children_count > 0 {
-				callee := g.a.child_node(&rhs, 0)
+				callee := g.a.node(g.a.child(&rhs, 0))
 				if callee.kind == .selector {
 					if ret := g.selector_fn_field_return_type(callee) {
 						v_type = ret
@@ -7841,28 +8734,29 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 			if rhs.kind in [.call, .ident] {
 				// Unwrapped results are copied from temporaries. Keep their concrete
 				// module identity just as for a direct call's return type.
-				mut rhs_type := g.usable_expr_type(rhs_id)
+				mut rhs_type := *g.usable_expr_type(rhs_id)
 				if rhs.kind == .ident && g.local_storage_is_mutable(rhs.value)
-					&& default_init_unalias_type(v_type) !is types.Pointer {
+					&& unalias_type(v_type) !is types.Pointer {
 					if value_type := g.local_indirect_value_type(rhs.value) {
 						// Mutable value iteration borrows storage but copies the value.
 						// Explicit reference iteration keeps the declared pointer type.
 						rhs_type = value_type
 					}
 				}
-				current_value := default_init_unalias_type(types.unwrap_pointer(v_type))
-				rhs_value := default_init_unalias_type(types.unwrap_pointer(rhs_type))
+				current_value := unalias_type(types.unwrap_pointer(v_type))
+				rhs_value := unalias_type(types.unwrap_pointer(rhs_type))
 				if current_value is types.Struct && rhs_value is types.Struct
-					&& rhs_value.name.contains('.')
-					&& current_value.name.all_after_last('.') == rhs_value.name.all_after_last('.') {
+					&& cgen_type_pointer_depth(v_type) == cgen_type_pointer_depth(rhs_type)
+					&& flat.source_type_shape(rhs_value.source_type_id()).has(.dotted)
+					&& flat.source_type_syntax(current_value.source_type_id()).unqualified() == flat.source_type_syntax(rhs_value.source_type_id()).unqualified() {
 					v_type = rhs_type
 				}
 			}
-			if rhs.kind == .cast_expr && rhs.value.len > 0 {
-				cast_text := g.canonical_import_alias_type_text_in_file(rhs.value, g.node_source_file(&rhs))
-				cast_type := g.canonical_import_alias_type_in_file(rhs.value, g.node_source_file(&rhs))
+			if rhs.kind == .cast_expr && rhs.source_value_id() != 0 {
+				cast_type_id := g.canonical_import_alias_type_text_in_file(rhs.source_value_id(), g.node_source_file(&rhs))
+				cast_type := g.canonical_import_alias_type_in_file(rhs.source_value_id(), g.node_source_file(&rhs))
 				if cast_type is types.SumType
-					|| !decl_annotation_is_unusable(cast_type, cast_text) {
+					|| !decl_annotation_is_unusable(cast_type, cast_type_id) {
 					v_type = cast_type
 				}
 			}
@@ -7885,9 +8779,9 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					v_type = rhs_type
 				}
 			}
-			if rhs.kind == .struct_init && v_type is types.Struct && v_type.name in [
-				'__v_option',
-				'__v_result',
+			if rhs.kind == .struct_init && v_type is types.Struct && v_type.source_type_id() in [
+				struct_init_option_source_type,
+				cgen_legacy_result_source_type,
 			] {
 				rhs_type := g.usable_expr_type(rhs_id)
 				if rhs_type is types.OptionType || rhs_type is types.ResultType {
@@ -7896,12 +8790,12 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 			}
 			if rhs.kind == .struct_init {
 				init_name := g.struct_init_effective_type_name(rhs_id, rhs)
-				if init_name.starts_with('&') {
+				if flat.source_type_shape(init_name).has(.pointer) {
 					pointer_init_type := g.tc.parse_resolution_type(init_name)
 					if pointer_init_type is types.Pointer {
 						v_type = pointer_init_type
 					}
-				} else if init_name.starts_with('chan ') {
+				} else if flat.source_type_shape(init_name).has(.channel_type) {
 					channel_type := g.tc.parse_resolution_type(init_name)
 					if channel_type is types.Channel {
 						v_type = channel_type
@@ -7918,7 +8812,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 			// that contextual pointer here would declare `local` as `T*` but initialize it
 			// with a `T` compound literal.
 			if rhs.kind == .struct_init && v_type is types.Pointer
-				&& !g.struct_init_effective_type_name(rhs_id, rhs).starts_with('&') {
+				&& !flat.source_type_shape(g.struct_init_effective_type_name(rhs_id, rhs)).has(.pointer) {
 				v_type = types.unwrap_all_pointers(v_type)
 			}
 			if rhs.kind == .lock_expr && v_type !is types.MultiReturn {
@@ -7952,7 +8846,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					child_type := g.usable_expr_type(child_id)
 					if child_type !is types.Unknown && child_type !is types.Void {
 						v_type = types.Type(types.Pointer{
-							base_type: types.unwrap_all_pointers(child_type)
+							base_type: types.new_type_reference(types.Type(types.unwrap_all_pointers(child_type)))
 						})
 					}
 				}
@@ -7966,8 +8860,8 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 						v_type = capture_type
 					}
 				}
-				mut should_infer_fn_value := node.typ.len == 0
-				if node.typ.len > 0 {
+				mut should_infer_fn_value := node.typ == 0
+				if node.typ != 0 {
 					decl_type := g.tc.parse_resolution_type(node.typ)
 					if decl_annotation_is_unusable(decl_type, node.typ) {
 						should_infer_fn_value = true
@@ -7978,7 +8872,9 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 						should_infer_fn_value = true
 					}
 				}
-				if should_infer_fn_value {
+				// A parameter or local (`show := callback` with `callback fn (T) string`)
+				// keeps its own type: a function of the same name has another one.
+				if should_infer_fn_value && !g.selector_base_is_local_value(rhs.value) {
 					if fn_typ := g.fn_value_type_for_ident(rhs.value) {
 						v_type = fn_typ
 					}
@@ -7992,17 +8888,17 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					}
 				}
 			}
-			if node.typ.len > 0 && !node.typ.contains('.') && v_type is types.Struct {
+			if node.typ != 0 && !flat.source_type_shape(node.typ).has(.dotted) && v_type is types.Struct {
 				rhs_type := g.usable_expr_type(rhs_id)
-				if rhs_type is types.Struct && rhs_type.name.contains('.')
-					&& rhs_type.name.all_after_last('.') == v_type.name.all_after_last('.') {
+				if rhs_type is types.Struct && flat.source_type_shape(rhs_type.source_type_id()).has(.dotted)
+					&& flat.source_type_syntax(rhs_type.source_type_id()).unqualified() == flat.source_type_syntax(v_type.source_type_id()).unqualified() {
 					v_type = rhs_type
 				}
 			}
 			v_type = g.optional_source_type_for_expr(rhs_id, v_type)
 			v_type = g.preserve_specialized_alias_decl_type(rhs_id, rhs, v_type)
 			if rhs.kind == .struct_init && v_type is types.Pointer
-				&& !g.struct_init_effective_type_name(rhs_id, rhs).starts_with('&') {
+				&& !flat.source_type_shape(g.struct_init_effective_type_name(rhs_id, rhs)).has(.pointer) {
 				v_type = types.unwrap_all_pointers(v_type)
 			}
 			if g.gen_large_heap_struct_decl(lhs_id, rhs_id, v_type, decl_prefix,
@@ -8018,16 +8914,25 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 				}
 				g.gen_fixed_array_copy_from_node(lhs_str, rhs_id, fixed)
 				if lhs.kind == .ident {
-					owner := g.tc.cur_scope.insert_with_owner(lhs.value, v_type)
+					owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, v_type)
 					g.track_local_pointer_storage_decl(lhs, owner, v_type, '')
 				}
 				i += 2
 				continue
 			}
 			v_type = g.canonical_import_alias_type_for_node(v_type, &rhs)
-			semantic_v_type := cgen_unalias_type(v_type)
+			semantic_v_type := unalias_type(v_type)
+			// Ownership replacement temporaries carry the destination type. Box before
+			// the concrete payload type is lost, preserving the later drop and store.
+			boxed_optional := if semantic_v_type is types.OptionType
+				&& cgen_unalias_type(optional_result_wrapped_base(semantic_v_type)) is types.Interface {
+				g.optional_interface_assignment_boxes_payload(semantic_v_type,
+					optional_result_unalias_type(g.usable_expr_type(rhs_id)), rhs_id) or { '' }
+			} else {
+				''
+			}
 			ct0 := if rhs.kind == .struct_init
-				&& g.struct_init_effective_type_name(rhs_id, rhs).starts_with('chan ') {
+				&& flat.source_type_shape(g.struct_init_effective_type_name(rhs_id, rhs)).has(.channel_type) {
 				'chan'
 			} else if semantic_v_type is types.MultiReturn {
 				g.value_c_type(v_type)
@@ -8043,7 +8948,9 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 			} else {
 				g.value_c_type(v_type)
 			}
-			ct := if semantic_v_type is types.OptionType || semantic_v_type is types.ResultType {
+			ct := if boxed_optional.len > 0 {
+				g.optional_type_name(semantic_v_type)
+			} else if semantic_v_type is types.OptionType || semantic_v_type is types.ResultType {
 				g.optional_type_name_for_expr(rhs_id, semantic_v_type)
 			} else {
 				ct0
@@ -8055,12 +8962,12 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					storage_tmp := g.tmp_name()
 					value_tmp := g.tmp_name()
 					g.write('${decl_prefix}${ct}* ${lhs_str} = ({ size_t ${align_tmp} = (size_t)(${align}); ')
-					g.write('void* ${storage_tmp} = __builtin_alloca(sizeof(${ct}) + ${align_tmp} - 1); ')
+					g.write('void* ${storage_tmp} = alloca(sizeof(${ct}) + ${align_tmp} - 1); ')
 					g.write('${ct}* ${value_tmp} = (${ct}*)((((uintptr_t)${storage_tmp} + ${align_tmp} - 1) / ${align_tmp}) * ${align_tmp}); ')
 					g.write('*${value_tmp} = ')
-					g.gen_decl_init_expr(rhs_id, rhs, v_type, ct, true)
+					g.gen_decl_init_expr(rhs_id, rhs, v_type, ct, true, boxed_optional)
 					g.writeln('; ${value_tmp}; });')
-					owner := g.tc.cur_scope.insert_with_owner(lhs.value, v_type)
+					owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, v_type)
 					g.track_local_pointer_storage_decl(lhs, owner, v_type, '${ct}*')
 					g.declare_local_indirect_value_type(owner, v_type)
 					g.declare_local_implicit_deref(owner, true)
@@ -8086,7 +8993,7 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 					}
 					g.gen_fixed_array_copy_from_node(lhs_str, rhs_id, ret_fixed)
 					if lhs.kind == .ident {
-						owner := g.tc.cur_scope.insert_with_owner(lhs.value, types.Type(ret_fixed))
+						owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, types.Type(ret_fixed))
 						g.track_local_pointer_storage_decl(lhs, owner, types.Type(ret_fixed), '')
 					}
 					i += 2
@@ -8102,23 +9009,19 @@ fn (mut g FlatGen) gen_decl_assign(node flat.Node) {
 			}
 			g.gen_decl_lhs(lhs_id)
 			g.write(' = ')
-			if node.value == '__v3_zeroed_stack_value_decl' && !lhs_is_defer_capture
-				&& !g.has_zero_sized_leading_init_slot(v_type) {
-				// An internal staging value is assigned on every path that reads it.
-				g.write('{0}')
-			} else if decl_prefix == 'static ' {
+			if decl_prefix == 'static ' {
 				// The initializer of a C static is a constant expression: it cannot hold
 				// the statements of a checked operation.
 				old_static_c_initializer := g.static_c_initializer
 				g.static_c_initializer = true
-				g.gen_decl_init_expr(rhs_id, rhs, v_type, ct, !lhs_is_defer_capture)
+				g.gen_decl_init_expr(rhs_id, rhs, v_type, ct, !lhs_is_defer_capture, boxed_optional)
 				g.static_c_initializer = old_static_c_initializer
 			} else {
-				g.gen_decl_init_expr(rhs_id, rhs, v_type, ct, !lhs_is_defer_capture)
+				g.gen_decl_init_expr(rhs_id, rhs, v_type, ct, !lhs_is_defer_capture, boxed_optional)
 			}
 			g.writeln(';')
 			if lhs.kind == .ident {
-				owner := g.tc.cur_scope.insert_with_owner(lhs.value, v_type)
+				owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, v_type)
 				g.track_local_pointer_storage_decl(lhs, owner, v_type, ct)
 				g.track_ierror_owned_pointer_decl(owner, rhs_id, v_type)
 				g.track_local_pointer_alias_source(lhs, owner, rhs_id, v_type)
@@ -8136,8 +9039,8 @@ fn (g &FlatGen) decl_shared_alias_pointer_type(node flat.Node, lhs flat.Node, rh
 			return shared_alias_ptr
 		}
 	}
-	if rhs.kind in [.cast_expr, .as_expr] && rhs.value.len > 0 {
-		if shared_alias_ptr := g.shared_alias_pointer_type_from_text(rhs.value) {
+	if rhs.kind in [.cast_expr, .as_expr] && rhs.source_value_id() != 0 {
+		if shared_alias_ptr := g.shared_alias_pointer_type_from_text(rhs.source_value_id()) {
 			return shared_alias_ptr
 		}
 	}
@@ -8147,14 +9050,14 @@ fn (g &FlatGen) decl_shared_alias_pointer_type(node flat.Node, lhs flat.Node, rh
 fn (mut g FlatGen) gen_shared_local_decl(lhs_id flat.NodeId, rhs_id flat.NodeId, inner_type types.Type, decl_prefix string, lhs_is_defer_capture bool) {
 	lhs := g.a.nodes[int(lhs_id)]
 	value_type := shared_local_value_type(inner_type)
-	inner := g.shared_qualify_type_text(value_type.name(), g.tc.cur_module)
+	inner := g.shared_qualify_type_text(value_type.source_type_id(), g.tc.cur_module)
 	mut wrapper := g.shared_wrapper_c_name(inner)
 	if wrapper !in g.shared_type_names {
-		short_inner := inner.all_after_last('.')
+		short_inner := flat.source_type_syntax(inner).unqualified()
 		mut matching_wrapper := ''
 		mut ambiguous := false
 		for candidate, info in g.shared_type_names {
-			if info.inner.all_after_last('.') != short_inner {
+			if flat.source_type_syntax(info.inner).unqualified() != short_inner {
 				continue
 			}
 			if matching_wrapper.len > 0 {
@@ -8174,7 +9077,7 @@ fn (mut g FlatGen) gen_shared_local_decl(lhs_id flat.NodeId, rhs_id flat.NodeId,
 		g.gen_decl_lhs(lhs_id)
 		g.writeln(' = ${storage_expr};')
 		if lhs.kind == .ident {
-			owner := g.tc.cur_scope.insert_with_owner(lhs.value, value_type)
+			owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, value_type)
 			g.track_local_pointer_storage_decl(lhs, owner, value_type, '${wrapper}*')
 			g.declare_local_shared_storage(owner, true)
 		}
@@ -8190,7 +9093,7 @@ fn (mut g FlatGen) gen_shared_local_decl(lhs_id flat.NodeId, rhs_id flat.NodeId,
 		src := g.fixed_array_copy_source_string(rhs_id, types.Type(fixed))
 		g.writeln('memmove(${lhs_str}->val, ${src}, sizeof(${lhs_str}->val));')
 		if lhs.kind == .ident {
-			owner := g.tc.cur_scope.insert_with_owner(lhs.value, value_type)
+			owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, value_type)
 			g.track_local_pointer_storage_decl(lhs, owner, value_type, '${wrapper}*')
 			g.declare_local_shared_storage(owner, true)
 		}
@@ -8212,20 +9115,20 @@ fn (mut g FlatGen) gen_shared_local_decl(lhs_id flat.NodeId, rhs_id flat.NodeId,
 	}
 	g.writeln('}, sizeof(${wrapper}));')
 	if lhs.kind == .ident {
-		owner := g.tc.cur_scope.insert_with_owner(lhs.value, value_type)
+		owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, value_type)
 		g.track_local_pointer_storage_decl(lhs, owner, value_type, '${wrapper}*')
 		g.declare_local_shared_storage(owner, true)
 	}
 }
 
-fn (mut g FlatGen) gen_shared_local_alias_decl(lhs_id flat.NodeId, rhs_id flat.NodeId, raw_typ string, decl_prefix string, lhs_is_defer_capture bool) bool {
-	inner_text := shared_inner_type_text(raw_typ) or { return false }
+fn (mut g FlatGen) gen_shared_local_alias_decl(lhs_id flat.NodeId, rhs_id flat.NodeId, raw_typ_id u32, decl_prefix string, lhs_is_defer_capture bool) bool {
+	inner_text := shared_inner_type_text(raw_typ_id) or { return false }
 	value_type := g.tc.parse_type(inner_text)
 	if value_type is types.Unknown || value_type is types.Void {
 		return false
 	}
 	lhs := g.a.nodes[int(lhs_id)]
-	inner := g.shared_qualify_type_text(value_type.name(), g.tc.cur_module)
+	inner := g.shared_qualify_type_text(value_type.source_type_id(), g.tc.cur_module)
 	wrapper := g.shared_wrapper_c_name(inner)
 	if !lhs_is_defer_capture {
 		g.write('${decl_prefix}${wrapper}* ')
@@ -8237,27 +9140,27 @@ fn (mut g FlatGen) gen_shared_local_alias_decl(lhs_id flat.NodeId, rhs_id flat.N
 	}
 	g.writeln(';')
 	if lhs.kind == .ident {
-		owner := g.tc.cur_scope.insert_with_owner(lhs.value, value_type)
+		owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, value_type)
 		g.track_local_pointer_storage_decl(lhs, owner, value_type, '${wrapper}*')
 		g.declare_local_shared_storage(owner, true)
 	}
 	return true
 }
 
-fn (g &FlatGen) decl_raw_type_text(node flat.Node, lhs flat.Node, rhs flat.Node) string {
-	mut candidates := []string{cap: 5}
+fn (g &FlatGen) decl_raw_type_text(node flat.Node, lhs flat.Node, rhs flat.Node) u32 {
+	mut candidates := []u32{cap: 5}
 	candidates << lhs.typ
 	candidates << node.typ
 	candidates << rhs.typ
-	if rhs.kind == .array_init && rhs.value.len > 0 {
-		candidates << '[]${rhs.value}'
+	if rhs.kind == .array_init && rhs.source_value_id() != 0 {
+		candidates << flat.source_type_id('[]${rhs.value_text()}')
 	}
 	for candidate in candidates {
 		if _ := shared_array_inner_type_text(candidate) {
 			return candidate
 		}
 	}
-	return ''
+	return 0
 }
 
 fn (mut g FlatGen) decl_rhs_fixed_array_return_type(rhs_id flat.NodeId) ?types.ArrayFixed {
@@ -8270,7 +9173,6 @@ fn (mut g FlatGen) track_ierror_stack_pointer_alias(lhs flat.Node, rhs flat.Node
 		return
 	}
 	needs_copy := g.ierror_pointer_payload_expr_needs_heap_copy(rhs)
-		|| g.ierror_array_get_pointer_alias_needs_copy(rhs)
 	g.declare_ierror_pointer_alias(lhs.value, needs_copy)
 }
 
@@ -8283,10 +9185,29 @@ fn (mut g FlatGen) track_local_pointer_storage_decl(lhs flat.Node, owner types.S
 	if lhs.kind != .ident || lhs.value.len == 0 || lhs.value == '_' {
 		return
 	}
-	g.track_shadowed_global_local(lhs.value, owner)
-	g.declare_local_c_type(owner, c_type)
-	g.declare_local_mutability(owner, g.current_decl_is_mut || lhs.is_mut)
-	g.declare_local_pointer_storage(owner, typ is types.Pointer || c_type_is_pointer_storage(c_type))
+	key := owner.storage_key()
+	if key.len == 0 {
+		return
+	}
+	// Record all declaration facts under one key; deleting from an empty map is a no-op.
+	if g.local_name_needs_global_suffix(lhs.value) {
+		g.shadowed_global_locals[key] = true
+	}
+	if c_type.len > 0 {
+		g.local_c_type_by_owner.set_id(key, flat.source_type_id(c_type))
+	} else if g.local_c_type_by_owner.ids.len > 0 {
+		g.local_c_type_by_owner.delete(key)
+	}
+	if g.current_decl_is_mut || lhs.is_mut {
+		g.local_mutable_by_owner[key] = true
+	} else if g.local_mutable_by_owner.len > 0 {
+		g.local_mutable_by_owner.delete(key)
+	}
+	if typ is types.Pointer || c_type_is_pointer_storage(c_type) {
+		g.local_pointer_storage_by_owner[key] = true
+	} else if g.local_pointer_storage_by_owner.len > 0 {
+		g.local_pointer_storage_by_owner.delete(key)
+	}
 }
 
 fn (mut g FlatGen) track_local_fn_value_decl(lhs flat.Node, owner types.ScopeBindingOwner, rhs flat.Node) {
@@ -8305,7 +9226,7 @@ fn (g &FlatGen) runtime_closure_lifted_c_name(node flat.Node) ?string {
 		return g.cname(node.value)
 	}
 	for i in 0 .. node.children_count {
-		if c_name := g.runtime_closure_lifted_c_name(g.a.child_node(&node, i)) {
+		if c_name := g.runtime_closure_lifted_c_name(g.a.node(g.a.child(&node, i))) {
 			return c_name
 		}
 	}
@@ -8353,8 +9274,7 @@ fn (mut g FlatGen) track_ierror_stack_pointer_alias_assign(lhs flat.Node, rhs fl
 	if lhs.kind != .ident || lhs.value.len == 0 {
 		return
 	}
-	g.assign_ierror_pointer_alias(lhs.value, g.ierror_pointer_payload_expr_needs_heap_copy(rhs)
-		|| g.ierror_array_get_pointer_alias_needs_copy(rhs))
+	g.assign_ierror_pointer_alias(lhs.value, g.ierror_pointer_payload_expr_needs_heap_copy(rhs))
 }
 
 fn (mut g FlatGen) track_local_pointer_alias_assign(lhs flat.Node, rhs_id flat.NodeId) {
@@ -8425,15 +9345,16 @@ fn (g &FlatGen) selector_sum_shared_field_type(id flat.NodeId) ?types.Type {
 
 fn (g &FlatGen) decl_rhs_fallback_type(rhs_id flat.NodeId, rhs flat.Node) types.Type {
 	if rhs.kind == .index && rhs.value.len > 0 {
-		index_type := g.tc.parse_type(rhs.value)
-		if !decl_annotation_is_unusable(index_type, rhs.value) {
-			return index_type
+		index_type_id := rhs.source_value_id()
+		index_type := g.tc.parse_type(index_type_id)
+		if !decl_annotation_is_unusable(index_type, index_type_id) {
+			return *index_type
 		}
 	}
 	if alias_type := g.index_rhs_alias_elem_type(rhs) {
 		return alias_type
 	}
-	if rhs.typ.len > 0 {
+	if rhs.typ != 0 {
 		rhs_type := g.parse_node_type(&rhs)
 		if !decl_annotation_is_unusable(rhs_type, rhs.typ)
 			&& !codegen_generic_arg_is_unresolved(rhs.typ) {
@@ -8443,16 +9364,16 @@ fn (g &FlatGen) decl_rhs_fallback_type(rhs_id flat.NodeId, rhs flat.Node) types.
 	if rhs.kind == .index && rhs.children_count > 0 {
 		base_type := types.unwrap_pointer(g.usable_expr_type(g.a.child(&rhs, 0)))
 		if base_type is types.Array {
-			return base_type.elem_type
+			return *base_type.elem_type
 		}
 		if base_type is types.ArrayFixed {
-			return base_type.elem_type
+			return *base_type.elem_type
 		}
 		if base_type is types.Map {
-			return base_type.value_type
+			return *base_type.value_type
 		}
 	}
-	return g.usable_expr_type(rhs_id)
+	return *g.usable_expr_type(rhs_id)
 }
 
 fn (g &FlatGen) index_rhs_alias_elem_type(rhs flat.Node) ?types.Type {
@@ -8485,24 +9406,24 @@ fn (g &FlatGen) preserve_specialized_alias_decl_type(rhs_id flat.NodeId, rhs fla
 	return v_type
 }
 
-fn (g &FlatGen) struct_init_decl_type_is_bare_generic_instance(rhs flat.Node, v_type types.Type) bool {
-	if rhs.kind != .struct_init || rhs.value.contains('[') {
+fn (g &FlatGen) struct_init_decl_type_is_bare_generic_instance(rhs flat.Node, v_type &types.Type) bool {
+	if rhs.kind != .struct_init || flat.source_type_shape(rhs.source_value_id()).has(.bracketed) {
 		return false
 	}
-	type_name := v_type.name()
-	if !type_name.contains('[') {
+	type_id := v_type.source_type_id()
+	if !flat.source_type_shape(type_id).has(.bracketed) {
 		return false
 	}
-	return rhs.value.all_after_last('.') == type_name.all_before('[').all_after_last('.')
+	return flat.source_type_syntax(rhs.source_value_id()).unqualified() == flat.source_type_syntax(flat.source_type_syntax(type_id).generic_base()).unqualified()
 }
 
 fn (mut g FlatGen) struct_init_decl_c_type(rhs_id flat.NodeId, rhs flat.Node, v_type types.Type) string {
-	if g.struct_init_effective_type_name(rhs_id, rhs).starts_with('&') && v_type is types.Pointer {
+	if flat.source_type_shape(g.struct_init_effective_type_name(rhs_id, rhs)).has(.pointer) && v_type is types.Pointer {
 		return g.value_c_type(v_type)
 	}
 	clean := g.value_unalias_type(types.unwrap_all_pointers(v_type))
 	if clean is types.Struct {
-		if ct := g.concrete_generic_struct_init_ct(clean.name) {
+		if ct := g.concrete_generic_struct_init_ct(clean.source_type_id()) {
 			return ct
 		}
 		return g.struct_init_value_c_type(clean)
@@ -8516,10 +9437,10 @@ fn (mut g FlatGen) struct_init_decl_c_type(rhs_id flat.NodeId, rhs flat.Node, v_
 	if ct := g.generic_struct_init_instance_ct_for_node(rhs) {
 		return ct
 	}
-	return g.struct_init_c_type_name(rhs.value)
+	return g.struct_init_c_type_name(rhs.source_value_id())
 }
 
-fn (g &FlatGen) alias_base_matches_type(alias_type types.Alias, typ types.Type) bool {
+fn (g &FlatGen) alias_base_matches_type(alias_type types.Alias, typ &types.Type) bool {
 	base := types.unwrap_pointer(alias_type.base_type)
 	clean := types.unwrap_pointer(typ)
 	if g.type_names_match(base, clean) {
@@ -8528,11 +9449,133 @@ fn (g &FlatGen) alias_base_matches_type(alias_type types.Alias, typ types.Type) 
 	return g.tc.c_type(base) == g.tc.c_type(clean)
 }
 
-fn (g &FlatGen) usable_struct_field_type(type_name string, field_name string) ?types.Type {
-	if checker_typ := g.checker_struct_field_type(type_name, field_name) {
+// usable_ident_annotation_type returns the parsed annotation `type_id` of an
+// identifier when it can stand for the identifier's type: not a `shared`
+// spelling (which parses without the pointer its local is stored as), usable as
+// a declaration type and free of generic placeholders. The answer depends on the
+// spelling and the body's module and file, so it is kept with the other
+// name-keyed body memo entries; a `typeof` spelling depends on local bindings
+// and is never kept.
+@[direct_array_access]
+fn (g &FlatGen) usable_ident_annotation_type(type_id u32) ?&types.Type {
+	mut memo := g.body_context_type_memo()
+	if isnil(memo) || memo.ident_ann_gens.len == 0 || g.placeholder_check_forced
+		|| flat.source_type_shape(type_id).has(.typeof_expr) {
+		return g.usable_ident_annotation_type_uncached(type_id)
+	}
+	slot := int(type_id & u32(body_ident_annotation_slots - 1))
+	if memo.ident_ann_gens[slot] == memo.name_generation && memo.ident_ann_ids[slot] == type_id {
+		value := memo.ident_ann_values[slot]
+		if isnil(value) {
+			return none
+		}
+		return value
+	}
+	annotated := g.usable_ident_annotation_type_uncached(type_id) or {
+		memo.ident_ann_ids[slot] = type_id
+		memo.ident_ann_gens[slot] = memo.name_generation
+		memo.ident_ann_values[slot] = unsafe { nil }
+		return none
+	}
+	memo.ident_ann_ids[slot] = type_id
+	memo.ident_ann_gens[slot] = memo.name_generation
+	memo.ident_ann_values[slot] = annotated
+	return annotated
+}
+
+fn (g &FlatGen) usable_ident_annotation_type_uncached(type_id u32) ?&types.Type {
+	if flat.source_type_shape(flat.source_type_syntax(type_id).trimmed()).has(.shared_type) {
+		return none
+	}
+	annotated := g.parse_annotation_type_reference(type_id)
+	if !decl_annotation_is_unusable(annotated, type_id)
+		&& !g.type_contains_generic_placeholder(annotated) {
+		return annotated
+	}
+	return none
+}
+
+// usable_struct_field_type_reference is usable_struct_field_type with its result
+// interned; the body memo keeps the reference beside the type.
+@[direct_array_access]
+fn (g &FlatGen) usable_struct_field_type_reference(type_name_id u32, field_name string) ?&types.Type {
+	mut memo := g.body_context_type_memo()
+	if isnil(memo) || memo.field_queries.len == 0 {
+		typ := g.usable_struct_field_type_uncached(type_name_id, field_name) or { return none }
+		return g.tc.intern_type_reference(typ)
+	}
+	slot := body_owner_member_slot(type_name_id, field_name, body_field_type_query_slots)
+	// The masked slot is in bounds; borrow the entry without copying its type.
+	mut entry := unsafe { &memo.field_queries[slot] }
+	if entry.generation == memo.name_generation && entry.type_id == type_name_id
+		&& entry.field == field_name {
+		if !entry.found {
+			return none
+		}
+		if isnil(entry.canonical) {
+			entry.canonical = g.tc.intern_type_reference(entry.value)
+		}
+		return entry.canonical
+	}
+	if typ := g.usable_struct_field_type_uncached(type_name_id, field_name) {
+		canonical := g.tc.intern_type_reference(typ)
+		memo.field_queries[slot] = BodyFieldTypeQuery{
+			type_id:    type_name_id
+			generation: memo.name_generation
+			found:      true
+			field:      field_name
+			value:      typ
+			canonical:  canonical
+		}
+		return canonical
+	}
+	memo.field_queries[slot] = BodyFieldTypeQuery{
+		type_id:    type_name_id
+		generation: memo.name_generation
+		field:      field_name
+	}
+	return none
+}
+
+@[direct_array_access]
+fn (g &FlatGen) usable_struct_field_type(type_name_id u32, field_name string) ?types.Type {
+	mut memo := g.body_context_type_memo()
+	if isnil(memo) || memo.field_queries.len == 0 {
+		return g.usable_struct_field_type_uncached(type_name_id, field_name)
+	}
+	slot := body_owner_member_slot(type_name_id, field_name, body_field_type_query_slots)
+	// The masked slot is in bounds; borrow the entry without copying its type.
+	entry := unsafe { &memo.field_queries[slot] }
+	if entry.generation == memo.name_generation && entry.type_id == type_name_id
+		&& entry.field == field_name {
+		if entry.found {
+			return entry.value
+		}
+		return none
+	}
+	if typ := g.usable_struct_field_type_uncached(type_name_id, field_name) {
+		memo.field_queries[slot] = BodyFieldTypeQuery{
+			type_id:    type_name_id
+			generation: memo.name_generation
+			found:      true
+			field:      field_name
+			value:      typ
+		}
+		return typ
+	}
+	memo.field_queries[slot] = BodyFieldTypeQuery{
+		type_id:    type_name_id
+		generation: memo.name_generation
+		field:      field_name
+	}
+	return none
+}
+
+fn (g &FlatGen) usable_struct_field_type_uncached(type_name_id u32, field_name string) ?types.Type {
+	if checker_typ := g.checker_struct_field_type(type_name_id, field_name) {
 		return g.usable_resolved_sum_type(checker_typ)
 	}
-	if field_typ := g.struct_field_type(type_name, field_name) {
+	if field_typ := g.struct_field_type(type_name_id, field_name) {
 		return g.usable_resolved_sum_type(field_typ)
 	}
 	return none
@@ -8540,46 +9583,57 @@ fn (g &FlatGen) usable_struct_field_type(type_name string, field_name string) ?t
 
 fn (g &FlatGen) usable_resolved_sum_type(typ types.Type) types.Type {
 	if typ is types.Struct {
-		sum_name := if typ.name.contains('.') { typ.name } else { g.resolve_sum_name(typ.name) }
-		if sum_name in g.tc.sum_types {
+		sum_name := if flat.source_type_shape(typ.source_type_id()).has(.dotted) {
+			typ.source_type_id()
+		} else {
+			g.resolve_sum_name(typ.source_type_id())
+		}
+		if g.tc.sum_types.contains(sum_name) {
 			return types.Type(types.SumType{
-				name: sum_name
+				name_id: sum_name
 			})
 		}
 	}
 	return typ
 }
 
-fn (g &FlatGen) checker_struct_field_type(type_name string, field_name string) ?types.Type {
-	mut names := []string{}
-	if type_name.len > 0 {
-		names << type_name
-	}
-	if info := g.find_struct_decl(type_name) {
-		names << info.full_name
-	}
-	if type_name.contains('.') {
-		names << type_name.all_after_last('.')
-	} else {
-		qname := g.tc.qualify_name(type_name)
-		if qname != type_name {
-			names << qname
-		}
-	}
-	for name in names {
-		raw := g.tc.struct_field_type_name(name, field_name) or { continue }
-		typ := g.tc.parse_type(raw)
-		if typ !is types.Unknown && typ !is types.Void {
+fn (g &FlatGen) checker_struct_field_type(type_name_id u32, field_name string) ?types.Type {
+	// Candidate owners are tried in order; most fields resolve on the first one,
+	// so the declaration and qualified-name lookups run only when it misses.
+	if type_name_id != 0 {
+		if typ := g.checker_owner_field_type(type_name_id, field_name) {
 			return typ
 		}
+	}
+	if info := g.find_struct_decl(type_name_id) {
+		if info.full_name != type_name_id || type_name_id == 0 {
+			if typ := g.checker_owner_field_type(info.full_name, field_name) {
+				return typ
+			}
+		}
+	}
+	if flat.source_type_shape(type_name_id).has(.dotted) {
+		short_id := flat.source_type_syntax(type_name_id).unqualified()
+		return g.checker_owner_field_type(short_id, field_name)
+	}
+	qname := g.tc.qualify_type_name(type_name_id)
+	if qname != type_name_id {
+		return g.checker_owner_field_type(qname, field_name)
+	}
+	return none
+}
+
+fn (g &FlatGen) checker_owner_field_type(owner_id u32, field_name string) ?types.Type {
+	raw_source_id := g.tc.struct_field_type_name(owner_id, field_name) or { return none }
+	typ := g.tc.parse_type(raw_source_id)
+	if typ !is types.Unknown && typ !is types.Void {
+		return *typ
 	}
 	return none
 }
 
 fn field_type_needs_checker_authority(raw string) bool {
-	clean_raw := raw.replace(' ', '')
-	return clean_raw in ['Option', '__v_option', '__v_result'] || clean_raw.starts_with('Option_')
-		|| clean_raw.starts_with('__v_option_') || clean_raw.starts_with('__v_result_')
+	return flat.source_type_syntax(flat.source_type_id(raw)).cgen_decl_authority()
 }
 
 fn (mut g FlatGen) fixed_array_decl_is_unusable(typ types.ArrayFixed) bool {
@@ -8587,19 +9641,18 @@ fn (mut g FlatGen) fixed_array_decl_is_unusable(typ types.ArrayFixed) bool {
 	return c_elem == 'void'
 }
 
-fn decl_annotation_is_unusable(typ types.Type, raw string) bool {
+fn decl_annotation_is_unusable(typ &types.Type, raw_id u32) bool {
 	if typ is types.ArrayFixed && fixed_array_contains_void(typ) {
 		return true
 	}
-	clean_raw := raw.replace(' ', '')
-	if field_type_needs_checker_authority(clean_raw) {
-		return true
-	}
-	return clean_raw == 'void' || clean_raw.starts_with('void[') || clean_raw.ends_with(']void')
-		|| clean_raw.contains(']void[')
+	return flat.source_type_syntax(raw_id).cgen_decl_unusable()
 }
 
-fn fixed_array_contains_void(typ types.Type) bool {
+fn decl_annotation_text_is_unusable(raw string) bool {
+	return flat.source_type_syntax(flat.source_type_id(raw)).cgen_decl_unusable()
+}
+
+fn fixed_array_contains_void(typ &types.Type) bool {
 	if typ is types.ArrayFixed {
 		return fixed_array_contains_void(typ.elem_type)
 	}
@@ -8615,7 +9668,8 @@ fn (mut g FlatGen) gen_fixed_array_zero_init_decl(lhs_id flat.NodeId, init_type 
 		}
 	} else if lhs_is_defer_capture {
 		init := g.empty_fixed_array_initializer_string(init_type)
-		g.writeln('memmove(${lhs_str}, (${c_elem}${dims})${init}, sizeof(${lhs_str}));')
+		source := g.cpp_copy_source('(${c_elem}${dims})${init}')
+		g.writeln('memmove(${lhs_str}, ${source}, sizeof(${lhs_str}));')
 	} else {
 		init := g.empty_fixed_array_initializer_string(init_type)
 		g.writeln('${decl_prefix}${c_elem} ${lhs_str}${dims} = ${init};')
@@ -8651,7 +9705,7 @@ fn (mut g FlatGen) fixed_array_zero_init_block_type(node flat.Node) ?types.Array
 	if expr.kind != .array_init || expr.children_count != 0 {
 		return none
 	}
-	typ := g.tc.parse_type(expr.value)
+	typ := g.tc.parse_type(expr.source_value_id())
 	if typ is types.ArrayFixed {
 		return typ
 	}
@@ -8679,7 +9733,7 @@ fn (mut g FlatGen) fixed_array_init_block_type(node flat.Node) ?types.ArrayFixed
 	if expr.kind != .array_init {
 		return none
 	}
-	typ := g.tc.parse_type(expr.value)
+	typ := g.tc.parse_type(expr.source_value_id())
 	if typ is types.ArrayFixed {
 		return typ
 	}
@@ -8687,7 +9741,11 @@ fn (mut g FlatGen) fixed_array_init_block_type(node flat.Node) ?types.ArrayFixed
 }
 
 // gen_decl_init_expr emits decl init expr output for c.
-fn (mut g FlatGen) gen_decl_init_expr(rhs_id flat.NodeId, rhs flat.Node, v_type types.Type, c_type string, is_declaration bool) {
+fn (mut g FlatGen) gen_decl_init_expr(rhs_id flat.NodeId, rhs flat.Node, v_type types.Type, c_type string, is_declaration bool, boxed_optional string) {
+	if boxed_optional.len > 0 {
+		g.write(boxed_optional)
+		return
+	}
 	if rhs.kind == .int_literal && rhs.value == '0' && v_type !is types.OptionType
 		&& v_type !is types.ResultType && g.is_aggregate_zero_init_type(v_type, c_type) {
 		if is_declaration {
@@ -8704,7 +9762,7 @@ fn (mut g FlatGen) gen_decl_init_expr(rhs_id flat.NodeId, rhs flat.Node, v_type 
 	if v_type is types.Pointer && rhs.kind == .ident && !g.local_storage_is_pointer(rhs.value) {
 		if local_type := g.local_ident_type(rhs.value) {
 			if local_type !is types.Pointer
-				&& g.type_names_match(select_receive_unalias_type(local_type), select_receive_unalias_type(v_type.base_type)) {
+				&& g.type_names_match(unalias_type(local_type), unalias_type(v_type.base_type)) {
 				expr := g.expr_to_string(rhs_id)
 				if trimmed_space(expr).starts_with('&') {
 					g.write(expr)
@@ -8716,7 +9774,7 @@ fn (mut g FlatGen) gen_decl_init_expr(rhs_id flat.NodeId, rhs flat.Node, v_type 
 		}
 	}
 	if v_type is types.Pointer {
-		if cgen_unalias_type(v_type.base_type).name() == 'u8' {
+		if unalias_type(v_type.base_type).source_type_id() == flat.source_type_u8 {
 			rhs_type := g.usable_expr_type(rhs_id)
 			if g.fixed_array_address_to_byte_pointer_expr_compatible(rhs_id, v_type, rhs_type) {
 				g.gen_fixed_array_address_to_byte_pointer_expr(rhs_id, v_type)
@@ -8771,7 +9829,7 @@ fn (mut g FlatGen) gen_multi_return_temp_return(ct string, ret_types []types.Typ
 
 fn (mut g FlatGen) gen_fixed_array_copy_from_node(dst string, rhs_id flat.NodeId, fixed types.ArrayFixed) {
 	g.write('memmove(${dst}, ')
-	g.gen_fixed_array_data_arg(rhs_id, fixed)
+	g.gen_fixed_array_copy_data_arg(rhs_id, fixed)
 	g.writeln(', sizeof(${dst}));')
 }
 
@@ -8811,7 +9869,7 @@ fn (mut g FlatGen) gen_multi_return_decl(node flat.Node) {
 				g.writeln('${c_elem} ${lhs_name}${dims};')
 				g.writeln('memmove(${lhs_name}, ${tmp}.arg${j}, sizeof(${lhs_name}));')
 				if lhs.kind == .ident {
-					owner := g.tc.cur_scope.insert_with_owner(lhs.value, multi_types[j])
+					owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, multi_types[j])
 					g.track_local_pointer_storage_decl(lhs, owner, multi_types[j], '')
 				}
 				continue
@@ -8824,7 +9882,7 @@ fn (mut g FlatGen) gen_multi_return_decl(node flat.Node) {
 			} else {
 				types.Type(types.int_)
 			}
-			owner := g.tc.cur_scope.insert_with_owner(lhs.value, inner)
+			owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, inner)
 			g.track_local_pointer_storage_decl(lhs, owner, inner, field_type)
 		}
 	}
@@ -8904,7 +9962,7 @@ fn (mut g FlatGen) gen_single_fixed_array_elem_assign_to_scalar_local(lhs flat.N
 	return true
 }
 
-fn (g &FlatGen) fixed_array_address_to_byte_pointer_expr_compatible(rhs_id flat.NodeId, target_type types.Type, rhs_type types.Type) bool {
+fn (g &FlatGen) fixed_array_address_to_byte_pointer_expr_compatible(rhs_id flat.NodeId, target_type &types.Type, rhs_type &types.Type) bool {
 	target_ptr := if target_type is types.Pointer {
 		target_type
 	} else {
@@ -8915,12 +9973,12 @@ fn (g &FlatGen) fixed_array_address_to_byte_pointer_expr_compatible(rhs_id flat.
 	} else {
 		return false
 	}
-	rhs_base := cgen_unalias_type(rhs_ptr.base_type)
-	if cgen_unalias_type(target_ptr.base_type).name() != 'u8' || rhs_base !is types.ArrayFixed {
+	rhs_base := unalias_type(rhs_ptr.base_type)
+	if unalias_type(target_ptr.base_type).source_type_id() != flat.source_type_u8 || rhs_base !is types.ArrayFixed {
 		return false
 	}
 	rhs_fixed := rhs_base as types.ArrayFixed
-	if cgen_unalias_type(rhs_fixed.elem_type).name() != 'u8' {
+	if unalias_type(rhs_fixed.elem_type).source_type_id() != flat.source_type_u8 {
 		return false
 	}
 	rhs := g.a.nodes[int(rhs_id)]
@@ -9048,9 +10106,9 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 			if rhs_node.kind == .array_literal {
 				lhs_raw_type := g.usable_expr_type(lhs_id)
 				lhs_type := types.unwrap_pointer(lhs_raw_type)
-				if node.op == .assign && cgen_unalias_type(lhs_raw_type) is types.Pointer {
+				if node.op == .assign && unalias_type(lhs_raw_type) is types.Pointer {
 					if rhs_fixed := array_fixed_type(g.usable_expr_type(rhs_id)) {
-						lhs_ptr := cgen_unalias_type(lhs_raw_type) as types.Pointer
+						lhs_ptr := unalias_type(lhs_raw_type) as types.Pointer
 						if elem_fixed := array_fixed_type(rhs_fixed.elem_type) {
 							if g.fixed_array_literal_needs_runtime_copy(rhs_node, elem_fixed) {
 								c_elem, dims := g.fixed_array_decl_parts(rhs_fixed)
@@ -9090,7 +10148,7 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 					g.write('memcpy(')
 					g.gen_expr(lhs_id)
 					g.write(', ')
-					g.gen_fixed_array_data_arg(rhs_id, lhs_type)
+					g.gen_fixed_array_copy_data_arg(rhs_id, lhs_type)
 					g.write(', sizeof(')
 					g.gen_expr(lhs_id)
 					g.writeln('));')
@@ -9098,9 +10156,9 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 					continue
 				}
 				elem_type := if lhs_arr := array_like_type(lhs_type) {
-					lhs_arr.elem_type
+					*lhs_arr.elem_type
 				} else if rhs_arr := array_like_type(g.usable_expr_type(rhs_id)) {
-					rhs_arr.elem_type
+					*rhs_arr.elem_type
 				} else if rhs_node.children_count > 0 {
 					g.tc.resolve_type(g.a.child(&rhs_node, 0))
 				} else {
@@ -9112,14 +10170,14 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 				g.writeln(';')
 			} else {
 				lhs_type := if lhs.kind == .ident {
-					g.local_ident_type(lhs.value) or { g.usable_expr_type(lhs_id) }
+					g.local_ident_type(lhs.value) or { *g.usable_expr_type(lhs_id) }
 				} else {
-					g.usable_expr_type(lhs_id)
+					*g.usable_expr_type(lhs_id)
 				}
 				rhs_type := g.usable_expr_type(rhs_id)
-				if node.op == .assign && cgen_unalias_type(lhs_type) is types.Pointer {
-					if rhs_fixed := array_fixed_type(cgen_unalias_type(rhs_type)) {
-						lhs_ptr := cgen_unalias_type(lhs_type) as types.Pointer
+				if node.op == .assign && unalias_type(lhs_type) is types.Pointer {
+					if rhs_fixed := array_fixed_type(unalias_type(rhs_type)) {
+						lhs_ptr := unalias_type(lhs_type) as types.Pointer
 						needs_byte_cast := g.fixed_array_decay_byte_compatible(rhs_fixed.elem_type,
 							lhs_ptr.base_type)
 							&& !cgen_types_equal_after_alias_erasure(rhs_fixed.elem_type,
@@ -9168,21 +10226,23 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 								g.gen_fixed_array_copy_source(rhs_id, lhs_type)
 								g.writeln(', sizeof(${dst}));')
 							} else {
-								g.writeln('memmove(${dst}, ${g.expr_to_string(rhs_id)}, sizeof(${dst}));')
+								g.writeln('memmove(${dst}, ${g.cpp_copy_source(g.expr_to_string(rhs_id))}, sizeof(${dst}));')
 							}
 							i += 2
 							continue
 						} else {
 							dst := g.expr_to_string(lhs_id)
 							g.write('memmove(${dst}, ')
-							g.gen_fixed_array_data_arg(rhs_id, lhs_fixed)
+							g.gen_fixed_array_copy_data_arg(rhs_id, lhs_fixed)
 							g.writeln(', sizeof(${dst}));')
 							i += 2
 							continue
 						}
 					}
 				}
-				if node.op == .plus_assign && (lhs_type is types.String || rhs_type is types.String) {
+				// An alias of string that declares `+` calls it below instead.
+				if node.op == .plus_assign && (lhs_type is types.String || rhs_type is types.String)
+					&& g.assign_struct_operator_method(lhs_type, node.op) == none {
 					g.gen_expr(g.a.child(&node, i))
 					g.write(' = string__plus(')
 					g.gen_expr(g.a.child(&node, i))
@@ -9194,18 +10254,18 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 				}
 				if g.gen_translated_numeric_compound_assign(lhs_id, rhs_id, lhs_type, rhs_type,
 					node.op) {
-					g.expected_enum = ''
+					g.expected_enum = 0
 					i += 2
 					continue
 				}
 				if g.gen_checked_integer_assign(lhs_id, rhs_id, lhs_type, rhs_type, node.op) {
-					g.expected_enum = ''
+					g.expected_enum = 0
 					i += 2
 					continue
 				}
 				if g.gen_checked_integer_division_assign(lhs_id, rhs_id, lhs_type, rhs_type,
 					node.op) {
-					g.expected_enum = ''
+					g.expected_enum = 0
 					i += 2
 					continue
 				}
@@ -9220,21 +10280,21 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 					continue
 				}
 				if lhs_type is types.Enum {
-					g.expected_enum = lhs_type.name
+					g.expected_enum = lhs_type.source_type_id()
 				}
 				if node.op == .assign && lhs.kind == .ident {
 					if _ := g.fn_capture_shared_global_c_type(lhs.value) {
 						if expr := g.shared_local_arg_c_expr(rhs_id) {
 							g.gen_expr(lhs_id)
 							g.writeln(' = ${expr};')
-							g.expected_enum = ''
+							g.expected_enum = 0
 							i += 2
 							continue
 						}
 					}
 				}
 				if g.gen_int128_compound_assign(node.op, g.a.child(&node, i), rhs_id, lhs_type, rhs_type) {
-					g.expected_enum = ''
+					g.expected_enum = 0
 					i += 2
 					continue
 				}
@@ -9258,7 +10318,7 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 						g.gen_power_expr_from_lhs_text('*${addr_tmp}', rhs_id, lhs_type)
 						g.writeln('; }')
 					}
-					g.expected_enum = ''
+					g.expected_enum = 0
 					i += 2
 					continue
 				}
@@ -9289,13 +10349,13 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 						g.gen_compound_shift_value('*${addr_tmp}', lhs_assign_id, rhs_id, lhs_type, shift_op)
 						g.writeln('; }')
 					}
-					g.expected_enum = ''
+					g.expected_enum = 0
 					i += 2
 					continue
 				}
 				if node.op == .assign
 					&& g.gen_optional_abi_assignment(lhs_id, rhs_id, lhs, lhs_type, rhs_type) {
-					g.expected_enum = ''
+					g.expected_enum = 0
 					i += 2
 					continue
 				}
@@ -9314,7 +10374,7 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 					if c_abi_fn := g.assign_lhs_c_abi_fn_ptr_type(lhs_id) {
 						if g.gen_callback_fn_value_for_field_c_abi(rhs_id, rhs_expected_type, c_abi_fn) {
 							g.writeln(';')
-							g.expected_enum = ''
+							g.expected_enum = 0
 							i += 2
 							continue
 						}
@@ -9324,7 +10384,7 @@ fn (mut g FlatGen) gen_assign(node flat.Node) {
 					g.gen_expr_with_expected_type(rhs_id, rhs_expected_type)
 				}
 				g.writeln(';')
-				g.expected_enum = ''
+				g.expected_enum = 0
 			}
 		}
 		i += 2
@@ -9349,13 +10409,19 @@ fn (mut g FlatGen) gen_translated_numeric_compound_assign(lhs_id flat.NodeId, rh
 	return true
 }
 
-fn (g &FlatGen) translated_numeric_compound_operator(lhs_id flat.NodeId, lhs_type types.Type, rhs_type types.Type, op flat.Op) ?string {
+fn (g &FlatGen) translated_numeric_compound_operator(lhs_id flat.NodeId, lhs_type &types.Type, rhs_type &types.Type, op flat.Op) ?string {
 	if !g.expr_is_in_translated_file(lhs_id) || op !in [.plus_assign, .minus_assign, .mul_assign,
 		.div_assign, .mod_assign, .amp_assign, .pipe_assign, .xor_assign] {
 		return none
 	}
-	lhs_clean := cgen_unalias_type(lhs_type)
-	rhs_clean := cgen_unalias_type(rhs_type)
+	lhs_clean := unalias_type(lhs_type)
+	rhs_clean := unalias_type(rhs_type)
+	if op in [.plus_assign, .minus_assign] && type_is_void_pointer(lhs_clean)
+		&& translated_integer_scalar_type(rhs_clean) {
+		// C translated to V offsets a `void*` by bytes; the value is written as
+		// `u8*` arithmetic, since standard C (and MSVC) has none on `void*`.
+		return if op == .plus_assign { '+' } else { '-' }
+	}
 	if !(translated_integer_scalar_type(lhs_clean) || lhs_clean.is_float())
 		|| !(translated_integer_scalar_type(rhs_clean) || rhs_clean.is_float()) {
 		return none
@@ -9373,13 +10439,19 @@ fn (g &FlatGen) translated_numeric_compound_operator(lhs_id flat.NodeId, lhs_typ
 }
 
 fn (mut g FlatGen) gen_translated_numeric_compound_value(lhs_text string, lhs_id flat.NodeId, rhs_id flat.NodeId, lhs_type types.Type, rhs_type types.Type, operator string) {
+	if type_is_void_pointer(lhs_type) {
+		g.write('((${g.value_c_type(lhs_type)})((u8*)(${lhs_text}) ${operator} (')
+		g.gen_expr(rhs_id)
+		g.write(')))')
+		return
+	}
 	lhs_ct := g.translated_numeric_c_type(lhs_id, lhs_type)
 	rhs_ct := g.translated_numeric_c_type(rhs_id, rhs_type)
 	normalize_bool := g.translated_bool_destination(lhs_id, lhs_type)
 	if normalize_bool { g.write('((') } else { g.write('(${lhs_ct})(') }
 	if translated_integer_scalar_type(lhs_type) && translated_integer_scalar_type(rhs_type) {
 		mut common_type := g.tc.translated_common_numeric_type(lhs_type, rhs_type)
-		if common_type.name() == 'int' {
+		if common_type.source_type_id() == flat.source_type_int {
 			common_type = types.Type(types.i32_)
 		}
 		op := match operator {
@@ -9491,6 +10563,16 @@ fn (mut g FlatGen) gen_optional_abi_assignment(lhs_id flat.NodeId, rhs_id flat.N
 		(rhs_optional as types.ResultType).base_type
 	}
 	if !g.type_names_match(lhs_base, rhs_base) {
+		// Assigning `?&S` to a `?I` field still needs the payload boxed: the two
+		// options hold different payload types, so a bare copy leaves the interface
+		// without its method table.
+		if assigned_expr := g.optional_interface_assignment_boxes_payload(lhs_optional,
+			rhs_optional, rhs_id)
+		{
+			g.gen_expr(lhs_id)
+			g.writeln(' = ${assigned_expr};')
+			return true
+		}
 		return false
 	}
 	expr := g.expr_to_string_with_expected_type(rhs_id, rhs_type)
@@ -9515,7 +10597,7 @@ fn (g &FlatGen) expr_c_abi_fn_ptr_type(id flat.NodeId) ?string {
 	base_id := g.a.child(&expr, 0)
 	clean := cgen_unalias_unwrap_all_pointers(g.usable_expr_type(base_id))
 	if clean is types.Struct {
-		return g.struct_field_c_abi_fn_ptr_type(clean.name, expr.value)
+		return g.struct_field_c_abi_fn_ptr_type(clean.source_type_id(), expr.value)
 	}
 	return none
 }
@@ -9524,27 +10606,29 @@ fn (g &FlatGen) assign_lhs_c_abi_fn_ptr_type(lhs_id flat.NodeId) ?string {
 	return g.expr_c_abi_fn_ptr_type(lhs_id)
 }
 
-fn (g &FlatGen) assign_struct_operator_method(lhs_type types.Type, op flat.Op) ?string {
+fn (g &FlatGen) assign_struct_operator_method(lhs_type &types.Type, op flat.Op) ?string {
 	clean := types.unwrap_pointer(lhs_type)
 	if clean !is types.Struct && clean !is types.Alias {
 		return none
 	}
 	if clean is types.Struct
 		&& g.tc.c_type(clean) in ['bool', 'char', 'i8', 'i16', 'i32', 'int', 'i64', 'u8', 'u16',
-			'u32', 'u64', 'f32', 'f64', 'isize', 'usize', 'voidptr'] {
+			'u32', 'u64', 'f32', 'f64', 'isize', 'uint', 'voidptr'] {
 		return none
 	}
 	op_symbol := assign_struct_operator_symbol(op) or { return none }
-	mut type_names := [clean.name()]
+	mut type_name_ids := [clean.source_type_id()]
 	if clean is types.Alias {
-		base_name := types.unwrap_pointer(clean.base_type).name()
-		if base_name.len > 0 && base_name !in type_names {
-			type_names << base_name
+		base_name_id := types.unwrap_pointer(clean.base_type).source_type_id()
+		if base_name_id != 0 && base_name_id !in type_name_ids {
+			type_name_ids << base_name_id
 		}
 	}
-	for type_name in type_names {
-		for receiver in g.assign_struct_operator_receivers(type_name) {
-			resolved_method := g.resolve_method_name(receiver, op_symbol)
+	for type_name_id in type_name_ids {
+		for receiver_source_id in g.assign_struct_operator_receivers(type_name_id) {
+			receiver := flat.source_type_name(receiver_source_id)
+
+			resolved_method := g.resolve_method_name(receiver_source_id, op_symbol)
 			if resolved_method.len > 0 {
 				return resolved_method
 			}
@@ -9561,15 +10645,15 @@ fn (g &FlatGen) assign_struct_operator_method(lhs_type types.Type, op flat.Op) ?
 	return none
 }
 
-fn (g &FlatGen) assign_struct_operator_receivers(type_name string) []string {
-	mut receivers := []string{cap: 2}
-	if type_name.len == 0 {
+fn (g &FlatGen) assign_struct_operator_receivers(type_name_id u32) []u32 {
+	mut receivers := []u32{cap: 2}
+	if type_name_id == 0 {
 		return receivers
 	}
-	receivers << type_name
-	if !type_name.contains('.') && g.tc.cur_module.len > 0 && g.tc.cur_module != 'main'
+	receivers << type_name_id
+	if !flat.source_type_shape(type_name_id).has(.dotted) && g.tc.cur_module.len > 0 && g.tc.cur_module != 'main'
 		&& g.tc.cur_module != 'builtin' {
-		receivers << '${g.tc.cur_module}.${type_name}'
+		receivers << flat.source_type_composition_two(.qualified, flat.source_type_id(g.tc.cur_module), type_name_id)
 	}
 	return receivers
 }
@@ -9604,14 +10688,14 @@ fn (g &FlatGen) assign_rhs_expected_type(lhs_id flat.NodeId, lhs_type types.Type
 	lhs := g.a.nodes[int(lhs_id)]
 	if lhs.kind == .ident && g.current_param_is_mut(lhs.value) {
 		if lhs_type is types.Pointer {
-			return lhs_type.base_type
+			return *lhs_type.base_type
 		}
 	}
 	return lhs_type
 }
 
 // assign_lhs_needs_deref supports assign lhs needs deref handling for FlatGen.
-fn (g &FlatGen) assign_lhs_needs_deref(lhs_id flat.NodeId, lhs_type types.Type, rhs_type types.Type, op flat.Op) bool {
+fn (g &FlatGen) assign_lhs_needs_deref(lhs_id flat.NodeId, lhs_type &types.Type, rhs_type &types.Type, op flat.Op) bool {
 	lhs := g.a.nodes[int(lhs_id)]
 	if lhs.kind != .ident {
 		return false
@@ -9626,12 +10710,12 @@ fn (g &FlatGen) assign_lhs_needs_deref(lhs_id flat.NodeId, lhs_type types.Type, 
 		return false
 	}
 	if lhs_type is types.Pointer {
-		return lhs_type.base_type.name() == rhs_type.name()
+		return lhs_type.base_type.source_type_id() == rhs_type.source_type_id()
 	}
 	return false
 }
 
-fn (g &FlatGen) mut_value_param_pointer_rebind(lhs_id flat.NodeId, lhs_type types.Type, rhs_type types.Type, op flat.Op) bool {
+fn (g &FlatGen) mut_value_param_pointer_rebind(lhs_id flat.NodeId, lhs_type &types.Type, rhs_type &types.Type, op flat.Op) bool {
 	if op != .assign {
 		return false
 	}
@@ -9640,7 +10724,7 @@ fn (g &FlatGen) mut_value_param_pointer_rebind(lhs_id flat.NodeId, lhs_type type
 		|| (g.cur_explicit_mut_pointer_params[lhs.value] or { false }) {
 		return false
 	}
-	param_type := cgen_unalias_type(g.current_param_type(lhs.value) or { return false })
+	param_type := unalias_type(g.current_param_type(lhs.value) or { return false })
 	param_pointer := match param_type {
 		types.Pointer { param_type }
 		else { return false }
@@ -9648,11 +10732,11 @@ fn (g &FlatGen) mut_value_param_pointer_rebind(lhs_id flat.NodeId, lhs_type type
 	// A value parameter has one ABI pointer level (`mut value T` -> `T*`).
 	// Pointer values use a pointer slot (`mut value &T` -> `T**`) and assignment
 	// must update that caller-owned slot instead of rebinding the local ABI pointer.
-	if cgen_unalias_type(param_pointer.base_type) is types.Pointer {
+	if unalias_type(param_pointer.base_type) is types.Pointer {
 		return false
 	}
-	clean_lhs := cgen_unalias_type(lhs_type)
-	clean_rhs := cgen_unalias_type(rhs_type)
+	clean_lhs := unalias_type(lhs_type)
+	clean_rhs := unalias_type(rhs_type)
 	lhs_pointer := match clean_lhs {
 		types.Pointer { clean_lhs }
 		else { return false }
@@ -9661,7 +10745,7 @@ fn (g &FlatGen) mut_value_param_pointer_rebind(lhs_id flat.NodeId, lhs_type type
 		types.Pointer { clean_rhs }
 		else { return false }
 	}
-	return cgen_unalias_type(lhs_pointer.base_type).name() == cgen_unalias_type(rhs_pointer.base_type).name()
+	return unalias_type(lhs_pointer.base_type).source_type_id() == unalias_type(rhs_pointer.base_type).source_type_id()
 }
 
 // gen_multi_return_assign emits multi return assign output for c.
@@ -9723,11 +10807,10 @@ fn (mut g FlatGen) decl_lhs_str(id flat.NodeId) string {
 	return g.expr_to_string(id)
 }
 
-// discard_name derives ignored-local names from their source span. NodeIds for
-// generated AST nodes depend on parallel append-region sizes and are not stable.
+// discard_name derives ignored-local names from their source file and span.
+// NodeIds and file table indices both change when cached modules replace sources.
 fn (g &FlatGen) discard_name(id flat.NodeId) string {
-	pos := g.a.nodes[int(id)].pos
-	return '__discard_${pos.id}_${pos.offset}_${pos.end}'
+	return g.a.discard_name(g.a.nodes[int(id)].pos)
 }
 
 // The name a current parameter is read under. The identifier path reads one that
@@ -9739,6 +10822,114 @@ fn (g &FlatGen) current_param_use_cname(name string) string {
 		return g.local_decl_cname(name)
 	}
 	return g.local_cname(name)
+}
+
+// The collected suffix, typedef and global-name tables are immutable during
+// body generation. Workers share this union to reject ordinary local names
+// with one lookup, preserving the full identifier path for every exception.
+@[heap]
+struct LocalNameExceptions {
+	names            map[string]bool
+	global_name_bits [64]u64
+	// name_bits holds one bit per key of `names`; a clear bit proves a miss.
+	name_bits [local_name_bit_words]u64
+}
+
+const local_name_bit_words = 1024
+
+// local_name_bit returns the `name_bits` slot of `name`.
+@[direct_array_access; inline]
+fn local_name_bit(name string) u32 {
+	mut hash := u32(2166136261)
+	for i in 0 .. name.len {
+		hash = (hash ^ u32(name[i])) * 16777619
+	}
+	return hash & u32(local_name_bit_words * 64 - 1)
+}
+
+@[direct_array_access; inline]
+fn (ex &LocalNameExceptions) has(name string) bool {
+	slot := local_name_bit(name)
+	if ex.name_bits[slot >> 6] & (u64(1) << (slot & 63)) == 0 {
+		return false
+	}
+	return name in ex.names
+}
+
+fn (mut g FlatGen) precompute_local_name_exceptions() {
+	if !g.local_global_suffix_names_ready || !g.c_typedef_shadow_names_ready {
+		g.local_name_exceptions = unsafe { nil }
+		return
+	}
+	mut names := map[string]bool{}
+	for name, _ in g.local_global_suffix_names { names[name] = true }
+	for name, _ in g.c_typedef_shadow_names { names[name] = true }
+	mut global_name_bits := [64]u64{}
+	for name, _ in g.global_modules {
+		names[name] = true
+		mark_global_name_filter(mut global_name_bits, name)
+	}
+	// Module-local lookups qualify a bare name before consulting global_types.
+	// Include exact keys and their final component, plus every fallback alias.
+	for name, _ in g.global_types {
+		mark_global_name_filter(mut global_name_bits, name)
+		mark_global_name_filter(mut global_name_bits, name.all_after_last('.'))
+	}
+	mut name_bits := [local_name_bit_words]u64{}
+	for name, _ in names {
+		slot := local_name_bit(name)
+		name_bits[slot >> 6] |= u64(1) << (slot & 63)
+	}
+	g.local_name_exceptions = &LocalNameExceptions{
+		names:            names
+		global_name_bits: global_name_bits
+		name_bits:        name_bits
+	}
+}
+
+// A missing bit proves that none of the immutable global tables can resolve
+// the name. Collisions only retain the complete lookup.
+@[direct_array_access; inline]
+fn global_name_filter_slot(name string) int {
+	mut hash := u32(name.len) * 131
+	if name.len > 0 {
+		hash ^= u32(name[0]) * 31 ^ u32(name[name.len - 1]) * 17 ^ u32(name[name.len / 2]) * 7
+	}
+	return int(hash & 4095)
+}
+
+fn mark_global_name_filter(mut bits [64]u64, name string) {
+	slot := global_name_filter_slot(name)
+	bits[slot >> 6] |= u64(1) << (slot & 63)
+}
+
+// ordinary_local_cname accepts only a live, typed local with no storage or
+// spelling override. Void bindings remain on the function-placeholder path.
+@[inline]
+fn (g &FlatGen) ordinary_local_cname(name string, owner types.ScopeBindingOwner) ?string {
+	if isnil(g.local_name_exceptions) || local_name_shadows_c_runtime(name) {
+		return none
+	}
+	typ := owner.bound_type() or { return none }
+	if typ is types.Void { return none }
+	key := owner.storage_key()
+	if (g.local_shared_storage_by_owner.len > 0 && g.local_shared_storage_by_owner[key])
+		|| (g.local_implicit_deref_by_owner.len > 0 && g.local_implicit_deref_by_owner[key])
+		|| (g.shadowed_global_locals.len > 0 && key in g.shadowed_global_locals) {
+		return none
+	}
+	cname := g.cname(name)
+	if g.cur_c_fn_calls.len > 0 && cname in g.cur_c_fn_calls {
+		return none
+	}
+	// Some source names acquire a reserved-word prefix. Check the emitted
+	// spelling too, so a typedef named v_abs still protects a local named abs.
+	// An unchanged spelling (usually the same buffer) needs no second lookup.
+	if g.local_name_exceptions.has(name) || ((cname.str != name.str || cname.len != name.len)
+		&& g.local_name_exceptions.has(cname)) {
+		return none
+	}
+	return cname
 }
 
 fn (g &FlatGen) local_cname(name string) string {
@@ -9762,7 +10953,8 @@ fn (g &FlatGen) local_decl_cname(name string) string {
 
 fn (g &FlatGen) local_name_needs_global_suffix(name string) bool {
 	if g.local_global_suffix_names_ready {
-		return name in g.local_global_suffix_names
+		return cgen_name_may_be_in(g.local_global_suffix_len_bits, name)
+			&& name in g.local_global_suffix_names
 	}
 	mut cache := g.local_global_shadow_facts
 	if !isnil(cache) {
@@ -9796,7 +10988,34 @@ fn (mut g FlatGen) precompute_local_global_suffix_names() {
 			g.local_global_suffix_names[name] = true
 		}
 	}
+	g.local_global_suffix_len_bits = cgen_name_len_bits(g.local_global_suffix_names)
 	g.local_global_suffix_names_ready = true
+}
+
+// cgen_name_len_bits indexes a name set by first byte and length: bit
+// min(len, 63) of entry names[0] is set for every name in `names`. A name whose
+// bit is clear is not in the set, so hot lookups skip hashing most misses.
+@[direct_array_access]
+fn cgen_name_len_bits(names map[string]bool) []u64 {
+	mut bits := []u64{len: 256}
+	for name, _ in names {
+		if name.len > 0 {
+			bits[name[0]] |= u64(1) << cgen_name_len_bit(name.len)
+		}
+	}
+	return bits
+}
+
+@[inline]
+fn cgen_name_len_bit(len int) int {
+	return if len < 63 { len } else { 63 }
+}
+
+// cgen_name_may_be_in reports whether `bits` (see cgen_name_len_bits) admits `name`.
+@[direct_array_access; inline]
+fn cgen_name_may_be_in(bits []u64, name string) bool {
+	return bits.len != 256 || name.len == 0
+		|| bits[name[0]] & (u64(1) << cgen_name_len_bit(name.len)) != 0
 }
 
 // The runtime's own `array` struct is typed into C under that name, and a local
@@ -9809,6 +11028,20 @@ const v_runtime_typedef_names = {
 }
 
 fn (g &FlatGen) local_name_shadows_c_typedef(name string) bool {
+	if g.c_typedef_shadow_names_ready {
+		// cname keeps an identifier of letters, digits and `_` as it is or
+		// renames it to a spelling that no shadow name has (see
+		// precompute_c_typedef_shadow_names), so only a shadow name itself can
+		// map to one.
+		if g.c_typedef_shadow_names_plain && cgen_is_word_identifier(name)
+			&& (!cgen_name_may_be_in(g.c_typedef_shadow_len_bits, name)
+				|| name !in g.c_typedef_shadow_names) {
+			return false
+		}
+		cname := g.cname(name)
+		return cgen_name_may_be_in(g.c_typedef_shadow_len_bits, cname)
+			&& cname in g.c_typedef_shadow_names
+	}
 	if !isnil(g.local_typedef_shadow_facts) {
 		mut cache := g.local_typedef_shadow_facts
 		cached := cache.get(name)
@@ -9817,8 +11050,17 @@ fn (g &FlatGen) local_name_shadows_c_typedef(name string) bool {
 		}
 	}
 	cname := g.cname(name)
-	result := cname in v_runtime_typedef_names || cname in g.inlined_c_typedef_names
-		|| cname in g.tc.c_typedef_structs || 'C.${cname}' in g.tc.c_typedef_structs
+	mut result := cname in v_runtime_typedef_names || cname in g.inlined_c_typedef_names
+	if !result {
+		if type_id := flat.source_type_existing_id(cname) {
+			result = type_id in g.tc.c_typedef_structs
+		}
+	}
+	if !result {
+		if type_id := cgen_existing_qualified_type_id('C', cname) {
+			result = type_id in g.tc.c_typedef_structs
+		}
+	}
 	if !isnil(g.local_typedef_shadow_facts) {
 		mut cache := g.local_typedef_shadow_facts
 		cache.put(name, if result { i8(1) } else { i8(-1) })
@@ -9827,7 +11069,55 @@ fn (g &FlatGen) local_name_shadows_c_typedef(name string) bool {
 }
 
 fn (g &FlatGen) local_name_shadows_c_function(name string) bool {
+	if g.cur_c_fn_calls.len == 0 {
+		return false
+	}
 	return g.cname(name) in g.cur_c_fn_calls
+}
+
+// precompute_c_typedef_shadow_names collects every C name that
+// local_name_shadows_c_typedef accepts. The typedef tables are complete once the
+// declarations and directives are collected, and fixed for the rest of cgen.
+fn (mut g FlatGen) precompute_c_typedef_shadow_names() {
+	for name, _ in v_runtime_typedef_names {
+		g.c_typedef_shadow_names[name] = true
+	}
+	for name, _ in g.inlined_c_typedef_names {
+		g.c_typedef_shadow_names[name] = true
+	}
+	for registry_name_id, _ in g.tc.c_typedef_structs {
+		name := flat.source_type_name(registry_name_id)
+		g.c_typedef_shadow_names[name] = true
+		if name.starts_with('C.') {
+			g.c_typedef_shadow_names[name[2..]] = true
+		}
+	}
+	mut plain := true
+	for name, _ in g.c_typedef_shadow_names {
+		if name.starts_with('v_') || name.starts_with('_v_') || name == 'int__str'
+			|| name.starts_with('__v3_internal_symbol_') {
+			plain = false
+			break
+		}
+	}
+	g.c_typedef_shadow_names_plain = plain
+	g.c_typedef_shadow_len_bits = cgen_name_len_bits(g.c_typedef_shadow_names)
+	g.c_typedef_shadow_names_ready = true
+}
+
+// cgen_is_word_identifier reports a non-empty name of ASCII letters, digits and `_`.
+@[direct_array_access; inline]
+fn cgen_is_word_identifier(name string) bool {
+	if name.len == 0 {
+		return false
+	}
+	for i in 0 .. name.len {
+		c := name[i]
+		if (c < `a` || c > `z`) && (c < `A` || c > `Z`) && (c < `0` || c > `9`) && c != `_` {
+			return false
+		}
+	}
+	return true
 }
 
 fn local_name_shadows_c_runtime(name string) bool {
@@ -9845,6 +11135,9 @@ fn local_name_shadows_c_runtime(name string) bool {
 }
 
 fn (g &FlatGen) local_shadows_global(name string) bool {
+	if g.shadowed_global_locals.len == 0 {
+		return false
+	}
 	owner := g.local_storage_owner(name) or { return false }
 	key := owner.storage_key()
 	return key.len > 0 && key in g.shadowed_global_locals
@@ -9923,7 +11216,7 @@ fn (mut g FlatGen) gen_decl_or_expr(lhs flat.Node, or_node flat.Node) {
 	if !type_is_optional_result(expr_type) {
 		lhs_name := g.local_decl_cname(lhs.value)
 		val_ct := g.value_c_type(expr_type)
-		owner := g.tc.cur_scope.insert_with_owner(lhs.value, expr_type)
+		owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, expr_type)
 		g.track_local_pointer_storage_decl(lhs, owner, expr_type, val_ct)
 		g.write('${val_ct} ${lhs_name} = ')
 		g.gen_expr_with_expected_type(expr_id, expr_type)
@@ -9933,7 +11226,7 @@ fn (mut g FlatGen) gen_decl_or_expr(lhs flat.Node, or_node flat.Node) {
 	opt_ct := g.optional_type_name_for_expr(expr_id, expr_type)
 	val_ct, val_type := g.optional_value_info(expr_type, opt_ct)
 	lhs_name := g.local_decl_cname(lhs.value)
-	owner := g.tc.cur_scope.insert_with_owner(lhs.value, val_type)
+	owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, val_type)
 	g.track_local_pointer_storage_decl(lhs, owner, val_type, val_ct)
 	g.write('${opt_ct} ${tmp} = ')
 	g.gen_expr_with_expected_type(expr_id, expr_type)
@@ -9981,7 +11274,7 @@ fn (mut g FlatGen) gen_decl_or_map_index(lhs flat.Node, expr_node flat.Node, m t
 	c_val := g.tc.c_type(m.value_type)
 	c_key := g.map_key_temp_c_type(m.key_type)
 	lhs_name := g.local_decl_cname(lhs.value)
-	owner := g.tc.cur_scope.insert_with_owner(lhs.value, m.value_type)
+	owner := g.tc.cur_scope.insert_with_owner_id(lhs.name_id(), lhs.value, m.value_type)
 	g.track_local_pointer_storage_decl(lhs, owner, m.value_type, c_val)
 	g.write('void* ${tmp} = map__get_check(&')
 	g.gen_map_value_expr(g.a.child(&expr_node, 0))
@@ -10057,14 +11350,14 @@ fn (g &FlatGen) noreturn_call_id(id flat.NodeId) ?flat.NodeId {
 // is_noreturn_call reports whether is noreturn call applies in c.
 fn (g &FlatGen) is_noreturn_call(id flat.NodeId) bool {
 	call_id := g.noreturn_call_id(id) or { return false }
-	if g.tc.resolved_call_name(call_id) != none {
+	if g.resolved_call_name(call_id) != none {
 		return g.tc.resolved_call_never_returns(call_id)
 	}
 	call := g.a.nodes[int(call_id)]
 	if call.children_count > 0 {
 		fn_node := g.a.child_node(&call, 0)
 		if fn_node.kind == .ident && fn_node.value in ['panic', 'exit'] {
-			local_type := g.tc.cur_scope.lookup(fn_node.value) or { types.Type(types.void_) }
+			local_type := g.tc.cur_scope.lookup_id(fn_node.name_id()) or { types.Type(types.void_) }
 			return local_type is types.Void
 		}
 	}
@@ -10174,7 +11467,7 @@ fn (mut g FlatGen) gen_channel_send_or(channel_id flat.NodeId, channel_type type
 	g.tmp_count += 2
 	channel_tmp := '__chan_send_${tmp}'
 	value_tmp := '__chan_value_${tmp + 1}'
-	channel_ct := g.tc.c_type(channel_type)
+	channel_ct := g.tc.c_type(types.Type(channel_type))
 	elem_ct := g.value_c_type(channel_type.elem_type)
 	g.write('({${channel_ct} ${channel_tmp} = ')
 	g.gen_channel_try_receiver(channel_id)
@@ -10198,12 +11491,12 @@ fn (mut g FlatGen) gen_channel_send_or(channel_id flat.NodeId, channel_type type
 	}
 	g.write('; if (sync__Channel__try_push_priv(${channel_tmp}, &${value_tmp}, false) == 2) { IError err = sync__Channel__closed_error(${channel_tmp}); (void)err; ')
 	g.push_scope()
-	g.tc.cur_scope.insert('err', g.tc.parse_type('IError'))
+	g.tc.cur_scope.insert_id(flat.source_type_id('err'), 'err', g.tc.parse_type(flat.source_type_id('IError')))
 	if or_node.value in ['!', '?'] {
 		if g.cur_fn_ret_is_optional {
 			fn_opt_ct := g.optional_type_name(g.cur_fn_ret)
 			g.gen_propagation_return_cleanup()
-			error_field := if cgen_unalias_type(g.cur_fn_ret) is types.ResultType {
+			error_field := if unalias_type(g.cur_fn_ret) is types.ResultType {
 				', .err = err'
 			} else {
 				''
@@ -10223,7 +11516,9 @@ fn (mut g FlatGen) gen_channel_send_or(channel_id flat.NodeId, channel_type type
 }
 
 fn (g &FlatGen) optional_payload_c_type_for_optional_ct(opt_ct string, fallback string) string {
-	if payload := g.needed_optional_types[opt_ct] {
+	if payload_source_id := g.needed_optional_types.type_id(opt_ct) {
+		payload := flat.source_type_name(payload_source_id)
+
 		return payload
 	}
 	prefix_len := match true {
@@ -10247,7 +11542,7 @@ fn (g &FlatGen) or_expr_source_type(expr_id flat.NodeId, expr_node flat.Node) ty
 		if thread_ret := g.thread_wait_expr_return_type(expr_node) {
 			return thread_ret
 		}
-		if expr_node.typ.len > 0 {
+		if expr_node.typ != 0 {
 			node_type := g.parse_node_type(&expr_node)
 			if node_type is types.OptionType || node_type is types.ResultType {
 				return node_type
@@ -10273,7 +11568,29 @@ fn (g &FlatGen) or_expr_source_type(expr_id flat.NodeId, expr_node flat.Node) ty
 			return decl_type
 		}
 	}
-	return g.usable_expr_type(expr_id)
+	// Flag enums lower `<Enum>.from(<int>)` to a `__v_result` compound expression
+	// in `gen_flag_enum_from_call`. Keep that result type visible to `gen_or_expr`
+	// when this call appears as `expr!`/`expr?`, otherwise the propagation and
+	// unwrap machinery is skipped and the compound expression leaks through.
+	if expr_node.kind == .call && expr_node.children_count > 0 {
+		call_node := g.a.child_node(&expr_node, 0)
+		if call_node.kind == .selector && call_node.value == 'from' && call_node.children_count > 0 {
+			base_id := g.a.child(call_node, 0)
+			base := g.a.nodes[int(base_id)]
+			if base.kind == .ident && g.selector_base_is_value(base.value) {
+				return *g.usable_expr_type(expr_id)
+			}
+			if enum_name := g.enum_from_selector_base_name(base_id) {
+				if enum_name in g.tc.flag_enums
+					&& !g.selector_call_resolves_to_user_fn(expr_id, enum_name, call_node.value) {
+					return types.Type(types.ResultType{
+						base_type: g.tc.intern_type_reference(types.Type(types.Enum{ name_id: enum_name }))
+					})
+				}
+			}
+		}
+	}
+	return *g.usable_expr_type(expr_id)
 }
 
 fn (g &FlatGen) thread_wait_expr_return_type(call flat.Node) ?types.Type {
@@ -10295,25 +11612,25 @@ fn (g &FlatGen) thread_wait_expr_return_type(call flat.Node) ?types.Type {
 		return none
 	}
 	thread_struct := thread_type as types.Struct
-	thread_name := trimmed_space(thread_struct.name)
-	if thread_name == 'thread' {
+	thread_name := flat.source_type_syntax(thread_struct.source_type_id()).trimmed()
+	if thread_name == flat.source_type_id('thread') {
 		return types.Type(types.void_)
 	}
-	if !thread_name.starts_with('thread ') {
+	if !flat.source_type_shape(thread_name).has(.thread_type) {
 		return none
 	}
-	payload := g.tc.parse_type(trimmed_space(thread_name[7..]))
+	payload := g.tc.parse_type(flat.source_type_syntax(flat.source_type_syntax(thread_name).raw_base()).trimmed())
 	if base_type !is types.Array && base_type !is types.ArrayFixed {
-		return payload
+		return *payload
 	}
 	if payload is types.OptionType {
 		if payload.base_type is types.Void {
 			return payload
 		}
 		return types.Type(types.OptionType{
-			base_type: types.Type(types.Array{
+			base_type: types.new_type_reference(types.Type(types.Array{
 				elem_type: payload.base_type
-			})
+			}))
 		})
 	}
 	if payload is types.ResultType {
@@ -10321,9 +11638,9 @@ fn (g &FlatGen) thread_wait_expr_return_type(call flat.Node) ?types.Type {
 			return payload
 		}
 		return types.Type(types.ResultType{
-			base_type: types.Type(types.Array{
+			base_type: types.new_type_reference(types.Type(types.Array{
 				elem_type: payload.base_type
-			})
+			}))
 		})
 	}
 	return types.Type(types.Array{
@@ -10369,7 +11686,7 @@ fn (mut g FlatGen) gen_or_body_value(or_body flat.Node, value_name string, value
 		is_last := i == or_body.children_count - 1
 		if is_last && child.kind == .expr_stmt {
 			expr_id := g.a.child(&child, 0)
-			if g.expr_is_error_call(expr_id) && cgen_unalias_type(g.cur_fn_ret) is types.ResultType {
+			if g.expr_is_error_call(expr_id) && unalias_type(g.cur_fn_ret) is types.ResultType {
 				fn_opt_ct := g.optional_type_name(g.cur_fn_ret)
 				g.gen_propagation_return_cleanup()
 				g.write('return ')
@@ -10434,7 +11751,7 @@ fn (g &FlatGen) expr_is_error_call(id flat.NodeId) bool {
 	if fn_node.value !in ['error', 'error_with_code'] {
 		return false
 	}
-	if resolved := g.tc.resolved_call_name(id) {
+	if resolved := g.resolved_call_name(id) {
 		return resolved in ['error', 'error_with_code', 'builtin.error', 'builtin.error_with_code']
 	}
 	if fn_node.kind != .ident {
@@ -10501,20 +11818,20 @@ fn (mut g FlatGen) gen_test_propagation_failure(node flat.Node, is_result bool) 
 	err_msg := g.tmp_name()
 	message := if is_result { 'IError__msg(&err)' } else { g.interface_str_lit('none') }
 	g.write('string ${err_msg} = ${message}; ')
-	g.write('fprintf(stderr, "%s:%d: fn %s failed propagation with error: %.*s\\n", "${c_escape(position.filename)}", ${position.line}, "${c_escape(g.cur_fn_name)}", ${err_msg}.len, ${err_msg}.str); ')
+	g.write('v3_eprintf("%s:%d: fn %s failed propagation with error: %.*s\\n", "${c_escape(position.filename)}", ${position.line}, "${c_escape(g.cur_fn_name)}", ${err_msg}.len, ${err_msg}.str); ')
 	g.write('__test_failures++; return;')
 }
 
 fn (mut g FlatGen) gen_or_error_binding(typ types.Type, source string) {
-	if cgen_unalias_type(typ) !is types.ResultType {
+	if unalias_type(typ) !is types.ResultType {
 		return
 	}
-	g.tc.cur_scope.insert('err', g.tc.parse_type('IError'))
+	g.tc.cur_scope.insert_id(flat.source_type_id('err'), 'err', g.tc.parse_type(flat.source_type_id('IError')))
 	g.writeln('IError err = ${source}.err; (void)err;')
 }
 
 fn (mut g FlatGen) gen_propagation_failure(node flat.Node, typ types.Type) {
-	is_result := cgen_unalias_type(typ) is types.ResultType
+	is_result := unalias_type(typ) is types.ResultType
 	if g.cur_fn_ret_is_optional {
 		ct := g.optional_type_name(g.cur_fn_ret)
 		error_field := if is_result { ', .err = err' } else { '' }
@@ -10528,4 +11845,10 @@ fn (mut g FlatGen) gen_propagation_failure(node flat.Node, typ types.Type) {
 	}
 	message := if is_result { 'IError__str(err)' } else { g.interface_str_lit('none') }
 	g.writeln('v_panic(${message});')
+}
+
+// value_type_text resolves the indexed source type spelling.
+@[inline]
+fn (value &DebuggerSmartcastVar) value_type_text() string {
+	return flat.source_type_name(value.value_type)
 }

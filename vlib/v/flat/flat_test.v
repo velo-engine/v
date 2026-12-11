@@ -20,7 +20,7 @@ fn test_discard_unused_capacity_allows_arena_teardown() {
 fn test_discard_unused_capacity_preserves_live_nodes_and_later_appends() {
 	mut a := FlatAst.new()
 	// Dirty the full backing, then discard the former worker append regions.
-	a.nodes = []Node{len: 50_000, init: Node{ kind: .ident, value: 'live', typ: 'int' }}
+	a.nodes = []Node{len: 50_000, init: Node{ kind: .ident, value: 'live', typ: source_type_id('int') }}
 	a.children = []NodeId{len: 400_000, init: NodeId(17)}
 	a.nodes.trim(73)
 	a.children.trim(113)
@@ -35,7 +35,7 @@ fn test_discard_unused_capacity_preserves_live_nodes_and_later_appends() {
 	for node in a.nodes {
 		assert node.kind == .ident
 		assert node.value == 'live'
-		assert node.typ == 'int'
+		assert node.typ_text() == 'int'
 	}
 	for child in a.children {
 		assert child == NodeId(17)
@@ -78,24 +78,84 @@ fn test_node_uses_compact_header_and_uncommon_payload() {
 	assert with_params.generic_params() == ['T', 'U']
 	assert sizeof(NodeKind) == 1
 	assert sizeof(Op) == 1
-	// The former always-present []string field made Node 96 bytes on 64-bit.
-	// `int` is 64-bit now, so the two `string` headers alone are 48 bytes; the
-	// rest of the header (payload pointer, child range, flags and Pos) is 40.
-	assert sizeof(Node) <= 88
+	// The original operand ID occupies the former trailing padding on 64-bit.
+	assert sizeof(Node) <= 64
 	assert sizeof(NodeId) == 4
+}
+
+fn test_debugger_source_types_are_copied_and_preserved_independently_of_display_metadata() {
+	mut ids := [source_type_int, source_type_id('Alias')]
+	mut node := Node{ kind: .debugger_stmt, payload: node_payload_with_debugger_types(['marker'], ids) }
+	ids[0] = source_type_bool
+	assert node.debugger_value_type_ids() == [source_type_int, source_type_id('Alias')]
+	assert node.debugger_value_type_ids().data == node.payload_ptr().debugger_value_types.ids.data
+	node.set_generic_params(['marker', 'value', 'display'])
+	node.set_generic_params_and_constraints(['marker', 'value', 'display'], []string{})
+	assert node.debugger_value_type_ids() == [source_type_int, source_type_id('Alias')]
+	cloned := node.clone_owned()
+	node.set_debugger_value_type_ids([source_type_string])
+	assert cloned.debugger_value_type_ids() == [source_type_int, source_type_id('Alias')]
+	mut ast := FlatAst.new()
+	id := ast.add_node(cloned)
+	ast.intern_node_texts_range(0, ast.nodes.len)
+	ast.intern_node_texts_at([int(id)])
+	assert ast.node(id).debugger_value_type_ids() == [source_type_int, source_type_id('Alias')]
+	mut bare := Node{ kind: .debugger_stmt }
+	bare.set_debugger_value_type_ids([source_type_u64])
+	bare_id := ast.add_node(bare)
+	ast.intern_node_texts_range(int(bare_id), ast.nodes.len)
+	ast.intern_node_texts_at([int(bare_id)])
+	assert ast.node(bare_id).debugger_value_type_ids() == [source_type_u64]
+	assert ast.node(bare_id).generic_params().len == 0
+}
+
+fn test_enum_backing_type_identity_survives_payload_replacement_and_owned_cloning() {
+	mut node := Node{ kind: .enum_decl, typ: source_type_id('flag') }
+	assert node.enum_backing_type_id() == 0
+	backing := source_type_id('alias.UInt')
+	node.set_enum_backing_type_id(backing)
+	assert node.enum_backing_type_id() == backing
+	assert node.generic_params().len == 0
+	node.set_generic_params(['json_as_number'])
+	assert node.enum_backing_type_id() == backing
+	assert node.generic_params() == ['json_as_number']
+	node.set_generic_params_and_constraints(['json_as_number'], []string{})
+	assert node.enum_backing_type_id() == backing
+	cloned := node.clone_owned()
+	mut ast := FlatAst.new()
+	id := ast.add_node(cloned)
+	ast.intern_node_texts_range(0, ast.nodes.len)
+	assert ast.node(id).enum_backing_type_id() == backing
+	ast.intern_node_texts_at([int(id)])
+	assert ast.node(id).enum_backing_type_id() == backing
+	assert ast.node(id).typ == source_type_id('flag')
+	assert ast.node(id).generic_params() == ['json_as_number']
+	node.set_enum_backing_type_id(0)
+	assert node.enum_backing_type_id() == 0
+	assert node.generic_params() == ['json_as_number']
+	assert cloned.enum_backing_type_id() == backing
+	mut bare := Node{ kind: .enum_decl }
+	bare.set_enum_backing_type_id(source_type_u64)
+	assert bare.clone_owned().enum_backing_type_id() == source_type_u64
+	bare_id := ast.add_node(bare)
+	ast.intern_node_texts_range(int(bare_id), ast.nodes.len)
+	ast.intern_node_texts_at([int(bare_id)])
+	assert ast.node(bare_id).enum_backing_type_id() == source_type_u64
+	assert ast.node(bare_id).generic_params().len == 0
 }
 
 fn test_canonical_comptime_type_payload_survives_owned_cloning() {
 	node := Node{
 		kind:    .comptime_for
-		typ:     'config.Cfg'
+		typ:     source_type_id('config.Cfg')
 		payload: canonical_comptime_type_payload
 	}
 	assert !isnil(node.payload_ptr())
 	assert node.generic_constraints().len == 0
+	assert node.generic_constraint_ids().len == 0
 	assert node.generic_params().len == 0
 	cloned := node.clone_owned()
-	assert cloned.typ == 'config.Cfg'
+	assert cloned.typ_text() == 'config.Cfg'
 	assert cloned.payload == canonical_comptime_type_payload
 	assert !isnil(cloned.payload_ptr())
 	assert cloned.generic_params().len == 0
@@ -108,7 +168,7 @@ fn test_canonical_comptime_type_payload_survives_owned_cloning() {
 fn test_node_owned_clone_preserves_semantic_flags_and_payload() {
 	node := Node{
 		value:          'value'
-		typ:            '[]string'
+		typ:            source_type_id('[]string')
 		payload:        node_payload(['T'])
 		children_start: 12
 		children_count: 3
@@ -119,7 +179,7 @@ fn test_node_owned_clone_preserves_semantic_flags_and_payload() {
 	}
 	cloned := node.clone_owned()
 	assert cloned.value == node.value
-	assert cloned.typ == node.typ
+	assert cloned.typ_text() == node.typ_text()
 	assert cloned.generic_params() == ['T']
 	assert cloned.children_start == node.children_start
 	assert cloned.children_count == node.children_count
@@ -177,7 +237,7 @@ fn test_text_intern_passes_detach_reused_source_storage() {
 		}
 		ast.add_node(Node{
 			value:   borrowed
-			typ:     borrowed
+			typ:     source_type_id(borrowed)
 			payload: node_payload_with_constraints([borrowed, 'U'], [borrowed, ''])
 		})
 		if i % 2 == 0 {
@@ -189,11 +249,13 @@ fn test_text_intern_passes_detach_reused_source_storage() {
 	for i, name in names {
 		node := ast.nodes[i]
 		assert node.value == name
-		assert node.typ == name
+		assert node.typ_text() == name
 		assert node.generic_params() == [name, 'U']
 		assert node.generic_constraints() == [name, '']
-		assert ast.text(TextId(node.type_text_id())) == name
-		assert node.value.str == node.typ.str
+		assert node.generic_constraint_ids() == [source_type_id(name), u32(0)]
+		assert source_type_name(node.type_text_id()) == name
+		assert node.typ == source_type_id(name)
+		assert node.typ_text().str == source_type_name(source_type_id(name)).str
 	}
 }
 
@@ -210,7 +272,7 @@ fn test_text_intern_passes_can_share_probe_caches() {
 		}
 		ast.add_node(Node{
 			value: borrowed
-			typ:   borrowed
+			typ:   source_type_id(borrowed)
 		})
 		// One pair of caches serves every pass, as a parser's does for the files of a
 		// batch: a pass must not reuse what the one before it found at the same address.
@@ -219,9 +281,10 @@ fn test_text_intern_passes_can_share_probe_caches() {
 	for i, name in names {
 		node := ast.nodes[i]
 		assert node.value == name
-		assert node.typ == name
-		assert ast.text(TextId(node.type_text_id())) == name
-		assert node.value.str == node.typ.str
+		assert node.typ_text() == name
+		assert source_type_name(node.type_text_id()) == name
+		assert node.typ == source_type_id(name)
+		assert node.typ_text().str == source_type_name(source_type_id(name)).str
 		assert node.value.str != borrowed.str
 	}
 	assert ast.nodes[0].value.str == ast.nodes[3].value.str
@@ -328,4 +391,240 @@ fn test_text_lookup_preserves_bounds_checks() {
 	assert a.text(TextId(0)) == ''
 	assert a.text(id + 1) == ''
 	assert a.text(TextId(0xffffffff)) == ''
+}
+
+fn test_clone_node_flags_keeps_borrowed_map_iteration_keys() {
+	source := Node{
+		kind:  .for_in_stmt
+		flags: node_flag_borrowed_map_key | node_flag_skip_ownership_drops
+	}
+	assert source.borrows_map_key()
+	copy := Node{ kind: .for_in_stmt, flags: clone_node_flags(&source, false) }
+	assert copy.borrows_map_key()
+	assert !copy.skip_ownership_drops()
+	assert !Node{ kind: .assign, flags: node_flag_freed_assignment }.borrows_map_key()
+	assert !Node{ kind: .for_in_stmt }.borrows_map_key()
+}
+
+fn test_text_recent_identity_cache_verifies_complete_spelling() {
+	mut ast := FlatAst.new()
+	first_text := 'abcdefghAijklmnop'
+	second_text := 'abcdefghBijklmnop'
+	assert source_type_recent_slot(first_text) == source_type_recent_slot(second_text)
+	first_id, first := ast.intern_text(first_text)
+	second_id, second := ast.intern_text(second_text)
+	assert first_id != second_id
+	assert first == first_text
+	assert second == second_text
+	repeated_id, repeated := ast.intern_text(first_text.clone())
+	assert repeated_id == first_id
+	assert repeated.str == first.str
+	assert ast.text_count() == 2
+}
+
+fn test_text_recent_identity_cache_survives_owned_table_replacement() {
+	mut ast := FlatAst.new()
+	expected_id, _ := ast.intern_text('cached identity')
+	mut values, mut ids := ast.clone_text_table_owned()
+	ast.text_values = values
+	ast.text_ids = ids.move()
+	actual_id, actual := ast.intern_text('cached identity'.clone())
+	assert actual_id == expected_id
+	assert actual.str == ast.text_values[int(expected_id) - 1].str
+}
+
+fn parents_test_paren(mut a FlatAst, child NodeId) NodeId {
+	start := a.begin_children()
+	a.add_child(child)
+	return a.add_node(Node{
+		kind:           .paren
+		children_start: start
+		children_count: 1
+	})
+}
+
+fn parents_test_worker(base &FlatAst) FlatAst {
+	mut worker := FlatAst.new()
+	worker.nodes << base.nodes
+	worker.children << base.children
+	unsafe {
+		mut owner := base
+		owner.fork_parents_to(mut worker, base.nodes.len)
+	}
+	return worker
+}
+
+fn test_rewriting_a_child_slot_before_the_first_parent_lookup_of_a_worker() {
+	mut base := FlatAst.new()
+	original := base.add_val(.ident, 'original')
+	replacement := base.add_val(.ident, 'replacement')
+	outer := parents_test_paren(mut base, original)
+	assert base.parent(original) == outer
+	mut worker := parents_test_worker(&base)
+	worker.set_child_slot(outer, worker.nodes[int(outer)].children_start, replacement)
+	assert worker.parent(original) == empty_node
+	assert worker.parent(replacement) == outer
+	// The tree that the worker was forked from keeps its own edges.
+	assert base.parent(original) == outer
+	assert base.parent(replacement) == empty_node
+}
+
+fn test_replacing_a_node_before_the_first_parent_lookup_of_a_worker() {
+	mut base := FlatAst.new()
+	original := base.add_val(.ident, 'original')
+	replacement := base.add_val(.ident, 'replacement')
+	outer := parents_test_paren(mut base, original)
+	assert base.parent(original) == outer
+	slot := base.children.len
+	base.add_child(replacement)
+	mut worker := parents_test_worker(&base)
+	worker.set_node(outer, Node{
+		kind:           .paren
+		children_start: slot
+		children_count: 1
+	})
+	assert worker.parent(original) == empty_node
+	assert worker.parent(replacement) == outer
+}
+
+fn test_installing_a_dense_parent_index_replaces_an_unmaterialized_fork() {
+	mut base := FlatAst.new()
+	original := base.add_val(.ident, 'original')
+	replacement := base.add_val(.ident, 'replacement')
+	outer := parents_test_paren(mut base, original)
+	mut worker := parents_test_worker(&base)
+	worker.children[0] = replacement
+	worker.install_parent_index([empty_node, outer, empty_node])
+	assert worker.parent(original) == empty_node
+	assert worker.parent(replacement) == outer
+	assert base.parent(original) == outer
+}
+
+fn test_forked_tree_starts_from_the_parents_of_its_base() {
+	mut base := FlatAst.new()
+	leaf := base.add_val(.ident, 'leaf')
+	outer := parents_test_paren(mut base, leaf)
+	assert base.parent(leaf) == outer
+	// A worker's tree: the base, a node of another worker, then its own nodes.
+	mut worker := FlatAst.new()
+	worker.nodes << base.nodes
+	worker.children << base.children
+	base.fork_parents_to(mut worker, base.nodes.len + 1)
+	worker.add_val(.ident, 'of another worker')
+	own := parents_test_paren(mut worker, leaf)
+	wrapped := parents_test_paren(mut worker, own)
+	assert worker.parent(leaf) == outer
+	assert worker.parent(own) == wrapped
+	assert worker.parent(NodeId(base.nodes.len)) == empty_node
+	// The base keeps its own index.
+	assert base.parent(leaf) == outer
+	assert base.parents.len == base.nodes.len
+}
+
+fn test_forked_parents_copy_only_written_pages() {
+	mut base := FlatAst.new()
+	original := base.add_val(.ident, 'original')
+	replacement := base.add_val(.ident, 'replacement')
+	outer := parents_test_paren(mut base, original)
+	// Put a second edge on another page of the shared parent index.
+	for _ in 0 .. parent_page_size {
+		base.add_node(Node{ kind: .ident })
+	}
+	untouched := base.add_val(.ident, 'untouched')
+	untouched_parent := parents_test_paren(mut base, untouched)
+	mut worker := parents_test_worker(&base)
+	assert worker.parent(original) == outer
+	assert worker.parent(untouched) == untouched_parent
+	assert unsafe { worker.parent_pages[0] } == unsafe { nil }
+	assert unsafe { worker.parent_pages[1] } == unsafe { nil }
+
+	worker.set_child_slot(outer, worker.nodes[int(outer)].children_start, replacement)
+	assert worker.parent(original) == empty_node
+	assert worker.parent(replacement) == outer
+	assert worker.parent(untouched) == untouched_parent
+	assert unsafe { worker.parent_pages[0] } != unsafe { nil }
+	assert unsafe { worker.parent_pages[1] } == unsafe { nil }
+
+	mut nested := parents_test_worker(&worker)
+	assert nested.parent(original) == empty_node
+	assert nested.parent(replacement) == outer
+	assert nested.parent(untouched) == untouched_parent
+	assert base.parent(original) == outer
+	nested.free_parents()
+	worker.free_parents()
+	base.free_parents()
+}
+
+struct ParentsTestFork {
+	base           FlatAst
+	worker         FlatAst
+	original       NodeId
+	replacement    NodeId
+	outer          NodeId
+	untouched      NodeId
+	untouched_wrap NodeId
+}
+
+// parents_test_fork builds a fork whose first parent page is private. The page
+// is reachable only through the fork's page table once this returns.
+@[noinline]
+fn parents_test_fork() &ParentsTestFork {
+	mut base := FlatAst.new()
+	original := base.add_val(.ident, 'original')
+	replacement := base.add_val(.ident, 'replacement')
+	outer := parents_test_paren(mut base, original)
+	for _ in 0 .. parent_page_size {
+		base.add_node(Node{ kind: .ident })
+	}
+	untouched := base.add_val(.ident, 'untouched')
+	untouched_wrap := parents_test_paren(mut base, untouched)
+	mut worker := parents_test_worker(&base)
+	worker.set_child_slot(outer, worker.nodes[int(outer)].children_start, replacement)
+	return &ParentsTestFork{
+		base:           base
+		worker:         worker
+		original:       original
+		replacement:    replacement
+		outer:          outer
+		untouched:      untouched
+		untouched_wrap: untouched_wrap
+	}
+}
+
+// parents_test_clobber_stack overwrites the stack that parents_test_fork used.
+@[noinline]
+fn parents_test_clobber_stack() int {
+	mut words := [4096]u64{}
+	for i in 0 .. words.len {
+		words[i] = u64(i)
+	}
+	return int(words[words.len - 1])
+}
+
+fn test_parent_index_is_collector_memory_that_survives_collections() {
+	t := parents_test_fork()
+	$if gcboehm ? {
+		$if !gcboehm_leak ? {
+			// The collector owns the index, so a tree that is dropped without
+			// free_parents does not leak it. A weak reference needs the base of a
+			// collectable allocation.
+			assert unsafe { gc_weak_reference(t.base.parents.data) } != none
+			assert unsafe { gc_weak_reference(t.base.parents_snapshot.data) } != none
+			assert unsafe { gc_weak_reference(t.worker.parent_pages) } != none
+		}
+		// The collector finds the pages of the fork through its page table.
+		assert parents_test_clobber_stack() == 4095
+		gc_collect()
+		for _ in 0 .. 64 {
+			garbage := parent_storage(parent_page_size)
+			unsafe { vmemset(garbage.data, 0x07, parent_page_size * int(sizeof(NodeId))) }
+		}
+	}
+	mut worker := t.worker
+	assert worker.parent(t.original) == empty_node
+	assert worker.parent(t.replacement) == t.outer
+	assert worker.parent(t.untouched) == t.untouched_wrap
+	mut base := t.base
+	assert base.parent(t.original) == t.outer
+	assert base.parent(t.untouched) == t.untouched_wrap
 }

@@ -28,6 +28,7 @@ fn init() { prepare() }
 ') or { panic(err) }
 	mut p := parser.Parser.new(pref.new_preferences())
 	a := p.parse_files([foo_source, main_source])
+	defer { a.free_parents() }
 	assert p.diagnostics.len == 0, p.diagnostics.str()
 	mut tc := types.TypeChecker.new(a)
 	tc.collect(a)
@@ -35,7 +36,7 @@ fn init() { prepare() }
 	assert tc.errors.len == 0, tc.errors.str()
 	tc.annotate_types()
 	mut metadata := Gen.new(a, &tc, map[string]bool{})
-	config := metadata.ssa_configuration()
+	config := metadata.ssa_configuration() or { panic(err) }
 	assert config.main_fn == ''
 	assert config.used_fns['foo.answer'], config.used_fns.str()
 	assert config.used_fns['foo.callback_value'], config.used_fns.str()

@@ -130,6 +130,10 @@ pub fn query_unescape(s string) !string {
 	return unescape(s, .encode_query_component)
 }
 
+fn query_unescape_for_parse_query(s string) !string {
+	return unescape_with_query_compatibility(s, .encode_query_component, true)
+}
+
 // path_unescape does the inverse transformation of path_escape,
 // converting each 3-byte encoded substring of the form '%AB' into the
 // hex-decoded byte 0xAB. It returns an error if any % is not followed
@@ -144,7 +148,13 @@ pub fn path_unescape(s string) !string {
 // unescape unescapes a string; the mode specifies
 // which section of the URL string is being unescaped.
 fn unescape(s_ string, mode EncodingMode) !string {
+	return unescape_with_query_compatibility(s_, mode, false)
+}
+
+fn unescape_with_query_compatibility(s_ string, mode EncodingMode, preserve_parse_query_literals bool) !string {
 	mut s := s_
+	mut repaired := strings.new_builder(0)
+	mut pending_write_pos := 0
 	// Count %, check that they're well-formed.
 	mut n := 0
 	mut has_plus := false
@@ -157,10 +167,20 @@ fn unescape(s_ string, mode EncodingMode) !string {
 				}
 				n++
 				if i + 2 >= s.len || !ishex(s[i + 1]) || !ishex(s[i + 2]) {
-					if mode == .encode_query_component && i + 1 < s.len {
-						s = s[..i] + '%25' + s[(i + 1)..]
-						i += 4 // skip the %25 and the next character
-						continue
+					if preserve_parse_query_literals && mode == .encode_query_component
+						&& i + 1 < s.len {
+						// `%c` is a formatter marker as well as a hex prefix; preserve it
+						// only when the following pair is not a valid escape.
+						is_format_marker := s[i + 1] == `c`
+							&& (i + 2 >= s.len || !ishex(s[i + 2]))
+						if !ishex(s[i + 1]) || is_format_marker {
+							repaired.write_string(s[pending_write_pos..i])
+							repaired.write_string('%25')
+							repaired.write_byte(s[i + 1])
+							pending_write_pos = i + 2
+							i += 2
+							continue
+						}
 					}
 					s = s[i..]
 					if s.len > 3 {
@@ -186,12 +206,11 @@ fn unescape(s_ string, mode EncodingMode) !string {
 					// That is, you can use escaping in the zone identifier but not
 					// to introduce bytes you couldn't just write directly.
 					// But Windows puts spaces here! Yay.
-					if i + 3 >= s.len {
-						return error(error_msg('unescape: invalid escape sequence', ''))
-					}
+					// The escape's two hex digits were checked above; a complete
+					// escape is valid even when it ends the zone identifier.
 					v := ((unhex(s[i + 1]) << u8(4)) | unhex(s[i + 2]))
 					if s[i..i + 3] != '%25' && v != ` ` && should_escape(v, .encode_host) {
-						error(error_msg(err_msg_escape, s[i..i + 3]))
+						return error(error_msg(err_msg_escape, s[i..i + 3]))
 					}
 				}
 				i += 3
@@ -209,6 +228,11 @@ fn unescape(s_ string, mode EncodingMode) !string {
 			}
 		}
 	}
+	if pending_write_pos > 0 {
+		repaired.write_string(s[pending_write_pos..])
+		// A repair can expose an adjacent literal `%`; validate the composed bytes again.
+		return unescape(repaired.str(), mode)
+	}
 	if n == 0 && !has_plus {
 		return '${s}' // TODO: `return s` once an autofree bug is fixed
 	}
@@ -223,18 +247,19 @@ fn unescape(s_ string, mode EncodingMode) !string {
 				if i + 2 >= s.len {
 					return error(error_msg('unescape: invalid escape sequence', ''))
 				}
-				t.write_string(((unhex(s[i + 1]) << u8(4)) | unhex(s[i + 2])).ascii_str())
+				// write_byte avoids a 2-byte malloc per decoded byte from ascii_str().
+				t.write_byte((unhex(s[i + 1]) << u8(4)) | unhex(s[i + 2]))
 				i += 2
 			}
 			`+` {
 				if mode == .encode_query_component {
-					t.write_string(' ')
+					t.write_byte(` `)
 				} else {
-					t.write_string('+')
+					t.write_byte(`+`)
 				}
 			}
 			else {
-				t.write_string(s[i].ascii_str())
+				t.write_byte(s[i])
 			}
 		}
 	}
@@ -429,6 +454,8 @@ fn split(s string, sep u8, cutc bool) (string, string) {
 }
 
 // parse parses rawurl into a URL structure.
+// IPv6 zone identifiers permit escaped percent signs (%25) and spaces (%20),
+// including at the end of the zone. Invalid or prohibited escapes return an error.
 //
 // The rawurl may be relative (a path, without a host) or absolute
 // (starting with a scheme). Trying to parse a hostname and path
@@ -486,8 +513,7 @@ fn parse_url(rawurl string, via_request bool) !URL {
 	url.scheme = p[0]
 	mut rest := p[1]
 	url.scheme = url.scheme.to_lower()
-	// if rest.ends_with('?') && strings.count(rest, '?') == 1 {
-	if rest.ends_with('?') && !rest[..1].contains('?') {
+	if rest.ends_with('?') && rest.count('?') == 1 {
 		url.force_query = true
 		rest = rest[..rest.len - 1]
 	} else {
@@ -519,7 +545,7 @@ fn parse_url(rawurl string, via_request bool) !URL {
 			}
 		}
 	}
-	if ((url.scheme != '' || !via_request) && !rest.starts_with('///')) && rest.starts_with('//')
+	if (url.scheme != '' || (!via_request && !rest.starts_with('///'))) && rest.starts_with('//')
 		&& rest.len > 2 {
 		authority, r := split(rest[2..], `/`, false)
 		rest = r
@@ -809,12 +835,12 @@ fn parse_query_values(mut m Values, query string) !bool {
 			value = key[i + 1..]
 			key = key[..i]
 		}
-		k := query_unescape(key) or {
+		k := query_unescape_for_parse_query(key) or {
 			had_error = true
 			continue
 		}
 		key = k
-		v := query_unescape(value) or {
+		v := query_unescape_for_parse_query(value) or {
 			had_error = true
 			continue
 		}
@@ -1015,10 +1041,12 @@ pub fn split_host_port(hostport string) (string, string) {
 
 // valid_userinfo reports whether s is a valid userinfo string per RFC 3986
 // Section 3.2.1:
+// ```
 // userinfo    = *( unreserved / pct-encoded / sub-delims / ':' )
 // unreserved  = ALPHA / DIGIT / '-' / '.' / '_' / '~'
 // sub-delims  = '!' / '$' / '&' / ''' / '(' / ')'
-// / '*' / '+' / ',' / ';' / '='
+//             / '*' / '+' / ',' / ';' / '='
+// ```
 //
 // It doesn't validate pct-encoded. The caller does that via fn unescape.
 pub fn valid_userinfo(s string) bool {
@@ -1070,4 +1098,16 @@ fn unhex(c u8) u8 {
 		return c - `A` + 10
 	}
 	return 0
+}
+
+// join_host_port joins host and port into a network address of the form
+// `host:port`. The colon is retained when port is empty. IPv6 addresses are
+// bracketed, and an already bracketed host is preserved. No validation or
+// service-name resolution is performed.
+pub fn join_host_port(host string, port string) string {
+	mut h := host
+	if h.contains(':') && !h.starts_with('[') {
+		h = '[' + h + ']'
+	}
+	return h + ':' + port
 }

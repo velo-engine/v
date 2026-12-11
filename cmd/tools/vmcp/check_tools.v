@@ -11,16 +11,20 @@ import v.astjson
 fn spec_check() ToolSpec {
 	return read_only_spec('v_check',
 		'Type-check V code and return the compiler diagnostics as records with file,
-line, column, kind and message. Points at one file or one directory. It compiles
+span, kind, message and details. Points at one file or one directory. It compiles
 nothing and writes nothing.',
 		input_schema(['path'], {
-			'path':  SchemaProperty{
+			'path':            SchemaProperty{
 				kind:        'string'
 				description: 'The .v file or directory to check.'
 			}
-			'flags': SchemaProperty{
+			'flags':           SchemaProperty{
 				kind:        'array'
 				description: 'Extra\ncompiler flags, for example `["-stats"]`.'
+			}
+			'max_diagnostics': SchemaProperty{
+				kind:        'integer'
+				description: 'Limit (100); counts stay totals.'
 			}
 		}), tool_check)
 }
@@ -35,14 +39,16 @@ fn tool_check(ws &Workspace, arguments string) string {
 	// Flags go before the subcommand, as `v` documents, and are handed over raw
 	// because `run_compiler` owns the quoting.
 	mut compiler_args := args.list('flags')
-	compiler_args << ['-check', path]
+	compiler_args << ['-json-errors', '-check', path]
 	run := run_compiler(ws, compiler_args)
-	items := parse_diagnostics(run.output)
-	return check_json(ws, path, run, items)
+	items, unclaimed := read_check_output(run.output)
+	return check_json(ws, path, run, items, unclaimed, args.int('max_diagnostics', max_diagnostics_default))
 }
 
-// check_json renders the outcome of a check.
-fn check_json(ws &Workspace, path string, run CompilerRun, items []Diagnostic) string {
+// check_json renders the outcome of a check. `unclaimed` is compiler output that
+// no diagnostic accounts for; the response carries it as `output` when it is not
+// empty.
+fn check_json(ws &Workspace, path string, run CompilerRun, items []Diagnostic, unclaimed string, max_diagnostics int) string {
 	mut w := astjson.Writer{}
 	w.begin_object()
 	w.key('path')
@@ -68,11 +74,19 @@ fn check_json(ws &Workspace, path string, run CompilerRun, items []Diagnostic) s
 	w.number(count_errors(items))
 	w.key('warning_count')
 	w.number(count_by_kind(items, 'warning'))
-	w.key_raw('diagnostics', diagnostics_json(items))
-	if items.len == 0 && run.exit_code != 0 {
-		// The compiler failed without saying why, which is worth showing raw.
+	kept, omitted := page_diagnostics(items, max_diagnostics)
+	w.key_raw('diagnostics', diagnostics_json(kept))
+	w.key('diagnostics_omitted')
+	w.number(omitted)
+	if omitted > 0 {
+		w.key('hint')
+		w.string('Only the first ${kept.len} diagnostics are shown; narrow the path or raise `max_diagnostics`.')
+	}
+	if unclaimed.trim_space() != '' {
+		// Output that is not a diagnostic, like a crash or a message about the
+		// project as a whole, is worth showing raw.
 		w.key('output')
-		w.string(trim_output(run.output, 60))
+		w.string(trim_output(unclaimed, 60))
 	}
 	w.end_object()
 	return w.str()
@@ -96,21 +110,25 @@ fn spec_test_run() ToolSpec {
 and what the failures said. Takes the same filters as `v test`, for example a
 `VTEST_ONLY` pattern through `env`.',
 		input_schema([], {
-			'path':   SchemaProperty{
+			'path':            SchemaProperty{
 				kind:        'string'
 				description: 'The test file or directory. Defaults\nto the project root.'
 			}
-			'only':   SchemaProperty{
+			'only':            SchemaProperty{
 				kind:        'string'
-				description: 'Run only tests whose name matches this\nglob, as VTEST_ONLY does.'
+				description: 'Run test files whose path contains any comma-separated fragment, as VTEST_ONLY does.'
 			}
-			'silent': SchemaProperty{
+			'silent':          SchemaProperty{
 				kind:        'boolean'
 				description: 'Hide passing tests. Defaults to\ntrue.'
 			}
-			'flags':  SchemaProperty{
+			'flags':           SchemaProperty{
 				kind:        'array'
 				description: 'Extra\ncompiler flags.'
+			}
+			'max_diagnostics': SchemaProperty{
+				kind:        'integer'
+				description: 'Limit (100); counts stay totals.'
 			}
 		}), tool_test_run)
 }
@@ -137,5 +155,9 @@ fn tool_test_run(ws &Workspace, arguments string) string {
 		os.setenv('VTEST_ONLY', saved, true)
 	}
 	items := parse_diagnostics(run.output)
-	return check_json(ws, path, run, items)
+	// The test runner prints a report of its own, so its output is only shown
+	// when no diagnostic explains a failure.
+	unclaimed := if items.len == 0 && run.exit_code != 0 { run.output } else { '' }
+	return check_json(ws, path, run, items, unclaimed, args.int('max_diagnostics',
+		max_diagnostics_default))
 }

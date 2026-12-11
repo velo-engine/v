@@ -109,6 +109,27 @@ fn test_user_defines_are_recorded_by_name() {
 	})
 }
 
+fn test_precise_gc_records_platform_compiler_facts() {
+	with_clean_build_environment(fn () {
+		facts := vtest_build_environment(@VEXEROOT, ['-d', 'no_gc_thread_local_alloc']).facts
+		assert 'tinyc' !in facts, facts.str()
+		assert 'gcc' in facts || 'clang' in facts, facts.str()
+	})
+}
+
+fn test_disabled_precise_gc_keeps_default_compiler_facts() {
+	with_clean_build_environment(fn () {
+		for base in [['-gc', 'none'], ['-cross']] {
+			ordinary := vtest_build_environment(@VEXEROOT, base).facts
+			mut precise_args := base.clone()
+			precise_args << ['-d', 'no_gc_thread_local_alloc']
+			assert vtest_build_environment(@VEXEROOT, precise_args).facts == ordinary
+		}
+		ordinary := vtest_build_environment(@VEXEROOT, []).facts
+		assert vtest_build_environment(@VEXEROOT, ['-d', 'no_gc_thread_local_alloc=']).facts == ordinary
+	})
+}
+
 fn test_options_starting_with_d_are_not_defines() {
 	with_clean_build_environment(fn () {
 		defines := vtest_build_environment(@VEXEROOT, ['-dump-c-flags', 'flags.txt', '-dump-files',
@@ -142,7 +163,7 @@ fn test_custom_environment_facts_and_defines_are_kept() {
 
 fn test_prod_build_facts_distinguish_implicit_and_explicit_tcc() {
 	bundled_tcc := os.join_path(@VEXEROOT, 'thirdparty', 'tcc', 'tcc.exe')
-	if !v3_usable_tcc_compiler(bundled_tcc) {
+	if !v3_usable_tcc_compiler(bundled_tcc, @VEXEROOT) {
 		eprintln('> skipping: no usable bundled tcc at ${bundled_tcc}')
 		return
 	}
@@ -156,6 +177,45 @@ fn test_prod_build_facts_distinguish_implicit_and_explicit_tcc() {
 			explicit := vtest_build_environment(@VEXEROOT, explicit_args).facts
 			assert 'prod' in explicit, explicit.str()
 			assert 'tinyc' in explicit, '${explicit_args}: ${explicit}'
+		}
+	})
+}
+
+fn test_native_backend_and_freestanding_skip_gc_defines() {
+	with_clean_build_environment(fn () {
+		for args in [['-b', 'arm64'], ['-b', 'amd64'], ['-d', 'freestanding']] {
+			environment := vtest_build_environment(@VEXEROOT, args)
+			assert 'gcboehm' !in environment.defines, '${args}: ${environment.defines}'
+			assert 'vgc' !in environment.defines, '${args}: ${environment.defines}'
+		}
+	})
+}
+
+fn test_syscall_runtime_only_collects_when_requested() {
+	$if !linux || (!amd64 && !arm64) {
+		return
+	}
+	with_clean_build_environment(fn () {
+		for args in [['-syscalls'], ['-bare', '-gc', 'none'], ['-freestanding', '-gc', 'boehm']] {
+			env := vtest_build_environment(@VEXEROOT, args)
+			assert 'freestanding' in env.defines && 'gcboehm' !in env.defines, args.str()
+			assert 'tinyc' !in env.facts, args.str()
+		}
+		env := vtest_build_environment(@VEXEROOT, ['-bare', '-shim-libc', '-gc', 'boehm'])
+		for flag in ['syscalls', 'freestanding', 'no_system_libc', 'vlibc', 'gcboehm'] {
+			assert flag in env.defines, env.defines.str()
+		}
+	})
+}
+
+fn test_native_backend_aliases_use_the_host_test_environment() {
+	with_clean_build_environment(fn () {
+		expected := vtest_build_environment(@VEXEROOT, ['-b', pref.host_arch()])
+		for args in [['-native'], ['-b', 'native'], ['-backend', 'native'], ['-b=native'],
+			['-backend=native']] {
+			environment := vtest_build_environment(@VEXEROOT, args)
+			assert environment.facts == expected.facts, args.str()
+			assert environment.defines == expected.defines, args.str()
 		}
 	})
 }

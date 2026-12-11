@@ -3,8 +3,17 @@
 V has a powerful, concise ORM baked in! Create tables, insert records, manage relationships, all
 regardless of the DB driver you decide to use.
 
-Driver authors using the shared SQL generators can target SQLite, PostgreSQL, MySQL, and
-H2-backed connections with the built-in ORM dialect helpers.
+Driver authors using the shared SQL generators can target SQLite, PostgreSQL, MySQL, H2 and
+[vsql](https://github.com/elliotchance/vsql) connections with the built-in ORM dialect helpers.
+For `.vsql`, use `orm.orm_select_gen_with_dialect`, which spells a limit and an offset as
+`OFFSET n ROWS FETCH FIRST n ROWS ONLY`, and number the placeholders (`num: true`).
+`orm.orm_table_gen` then leaves out `IF NOT EXISTS` and indexes, which vsql does not have,
+and the comment before a `@[unique: 'group']` constraint. A `@[default]` must be a value vsql
+accepts as a column default, such as a literal or `CURRENT_TIMESTAMP`.
+
+A ready-made `orm.Connection` driver for vsql ships with the
+[`elliotchance.vsql`](https://vpm.vlang.io/packages/elliotchance.vsql) VPM package as
+`vorm` (`import elliotchance.vsql.vorm`).
 
 ## Deprecation notice: orm_fn
 
@@ -16,6 +25,41 @@ H2-backed connections with the built-in ORM dialect helpers.
 > Compiler deprecation warnings begin on **2027-02-18**, six months before
 > the removal date; until then the compiler emits a migration notice.
 > See https://github.com/vlang/v/issues/27001 for details.
+
+## Constructing infix expressions
+
+`orm.InfixType.right` has type `&orm.Primitive`. When constructing an expression directly,
+store the operand as an `orm.Primitive` and pass its address:
+
+```v ignore
+import orm
+
+operand := orm.Primitive(2)
+expression := orm.InfixType{
+    name: 'stock'
+    operator: .add
+    right: &operand
+}
+```
+
+Code that previously assigned a `Primitive` value to `right` should use `&operand`.
+Read the operand with `*expression.right`. The reference gives recursive expressions
+a finite layout; SQL arithmetic and parameter binding keep their existing behavior.
+
+## Inserting records
+
+Bind a struct literal to a variable before inserting it:
+
+```v ignore
+product := Product{name: 'b'}
+sql db {
+    insert product into Product
+}!
+```
+
+An inline struct literal after `insert` is rejected during compilation, including a
+qualified literal imported from another module. A qualified table type also supports
+module names that coincide with SQL keywords, such as `into.Product`.
 
 ## Nullable
 
@@ -50,6 +94,9 @@ struct Foo {
 - `[sql: 'name']` sets a custom column name for the field
 - `[sql_type: 'SQL TYPE']` explicitly sets the type in SQL
 - `[sql_select: 'SQL expression']` uses a custom expression in `SELECT` for the field
+- `@[immutable]` allows insertion and reads, but prevents later model-aware ORM updates.
+  It takes no arguments and applies only to struct fields. It does not change V field mutability.
+  The legacy `@[sql_insert_only]` spelling is accepted as a deprecated alias.
 - `[default: 'raw_sql']` inserts `raw_sql` verbatim in a "DEFAULT" clause when
   creating a new table, allowing for SQL functions like `CURRENT_TIME`.
   A plain string default has to be surrounded with backticks (\`), so that it is
@@ -66,6 +113,33 @@ struct Foo {
 - `[references]` or `[references: 'tablename']` or `[references: 'tablename(field_id)']`
 - `[comment: 'field_comment']` set comment
 - `[index]` creates index
+
+For example, an audit field can be supplied when inserting a row:
+
+```v ignore
+struct Account {
+    id         int    @[primary; immutable]
+    creator_id string @[immutable; sql: 'created_by']
+    name       string
+}
+```
+
+Explicit `UPDATE` assignments to `id` or `creator_id` are compile-time errors, including
+dynamic assignment blocks with known targets. Runtime `orm.QueryData` and Function Call API
+updates return an error before executing an update. Diagnostics identify the model and field.
+Renamed columns and fields in embedded structs carry the same restriction.
+Protected fields remain usable in `SELECT`, `WHERE`, joins, and ordering.
+
+`orm.save` and `orm.update_many` without a field list omit insert-only fields automatically.
+An explicit bulk field list containing a protected field returns an error before writing rows.
+These helpers return an error if no updatable fields remain. An `upsert` includes protected
+fields on insertion and omits them on the update branch; an empty update is a no-op.
+Defaults and nullable fields retain their insertion behavior. Inserting `NULL` does not allow
+the column to be populated by a later update.
+
+This policy applies to model-aware ORM operations. Raw SQL and untyped `Connection.update`
+calls do not carry model field attributes; use database constraints or triggers when every
+database writer must enforce the invariant.
 
 ## Queries in array callbacks
 
@@ -485,7 +559,7 @@ sql db {
 
 For a Rails-style full-record save, load a struct, mutate it, then call `orm.save`.
 The helper uses the struct primary key, or an `id` field when present, for the
-`WHERE` clause and updates the remaining mapped fields automatically.
+`WHERE` clause and updates the remaining mapped fields except `@[immutable]` fields.
 
 ```v ignore
 import orm

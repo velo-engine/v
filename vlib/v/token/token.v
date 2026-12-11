@@ -115,6 +115,7 @@ pub enum Token {
 	xor_assign   // ^=
 	power        // **
 	power_assign // **=
+	lifetime     // 'name
 }
 
 // BindingPower lists binding power values used by token.
@@ -206,7 +207,9 @@ pub fn (t Token) is_assignment() bool {
 		.right_shift_unsigned_assign, .xor_assign]
 }
 
-// is_overloadable reports whether is overloadable applies in token.
+// is_overloadable reports whether t can follow a method receiver as an operator
+// method name. The parser rejects `|` and `^` there with a diagnostic, and
+// `!=`, `>`, `<=` and `>=`, which are generated from `==` and `<`.
 @[inline]
 pub fn (t Token) is_overloadable() bool {
 	return t in [.div, .eq, .ge, .gt, .le, .lt, .minus, .mod, .mul, .power, .ne, .pipe, .plus,
@@ -335,5 +338,6 @@ pub fn (t Token) str() string {
 		.unknown { 'unknown' }
 		.xor { '^' }
 		.xor_assign { '^=' }
+		.lifetime { 'lifetime' }
 	}
 }

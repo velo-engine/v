@@ -72,6 +72,9 @@ const process_poll_interval = 5 * time.millisecond
 const default_client_name = 'v.mcp'
 const default_client_version = 'dev'
 
+// default_max_stdio_frame_bytes is the default inbound stdio frame limit (16 MiB).
+pub const default_max_stdio_frame_bytes = 16 * 1024 * 1024
+
 // ResponseError is the JSON-RPC error payload used by MCP responses.
 pub struct ResponseError {
 pub:
@@ -280,17 +283,17 @@ pub fn (resp Response) decode_result[T]() !T {
 
 // decode_request decodes a JSON payload into an MCP request.
 pub fn decode_request(raw string) !Request {
-	return json.decode[Request](raw) or { return err }
+	return json.decode_standard[Request](raw) or { return err }
 }
 
 // decode_notification decodes a JSON payload into an MCP notification.
 pub fn decode_notification(raw string) !Notification {
-	return json.decode[Notification](raw) or { return err }
+	return json.decode_standard[Notification](raw) or { return err }
 }
 
 // decode_response decodes a JSON payload into an MCP response.
 pub fn decode_response(raw string) !Response {
-	return json.decode[Response](raw) or { return err }
+	return json.decode_standard[Response](raw) or { return err }
 }
 
 // MessageEnvelope is the shared wire representation used while decoding MCP messages.
@@ -332,7 +335,7 @@ fn (env MessageEnvelope) encode() string {
 }
 
 fn decode_envelope(raw string) !MessageEnvelope {
-	return json.decode[MessageEnvelope](raw) or { return err }
+	return json.decode_standard[MessageEnvelope](raw) or { return err }
 }
 
 // Transport is the boundary between MCP messages and the wire format.
@@ -353,6 +356,9 @@ pub mut:
 	}
 	capabilities     string = '{}'
 	headers          map[string]string
+	// max_stdio_frame_bytes limits inbound stdio bytes before the LF delimiter.
+	// Nonpositive values use the default.
+	max_stdio_frame_bytes int = default_max_stdio_frame_bytes
 	// stateless_2026 selects the sessionless 2026-07-28 client: no initialize
 	// handshake, every request carries its version in `_meta`, and the HTTP
 	// transport adds the `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name`
@@ -415,7 +421,7 @@ pub fn connect_http(url string, config ClientConfig) !Client {
 
 // connect_stdio creates an MCP client that talks to a local stdio server process.
 pub fn connect_stdio(command string, args []string, config ClientConfig) !Client {
-	transport := new_process_transport(command, args)!
+	transport := new_process_transport(command, args, config.max_stdio_frame_bytes)!
 	return new_client(transport, config)
 }
 
@@ -655,7 +661,7 @@ const result_type_complete = 'complete'
 // result_type_of reads the top-level `resultType` of a result object.
 fn result_type_of(result_json string) string {
 	trimmed := result_json.trim_space()
-	wrapper := json.decode[ResultTypeEnvelope](trimmed) or { return result_type_complete }
+	wrapper := json.decode_standard[ResultTypeEnvelope](trimmed) or { return result_type_complete }
 	return wrapper.result_type
 }
 
@@ -682,7 +688,7 @@ fn (mut c Client) build_input_retry(original Request, response Response) !Reques
 	if result_type_of(response.result) != result_type_input_required {
 		return Request{}
 	}
-	wrapper := json.decode[InputRequestsEnvelope](response.result.trim_space()) or {
+	wrapper := json.decode_standard[InputRequestsEnvelope](response.result.trim_space()) or {
 		return Request{}
 	}
 	mut responses := []string{}
@@ -710,7 +716,7 @@ fn (mut c Client) build_input_retry(original Request, response Response) !Reques
 // handler registered for its method.
 fn (c &Client) answer_input_request(request_json string) ?string {
 	trimmed := request_json.trim_space()
-	envelope := json.decode[EmbeddedRequest](trimmed) or { return none }
+	envelope := json.decode_standard[EmbeddedRequest](trimmed) or { return none }
 	return match envelope.method {
 		'roots/list' {
 			handler := c.config.roots_handler or { return none }
@@ -738,7 +744,7 @@ struct EmbeddedRequest {
 // downgrade_to_supported switches the client to the first revision the server
 // named in an UnsupportedProtocolVersionError payload.
 fn (mut c Client) downgrade_to_supported(response Response) bool {
-	payload := json.decode[UnsupportedVersionEnvelope](response.error.data.trim_space()) or {
+	payload := json.decode_standard[UnsupportedVersionEnvelope](response.error.data.trim_space()) or {
 		return false
 	}
 	for candidate in payload.supported {
@@ -787,7 +793,7 @@ pub fn (mut c Client) listen[P](filter P) !SubscriptionFilter {
 fn (mut c Client) wait_for_listen_ack(request_id string) !SubscriptionFilter {
 	wait_for_result := c.transport is HttpTransport
 	expected_subscription_id := if request_id.starts_with('"') {
-		json.encode(json.decode[string](request_id)!)
+		json.encode(json.decode_standard[string](request_id)!)
 	} else {
 		request_id
 	}
@@ -811,7 +817,7 @@ fn (mut c Client) wait_for_listen_ack(request_id string) !SubscriptionFilter {
 					params: envelope.params
 				}) or { '' }) == expected_subscription_id
 			if just_acknowledged {
-				ack := json.decode[ListenAcknowledgement](envelope.params.trim_space()) or {
+				ack := json.decode_standard[ListenAcknowledgement](envelope.params.trim_space()) or {
 					return error('mcp.Client.listen: malformed subscription acknowledgment')
 				}
 				acknowledged = ack.notifications
@@ -872,7 +878,7 @@ struct ListenAcknowledgement {
 pub fn subscription_id_of(notification Notification) ?string {
 	request_id := subscription_request_id_of(notification) or { return none }
 	if request_id.starts_with('"') {
-		return json.decode[string](request_id) or { return none }
+		return json.decode_standard[string](request_id) or { return none }
 	}
 	return request_id
 }
@@ -880,14 +886,14 @@ pub fn subscription_id_of(notification Notification) ?string {
 // subscription_request_id_of preserves the JSON type for acknowledgment
 // matching, normalizing string escapes while keeping numeric tokens intact.
 fn subscription_request_id_of(notification Notification) ?string {
-	wrapper := json.decode[SubscriptionIdEnvelope](notification.params.trim_space()) or {
+	wrapper := json.decode_standard[SubscriptionIdEnvelope](notification.params.trim_space()) or {
 		return none
 	}
 	raw_id := wrapper.meta.subscription_id.trim_space()
 	if raw_id.len == 0 {
 		return none
 	}
-	id := json.decode[json.Any](raw_id) or { return none }
+	id := json.decode_standard[json.Any](raw_id) or { return none }
 	return match id {
 		string { json.encode(id) }
 		i64, u64, f64 { raw_id }
@@ -948,22 +954,6 @@ fn (mut c Client) wait_for_response(expected_id string) !Response {
 
 fn encode_initialize_params(params InitializeParams) string {
 	return '{"protocolVersion":${json.encode(params.protocol_version)},"capabilities":${normalize_capabilities(params.capabilities)},"clientInfo":${json.encode(params.client_info)}}'
-}
-
-struct NoFrameError {}
-
-fn (err NoFrameError) msg() string {
-	return 'no complete frame available'
-}
-
-fn (err NoFrameError) code() int {
-	return 0
-}
-
-// FrameExtraction holds a single stdio message and the unconsumed buffer remainder.
-struct FrameExtraction {
-	message   string
-	remaining string
 }
 
 // DiscoverResult is what `server/discover` answers with: the revisions the
@@ -1096,7 +1086,7 @@ fn (transport &HttpTransport) request_target(message string) string {
 
 fn read_negotiated_version(body string) string {
 	envelope := decode_envelope(body) or { return '' }
-	result := json.decode[InitializeResult](envelope.result) or { return '' }
+	result := json.decode_standard[InitializeResult](envelope.result) or { return '' }
 	return result.protocol_version
 }
 
@@ -1130,10 +1120,10 @@ fn (mut transport HttpTransport) close() {
 struct ProcessTransport {
 mut:
 	process &os.Process
-	buffer  string
+	framer  StdioFramer
 }
 
-fn new_process_transport(command string, args []string) !ProcessTransport {
+fn new_process_transport(command string, args []string, max_frame_bytes int) !ProcessTransport {
 	if command == '' {
 		return error('mcp.connect_stdio: empty command')
 	}
@@ -1143,6 +1133,7 @@ fn new_process_transport(command string, args []string) !ProcessTransport {
 	process.run()
 	return ProcessTransport{
 		process: process
+		framer:  new_stdio_framer(max_frame_bytes)
 	}
 }
 
@@ -1152,34 +1143,21 @@ fn (mut transport ProcessTransport) send(message string) ! {
 
 fn (mut transport ProcessTransport) receive() !string {
 	for {
-		frame := try_extract_stdio_message(transport.buffer) or {
-			if err.msg() != NoFrameError{}.msg() {
-				return err
-			}
-			FrameExtraction{}
+		message := transport.framer.next()!
+		if message != '' {
+			return message
 		}
-		if frame.message.len != 0 {
-			transport.buffer = frame.remaining
-			return frame.message
-		}
-		if transport.process.is_pending(.stdout) {
-			chunk := transport.process.stdout_read()
-			if chunk.len != 0 {
-				transport.buffer += chunk
-				continue
-			}
+		chunk := transport.process.stdout_read()
+		if chunk != '' {
+			transport.framer.chunk = chunk.bytes()
+			continue
 		}
 		if !transport.process.is_alive() {
-			transport.buffer += transport.process.stdout_slurp()
-			frame_after_exit := try_extract_stdio_message(transport.buffer) or {
-				if err.msg() != NoFrameError{}.msg() {
-					return err
-				}
-				FrameExtraction{}
-			}
-			if frame_after_exit.message.len != 0 {
-				transport.buffer = frame_after_exit.remaining
-				return frame_after_exit.message
+			// A last write can land between the first read and the exit check.
+			chunk_after_exit := transport.process.stdout_read()
+			if chunk_after_exit != '' {
+				transport.framer.chunk = chunk_after_exit.bytes()
+				continue
 			}
 			stderr_output := transport.process.stderr_slurp().trim_space()
 			if stderr_output.len != 0 {
@@ -1235,7 +1213,7 @@ fn split_json_payloads(body string) ![]string {
 	if trimmed[0] != `[` {
 		return [trimmed]
 	}
-	envelopes := json.decode[[]MessageEnvelope](trimmed) or { return err }
+	envelopes := json.decode_standard[[]MessageEnvelope](trimmed) or { return err }
 	mut messages := []string{cap: envelopes.len}
 	for envelope in envelopes {
 		messages << envelope.encode()
@@ -1299,28 +1277,82 @@ fn encode_stdio_message(message string) string {
 	return message.replace('\r', '').replace('\n', '') + '\n'
 }
 
-// try_extract_stdio_message consumes the next newline-delimited frame from
-// `buffer`, returning the message body without its trailing newline.
-fn try_extract_stdio_message(buffer string) !FrameExtraction {
-	newline := buffer.index('\n') or { return NoFrameError{} }
-	mut end := newline
-	if end > 0 && buffer[end - 1] == `\r` {
-		end--
-	}
-	message := buffer[..end].trim_space()
-	remaining := if newline + 1 >= buffer.len { '' } else { buffer[newline + 1..] }
-	if message.len == 0 {
-		return try_extract_stdio_message(remaining) or {
-			if err.msg() == NoFrameError{}.msg() {
-				return NoFrameError{}
-			}
-			err
+struct StdioFramer {
+	max_frame_bytes int
+mut:
+	chunk       []u8
+	offset      int
+	pending     []u8
+	frame_bytes int
+	discarding  bool
+}
+
+fn new_stdio_framer(max_frame_bytes int) StdioFramer {
+	return StdioFramer{
+		max_frame_bytes: if max_frame_bytes > 0 {
+			max_frame_bytes
+		} else {
+			default_max_stdio_frame_bytes
 		}
 	}
-	return FrameExtraction{
-		message:   message
-		remaining: remaining
+}
+
+// next scans the current chunk once. An empty result means the caller can
+// supply another chunk; after an oversized frame, skip through its delimiter.
+fn (mut f StdioFramer) next() !string {
+	for f.offset < f.chunk.len {
+		mut start := f.offset
+		for f.offset < f.chunk.len && f.chunk[f.offset] != `\n` {
+			f.offset++
+		}
+		end := f.offset
+		complete := end < f.chunk.len
+		if complete {
+			f.offset++
+		}
+		if f.discarding {
+			f.discarding = !complete
+			continue
+		}
+		if end - start > f.max_frame_bytes - f.frame_bytes {
+			f.pending.clear()
+			f.frame_bytes = 0
+			f.discarding = !complete
+			return ResponseError{
+				code:    invalid_request.code
+				message: 'mcp.stdio: frame exceeds ${f.max_frame_bytes} bytes'
+			}
+		}
+		f.frame_bytes += end - start
+		if f.pending.len == 0 {
+			for start < end && is_stdio_space(f.chunk[start]) {
+				start++
+			}
+		}
+		if start < end {
+			f.pending << f.chunk[start..end]
+		}
+		if complete {
+			f.frame_bytes = 0
+			mut trimmed_end := f.pending.len
+			for trimmed_end > 0 && is_stdio_space(f.pending[trimmed_end - 1]) {
+				trimmed_end--
+			}
+			if trimmed_end > 0 {
+				f.pending.trim(trimmed_end)
+				message := f.pending.bytestr()
+				f.pending.clear()
+				return message
+			}
+		}
 	}
+	f.chunk = []
+	f.offset = 0
+	return ''
+}
+
+fn is_stdio_space(b u8) bool {
+	return b == ` ` || (b >= `\t` && b <= `\r`)
 }
 
 fn encode_id[I](id I) string {
@@ -1361,7 +1393,7 @@ fn decode_value[T](value string) !T {
 		return error('mcp: expected null, got `${value}`')
 	} $else $if T is string {
 		if value.len >= 2 && value[0] == `"` && value[value.len - 1] == `"` {
-			return json.decode[string](value) or { return err }
+			return json.decode_standard[string](value) or { return err }
 		}
 		return error('mcp: could not decode `${value}` into string')
 	} $else $if T is bool {
@@ -1373,7 +1405,7 @@ fn decode_value[T](value string) !T {
 		}
 		return error('mcp: could not decode `${value}` into bool')
 	} $else {
-		return json.decode[T](value) or { return err }
+		return json.decode_standard[T](value) or { return err }
 	}
 }
 

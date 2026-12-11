@@ -78,7 +78,7 @@ fn interface_method_param_types(a &flat.FlatAst, iface string, method string) []
 			for j in 0 .. field.children_count {
 				param := a.child_node(field, j)
 				if param.kind == .param {
-					params << param.typ
+					params << param.typ_text()
 				}
 			}
 			return params
@@ -96,7 +96,7 @@ fn fn_decl_param_pairs(a &flat.FlatAst, kind flat.NodeKind, name string) []strin
 		for i in 0 .. node.children_count {
 			param := a.child_node(&node, i)
 			if param.kind == .param {
-				pairs << '${param.value}:${param.typ}'
+				pairs << '${param.value}:${param.typ_text()}'
 			}
 		}
 		return pairs
@@ -108,7 +108,7 @@ fn struct_init_values(a &flat.FlatAst) []string {
 	mut values := []string{}
 	for node in a.nodes {
 		if node.kind == .struct_init {
-			values << node.value
+			values << node.value_text()
 		}
 	}
 	return values
@@ -118,7 +118,7 @@ fn cast_expr_values(a &flat.FlatAst) []string {
 	mut values := []string{}
 	for node in a.nodes {
 		if node.kind == .cast_expr {
-			values << node.value
+			values << node.value_text()
 		}
 	}
 	return values
@@ -197,7 +197,7 @@ fn test_interface_method_type_head_keyword_param_name_is_disambiguated() {
 
 fn test_lifetime_generic_suffixes_are_erased() {
 	a := parse_parser_regression_source('lifetime_generic_suffixes',
-		'struct IgnoreMatch {}\nstruct Match[T] {}\n\ninterface Matcher {\n\tmatched[^a](item Match[IgnoreMatch[^a]]) IgnoreMatch[^a]\n}\n\nfn use(item Match[IgnoreMatch[^a]]) {}\nfn after() int {\n\treturn 1\n}\n')
+		"struct IgnoreMatch {}\nstruct Match[T] {}\n\ninterface Matcher {\n\tmatched['a](item Match[IgnoreMatch['a]]) IgnoreMatch['a]\n}\n\nfn use(item Match[IgnoreMatch['a]]) {}\nfn after() int {\n\treturn 1\n}\n")
 	assert interface_method_param_types(a, 'Matcher', 'matched') == [
 		'Match[IgnoreMatch]',
 	]
@@ -207,7 +207,7 @@ fn test_lifetime_generic_suffixes_are_erased() {
 
 fn test_lifetime_generic_struct_init_suffixes_are_erased() {
 	a := parse_parser_regression_source('lifetime_generic_struct_init_suffixes',
-		'struct Candidate {}\nstruct Slot[T] {}\n\nfn make[^a]() {\n\t_ := Candidate[^a]{}\n\t_ := Slot[int, ^a]{}\n}\n')
+		"struct Candidate {}\nstruct Slot[T] {}\n\nfn make['a]() {\n\t_ := Candidate['a]{}\n\t_ := Slot[int, 'a]{}\n}\n")
 	assert struct_init_values(a) == ['Candidate', 'Slot[int]']
 }
 
@@ -254,7 +254,7 @@ fn test_isreftype_qualified_type_names_parse_as_types() {
 	mut type_args := []string{}
 	for node in a.nodes {
 		if node.kind == .sizeof_expr {
-			type_args << node.value
+			type_args << node.value_text()
 		}
 	}
 	assert type_args == ['foo.Bar', '&foo.Bar']
@@ -341,6 +341,15 @@ fn test_res_is_rejected_outside_the_active_defer_body() {
 	pipe_lambda := parse_parser_regression_diagnostics('res_in_pipe_lambda_inside_defer',
 		'fn consume(callback fn (int) int) {\n\t_ = callback\n}\n\nfn value() int {\n\tdefer {\n\t\tconsume(|x| $res())\n\t}\n\treturn 1\n}\n')
 	assert pipe_lambda.any(it.message.contains('`res` can only be used in defer blocks')), '${pipe_lambda}'
+}
+
+fn test_removed_vml_comptime_call_is_an_error_not_an_empty_string() {
+	diagnostics := parse_parser_regression_diagnostics('removed_vml',
+		"fn main() {\n\tview := \$vml('definitely_missing.vml')\n\tprintln(typeof(view).name)\n}\n")
+	assert diagnostics.any(it.message.contains('`\$vml` has been removed')), '${diagnostics}'
+	bare := parse_parser_regression_diagnostics('removed_vml_without_arguments',
+		'fn main() {\n\tview := \$vml\n\t_ = view\n}\n')
+	assert bare.any(it.message.contains('`\$vml` has been removed')), '${bare}'
 }
 
 fn test_res_is_restricted_to_function_exit_defers() {
@@ -559,13 +568,13 @@ fn test_local_generic_type_with_qualified_arg_resolves_base_before_qualification
 				}
 			}
 			.array_init {
-				if node.value.contains('Box') {
-					array_types << node.value
+				if node.value_text().contains('Box') {
+					array_types << node.value_text()
 				}
 			}
 			.struct_init {
-				if node.value.contains('Box') {
-					init_types << node.value
+				if node.value_text().contains('Box') {
+					init_types << node.value_text()
 				}
 			}
 			else {}
@@ -594,13 +603,13 @@ fn test_local_type_generic_call_type_arg_is_resolved() {
 					base := a.child_node(&node, 0)
 					arg := a.child_node(&node, 1)
 					if base.kind == .ident && base.value == 'id' {
-						call_type_args << arg.value
+						call_type_args << arg.value_text()
 					}
 				}
 			}
 			.struct_init {
-				if node.value.contains('Row') {
-					init_types << node.value
+				if node.value_text().contains('Row') {
+					init_types << node.value_text()
 				}
 			}
 			else {}
@@ -619,8 +628,8 @@ fn test_uppercase_index_condition_before_block_is_not_struct_init() {
 	for node in a.nodes {
 		match node.kind {
 			.struct_init {
-				if node.value == 'Foo' {
-					foo_struct_inits << node.value
+				if node.value_text() == 'Foo' {
+					foo_struct_inits << node.value_text()
 				}
 			}
 			.index {
@@ -646,8 +655,8 @@ fn test_uppercase_identifier_index_condition_before_block_is_not_struct_init() {
 	for node in a.nodes {
 		match node.kind {
 			.struct_init {
-				if node.value == 'Foo' {
-					foo_struct_inits << node.value
+				if node.value_text() == 'Foo' {
+					foo_struct_inits << node.value_text()
 				}
 			}
 			.index {
@@ -670,7 +679,7 @@ fn test_empty_struct_literals_parse_in_control_header_conditions() {
 		'struct Foo {}\n\nfn main() {\n\tif Foo{} == Foo{} {\n\t\tprintln("if")\n\t}\n\tfor Foo{} == Foo{} {\n\t\tbreak\n\t}\n}\n')
 	mut foo_struct_inits := 0
 	for node in a.nodes {
-		if node.kind == .struct_init && node.value == 'Foo' {
+		if node.kind == .struct_init && node.value_text() == 'Foo' {
 			foo_struct_inits++
 		}
 	}
@@ -683,7 +692,7 @@ fn test_positional_struct_literal_in_control_header_call_keeps_later_declaration
 	mut range_struct_inits := 0
 	mut has_later_declaration := false
 	for node in a.nodes {
-		if node.kind == .struct_init && node.value == 'Range' {
+		if node.kind == .struct_init && node.value_text() == 'Range' {
 			range_struct_inits++
 		}
 		if node.kind == .fn_decl && node.value == 'declared_after' {
@@ -721,10 +730,10 @@ fn test_local_sibling_types_are_predeclared_before_fields() {
 				continue
 			}
 			if node.value == local_a {
-				a_fields << '${field.value}:${field.typ}'
+				a_fields << '${field.value}:${field.typ_text()}'
 			}
 			if node.value == local_b {
-				b_fields << '${field.value}:${field.typ}'
+				b_fields << '${field.value}:${field.typ_text()}'
 			}
 		}
 	}
@@ -843,7 +852,7 @@ fn main() {
 		callee := a.child_node(&node, 0)
 		arg := a.child_node(&node, 1)
 		if callee.kind == .ident && callee.value == 'accept' && arg.kind == .ident {
-			type_args << arg.value
+			type_args << arg.value_text()
 		}
 	}
 	assert type_args == [
@@ -893,7 +902,7 @@ fn main() {
 fn test_normalized_option_result_fixed_array_type_names_parse_as_wrapped_arrays() {
 	mut a := flat.FlatAst.new()
 	tc := types.TypeChecker.new(&a)
-	opt := tc.parse_type('?int[2]')
+	opt := tc.parse_type(flat.source_type_id('?int[2]'))
 	assert opt is types.OptionType
 	if opt is types.OptionType {
 		assert opt.base_type is types.ArrayFixed
@@ -902,7 +911,7 @@ fn test_normalized_option_result_fixed_array_type_names_parse_as_wrapped_arrays(
 			assert opt.base_type.len == 2
 		}
 	}
-	res := tc.parse_type('!Foo[3]')
+	res := tc.parse_type(flat.source_type_id('!Foo[3]'))
 	assert res is types.ResultType
 	if res is types.ResultType {
 		assert res.base_type is types.ArrayFixed
@@ -911,4 +920,28 @@ fn test_normalized_option_result_fixed_array_type_names_parse_as_wrapped_arrays(
 			assert res.base_type.len == 3
 		}
 	}
+}
+
+fn test_apostrophe_lifetime_and_string_keys() {
+	diagnostics := parse_parser_regression_diagnostics('lifetime_with_string_keys',
+		"fn borrow['a](value &'a string) &'a string { return value }\nfn use() int {\n m := {'a': 1, 'a, b': 2, 'a]': 3}\n return m['a'] + m['a, b'] + m['a]'] + (2 ^ 1)\n}\n")
+	assert diagnostics.len == 0, diagnostics.str()
+}
+
+fn test_apostrophe_lifetimes_allow_comments() {
+	diagnostics := parse_parser_regression_diagnostics('lifetime_with_comments',
+		"fn borrow[/* declaration */ 'a /* parameter */](value &/* borrow */ 'a /* type */ string) &/* result */ 'a /* type */ string { return value }\n")
+	assert diagnostics.len == 0, diagnostics.str()
+}
+
+fn test_apostrophe_lifetimes_before_same_line_strings() {
+	diagnostics := parse_parser_regression_diagnostics('lifetime_before_punctuation_string',
+		"fn borrow['a](value &'a string) &'a string { println('!'); return value }\n")
+	assert diagnostics.len == 0, diagnostics.str()
+}
+
+fn test_multiline_string_keys_with_brackets_are_not_lifetimes() {
+	diagnostics := parse_parser_regression_diagnostics('multiline_string_keys_with_brackets',
+		"fn use() int {\n m := {'a]\n b': 7, 'c,\n d': 11}\n return m['a]\n b'] + m['c,\n d']\n}\n")
+	assert diagnostics.len == 0, diagnostics.str()
 }

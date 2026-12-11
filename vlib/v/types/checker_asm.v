@@ -117,9 +117,19 @@ fn (mut tc TypeChecker) check_inline_asm_block(id flat.NodeId, node flat.Node, s
 				operand_types, registers)
 		}
 	}
+	if header.is_raw && !header.is_intel && sections.len > 0
+		&& header.arch in inline_asm_raw_x86_arches {
+		types := tc.inline_asm_raw_att_operand_types(node, block, sections)
+		tc.check_inline_asm_raw_att_widths(id, node, block, start, sections[0], header.arch, types)
+	}
 	if registers.len == 0 {
 		// Without a register table for this instruction set every name looks unknown.
 		return
+	}
+	if header.is_raw && sections.len > 0 && tc.fn_context.node_id >= 0 {
+		// Only these known instruction sets have supported assembler comment grammars.
+		// File-scope templates are emitted once, so only labels inside functions can collide.
+		tc.check_inline_asm_raw_labels(id, node, block, start, sections[0], header.arch)
 	}
 	if sections.len > 3 {
 		tc.check_inline_asm_clobbers(id, node, block, start, sections[3], registers)
@@ -212,25 +222,27 @@ fn (tc &TypeChecker) inline_asm_intel_operand_width(typ Type) ?int {
 		Char { 8 }
 		Rune { 32 }
 		ISize, USize, Pointer { platform_int_bits() }
-		Enum { tc.inline_asm_enum_backing_width(clean.name) }
+		Enum { tc.inline_asm_enum_backing_width(clean.source_type_id()) }
 		else { none }
 	}
 }
 
-fn (tc &TypeChecker) inline_asm_enum_backing_width(name string) int {
+fn (tc &TypeChecker) inline_asm_enum_backing_width(name_id u32) int {
+	name_syntax := flat.source_type_syntax(name_id)
+	short_name_id := name_syntax.unqualified()
+	is_qualified := flat.source_type_shape(name_id).has(.dotted)
 	for index in tc.top_level_idx {
 		decl := tc.a.nodes[index]
-		if decl.kind != .enum_decl || decl.value != name.all_after_last('.') {
+		if decl.kind != .enum_decl || !inline_asm_enum_decl_is_named(decl.value, short_name_id) {
 			continue
 		}
 		file := tc.a.source_files[decl.pos.id] or { continue }
 		module_name := tc.file_modules[file.name] or { '' }
-		qualified := qualify_decl_name_in_module(decl.value, module_name)
-		if name.contains('.') && qualified != name {
+		if is_qualified && !inline_asm_enum_module_is_qualifier(module_name, name_syntax.qualifier()) {
 			continue
 		}
-		if decl.generic_params().len > 0 && decl.generic_params()[0].len > 0 {
-			if width := tc.inline_asm_intel_operand_width(tc.parse_type(decl.generic_params()[0])) {
+		if decl.enum_backing_type_id() != 0 {
+			if width := tc.inline_asm_intel_operand_width(tc.parse_type(decl.enum_backing_type_id())) {
 				return width
 			}
 		}
@@ -239,20 +251,41 @@ fn (tc &TypeChecker) inline_asm_enum_backing_width(name string) int {
 	return 32
 }
 
-fn (tc &TypeChecker) inline_asm_enum_backing_type(name string) Type {
+// inline_asm_enum_decl_is_named reports whether an enum declared as `name` is
+// named `short_name_id`. A name that was never interned names no enum.
+fn inline_asm_enum_decl_is_named(name string, short_name_id u32) bool {
+	decl_name_id := flat.source_type_existing_id(name) or { return false }
+	return decl_name_id == short_name_id
+}
+
+// inline_asm_enum_module_is_qualifier reports whether an enum declared in
+// `module_name` under the short name of a dotted spelling is qualified as that
+// spelling, whose part before its last dot is `qualifier_id`. Declarations in
+// `main` and `builtin` keep their short name, which no dotted spelling equals.
+fn inline_asm_enum_module_is_qualifier(module_name string, qualifier_id u32) bool {
+	if module_name == '' || module_name == 'main' || module_name == 'builtin' {
+		return false
+	}
+	module_id := flat.source_type_existing_id(module_name) or { return false }
+	return module_id == qualifier_id
+}
+
+fn (tc &TypeChecker) inline_asm_enum_backing_type(name_id u32) Type {
+	name_syntax := flat.source_type_syntax(name_id)
+	short_name_id := name_syntax.unqualified()
+	is_qualified := flat.source_type_shape(name_id).has(.dotted)
 	for index in tc.top_level_idx {
 		decl := tc.a.nodes[index]
-		if decl.kind != .enum_decl || decl.value != name.all_after_last('.') {
+		if decl.kind != .enum_decl || !inline_asm_enum_decl_is_named(decl.value, short_name_id) {
 			continue
 		}
 		file := tc.a.source_files[decl.pos.id] or { continue }
 		module_name := tc.file_modules[file.name] or { '' }
-		qualified := qualify_decl_name_in_module(decl.value, module_name)
-		if name.contains('.') && qualified != name {
+		if is_qualified && !inline_asm_enum_module_is_qualifier(module_name, name_syntax.qualifier()) {
 			continue
 		}
-		if decl.generic_params().len > 0 && decl.generic_params()[0].len > 0 {
-			return tc.parse_type(decl.generic_params()[0])
+		if decl.enum_backing_type_id() != 0 {
+			return *tc.parse_type(decl.enum_backing_type_id())
 		}
 		break
 	}
@@ -265,7 +298,9 @@ fn (tc &TypeChecker) inline_asm_intel_type_is_signed(typ Type) bool {
 		Primitive { clean.props.has(.integer) && !clean.props.has(.unsigned) }
 		Char, Rune, USize, Pointer { false }
 		ISize { true }
-		Enum { tc.inline_asm_intel_type_is_signed(tc.inline_asm_enum_backing_type(clean.name)) }
+		Enum {
+			tc.inline_asm_intel_type_is_signed(tc.inline_asm_enum_backing_type(clean.source_type_id()))
+		}
 		else { false }
 	}
 }

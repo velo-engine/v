@@ -2,6 +2,7 @@ module c
 
 import os
 import strings
+import v.cmdexec
 import v.markused
 import v.parser
 import v.pref
@@ -17,14 +18,16 @@ enum CgenModePool {
 }
 
 struct CgenModeOutput {
-	code         string
-	literals     []string
-	fn_names     []string
-	scoped       bool
-	parallel     bool
-	pool_present bool
-	pool_size    int
-	pool_tasks   u64
+	code                string
+	literals            []string
+	fn_names            []string
+	scoped              bool
+	parallel            bool
+	pool_present        bool
+	pool_size           int
+	pool_tasks          u64
+	type_names_present  bool
+	field_index_present bool
 mut:
 	launches      u64
 	launch_errors u64
@@ -82,11 +85,11 @@ fn optional_value() ?int { return 4 }
 	return source.str()
 }
 
-fn cgen_mode_generate(path string, pool_mode CgenModePool, no_parallel bool) CgenModeOutput {
+fn cgen_mode_generate(source string, pool_mode CgenModePool, no_parallel bool) CgenModeOutput {
 	mut prefs := pref.new_preferences()
 	prefs.enable_globals = true
 	mut p := parser.Parser.new(prefs)
-	mut a := p.parse_file(path)
+	mut a := p.parse_text('cgen_mode.v', source)
 	assert p.diagnostics.len == 0, p.diagnostics.str()
 	mut tc := types.TypeChecker.new(a)
 	tc.enable_globals = true
@@ -113,14 +116,16 @@ fn cgen_mode_generate(path string, pool_mode CgenModePool, no_parallel bool) Cge
 	g.set_scope_parallel_workers(true)
 	code := g.gen_with_used_options(a, used, &tc, no_parallel)
 	mut result := CgenModeOutput{
-		code:         code
-		literals:     g.str_lits.clone()
-		fn_names:     g.used_fn_names.clone()
-		scoped:       g.scope_parallel_workers
-		parallel:     g.parallel_used
-		pool_present: !isnil(a.worker_pool)
-		pool_size:    a.worker_count()
-		pool_tasks:   a.worker_tasks_run()
+		code:                code
+		literals:            g.str_lits.clone()
+		fn_names:            g.used_fn_names.clone()
+		scoped:              g.scope_parallel_workers
+		parallel:            g.parallel_used
+		pool_present:        !isnil(a.worker_pool)
+		pool_size:           a.worker_count()
+		pool_tasks:          a.worker_tasks_run()
+		type_names_present:  !isnil(g.type_name_short_index)
+		field_index_present: !isnil(g.struct_field_index_base)
 	}
 	if !isnil(a.worker_pool) {
 		stats := a.worker_pool.stats()
@@ -130,15 +135,19 @@ fn cgen_mode_generate(path string, pool_mode CgenModePool, no_parallel bool) Cge
 	return result
 }
 
-fn test_empty_codegen_pool_preserves_serial_literals_and_scoped_bodies() {
+fn test_codegen_pool_states_match_serial_literals_and_scoped_bodies() {
 	previous_jobs := os.getenv_opt('VJOBS')
 	os.setenv('VJOBS', '4', true)
 	defer { cgen_mode_restore_env('VJOBS', previous_jobs) }
-	path := os.join_path(os.vtmp_dir(), 'cgen_empty_pool_${os.getpid()}.v')
-	os.write_file(path, cgen_mode_source()) or { panic(err) }
-	defer { os.rm(path) or {} }
-	serial := cgen_mode_generate(path, .empty, true)
-	default_mode := cgen_mode_generate(path, .empty, false)
+	source := cgen_mode_source()
+	serial := cgen_mode_generate(source, .empty, true)
+	check_codegen_with_empty_pool(source, serial)
+	check_codegen_after_pool_launch_failure(source, serial)
+	check_codegen_with_available_workers(source, serial)
+}
+
+fn check_codegen_with_empty_pool(source string, serial CgenModeOutput) {
+	default_mode := cgen_mode_generate(source, .empty, false)
 	assert default_mode.code == serial.code
 	assert default_mode.literals == serial.literals
 	assert default_mode.fn_names == serial.fn_names
@@ -152,7 +161,7 @@ fn test_empty_codegen_pool_preserves_serial_literals_and_scoped_bodies() {
 		assert default_mode.literals.contains('constant literal')
 	}
 	// Constants use inline storage even when complete-AST interning is compiled out.
-	assert default_mode.code.contains('source_label = (string){"constant literal", 16, 1};')
+	assert default_mode.code.contains('source_label = (string){(u8*)"constant literal", 16, 1};')
 	field_literal_id := default_mode.literals.index('field default literal')
 	assert field_literal_id >= 0
 	assert default_mode.code.contains('.label = _str_${field_literal_id}')
@@ -172,15 +181,8 @@ fn test_empty_codegen_pool_preserves_serial_literals_and_scoped_bodies() {
 	}
 }
 
-fn test_codegen_pool_launch_failure_uses_the_same_serial_preparation() {
-	previous_jobs := os.getenv_opt('VJOBS')
-	os.setenv('VJOBS', '4', true)
-	defer { cgen_mode_restore_env('VJOBS', previous_jobs) }
-	path := os.join_path(os.vtmp_dir(), 'cgen_failed_pool_${os.getpid()}.v')
-	os.write_file(path, cgen_mode_source()) or { panic(err) }
-	defer { os.rm(path) or {} }
-	serial := cgen_mode_generate(path, .empty, true)
-	failed := cgen_mode_generate(path, .failed, false)
+fn check_codegen_after_pool_launch_failure(source string, serial CgenModeOutput) {
+	failed := cgen_mode_generate(source, .failed, false)
 	assert failed.code == serial.code
 	assert failed.literals == serial.literals
 	assert failed.fn_names == serial.fn_names
@@ -196,11 +198,13 @@ fn test_one_job_codegen_keeps_a_lazy_pool_and_matches_explicit_serial() {
 	previous_jobs := os.getenv_opt('VJOBS')
 	os.setenv('VJOBS', '1', true)
 	defer { cgen_mode_restore_env('VJOBS', previous_jobs) }
-	path := os.join_path(os.vtmp_dir(), 'cgen_lazy_pool_${os.getpid()}.v')
-	os.write_file(path, cgen_mode_source()) or { panic(err) }
-	defer { os.rm(path) or {} }
-	serial := cgen_mode_generate(path, .lazy, true)
-	default_mode := cgen_mode_generate(path, .lazy, false)
+	source := cgen_mode_source()
+	serial := cgen_mode_generate(source, .lazy, true)
+	default_mode := cgen_mode_generate(source, .lazy, false)
+	assert serial.type_names_present
+	assert default_mode.type_names_present
+	assert serial.field_index_present
+	assert default_mode.field_index_present
 	assert default_mode.code == serial.code
 	assert default_mode.literals == serial.literals
 	assert default_mode.fn_names == serial.fn_names
@@ -209,15 +213,8 @@ fn test_one_job_codegen_keeps_a_lazy_pool_and_matches_explicit_serial() {
 	assert default_mode.scoped
 }
 
-fn test_codegen_keeps_parallel_dispatch_when_workers_are_available() {
-	previous_jobs := os.getenv_opt('VJOBS')
-	os.setenv('VJOBS', '4', true)
-	defer { cgen_mode_restore_env('VJOBS', previous_jobs) }
-	path := os.join_path(os.vtmp_dir(), 'cgen_available_pool_${os.getpid()}.v')
-	os.write_file(path, cgen_mode_source()) or { panic(err) }
-	defer { os.rm(path) or {} }
-	serial := cgen_mode_generate(path, .empty, true)
-	available := cgen_mode_generate(path, .available, false)
+fn check_codegen_with_available_workers(source string, serial CgenModeOutput) {
+	available := cgen_mode_generate(source, .available, false)
 	assert available.code == serial.code
 	assert available.literals == serial.literals
 	assert available.fn_names == serial.fn_names
@@ -237,11 +234,9 @@ fn test_multijob_codegen_preserves_lazy_pool_creation() {
 	previous_jobs := os.getenv_opt('VJOBS')
 	os.setenv('VJOBS', '4', true)
 	defer { cgen_mode_restore_env('VJOBS', previous_jobs) }
-	path := os.join_path(os.vtmp_dir(), 'cgen_multijob_lazy_pool_${os.getpid()}.v')
-	os.write_file(path, cgen_mode_source()) or { panic(err) }
-	defer { os.rm(path) or {} }
-	serial := cgen_mode_generate(path, .lazy, true)
-	default_mode := cgen_mode_generate(path, .lazy, false)
+	source := cgen_mode_source()
+	serial := cgen_mode_generate(source, .lazy, true)
+	default_mode := cgen_mode_generate(source, .lazy, false)
 	assert default_mode.code == serial.code
 	assert default_mode.literals == serial.literals
 	assert !serial.pool_present
@@ -253,6 +248,151 @@ fn test_multijob_codegen_preserves_lazy_pool_creation() {
 		assert default_mode.pool_present
 		if default_mode.pool_size > 0 {
 			assert default_mode.parallel
+		}
+	}
+}
+
+// The generated C must not depend on how many jobs the compiler uses. Later
+// stages append synthesized nodes, here the `typeof(x).name` literals of the
+// `name_of[T]` instances, in the order their parallel workers finish; only
+// function bodies use the closures' `fn (i64) i64` type, which a declaration
+// task running beside the body workers cannot see; and the serial transform
+// reaches the `Shape` equality helper with a temporary counter that the
+// consts advanced.
+fn test_generated_c_does_not_depend_on_the_job_count() {
+	test_dir := os.join_path(os.vtmp_dir(), 'cgen_job_count_independent_${os.getpid()}')
+	os.mkdir_all(test_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(test_dir) or {}
+	}
+	// Enough functions for the parallel transform and the parallel cgen dispatch.
+	fn_count := 160
+	mut source := strings.new_builder(60_000)
+	source.writeln('module main
+
+struct Point {
+	x int
+	y string
+}
+
+type Shape = Point | int
+
+const points = [Point{
+	x: 1
+	y: "a"
+}]
+const lookup = {
+	"a": 1
+}
+
+fn name_of[T](x T) string {
+	return typeof(x).name
+}
+
+fn same(a Shape, b Shape) bool {
+	return a == b
+}
+')
+	for i in 0 .. fn_count {
+		source.writeln('struct Left${i} {
+	x int
+}
+
+struct Right${i} {
+	y string
+}
+
+type Pick${i} = Left${i} | Right${i}
+
+fn work_${i}(n i64) string {
+	p := if n > ${i} { Pick${i}(Left${i}{ x: int(n) }) } else { Pick${i}(Right${i}{ y: "r" }) }
+	add := fn [n] (x i64) i64 {
+		return x + n + ${i}
+	}
+	return name_of(p) + "\${add(1)}"
+}
+')
+	}
+	source.writeln('fn main() {\n\tmut total := lookup["a"]')
+	for i in 0 .. fn_count {
+		source.writeln('\ttotal += work_${i}(${i % 7}).len')
+	}
+	source.writeln('\tprintln(same(Shape(points[0]), Shape(total)))\n\tprintln(total)\n}')
+	v_file := os.join_path(test_dir, 'main.v')
+	os.write_file(v_file, source.str()) or { panic(err) }
+	mut first := ''
+	for jobs in ['1', '2', '8'] {
+		c_file := os.join_path(test_dir, 'main_${jobs}.c')
+		generated := cmdexec.run_in_merged_with_env(@VEXE, ['-nocache', '-o', c_file, v_file],
+			test_dir, {
+				'VJOBS': jobs
+			})
+		assert generated.exit_code == 0, 'VJOBS=${jobs}: ${generated.output}'
+		code := os.read_file(c_file) or { panic(err) }
+		assert code.contains('"Pick${fn_count - 1}"'), 'VJOBS=${jobs}'
+		assert code.contains('(*_fn_ptr_'), 'VJOBS=${jobs}'
+		assert code.contains('__sum_eq_res_'), 'VJOBS=${jobs}'
+		if first.len == 0 {
+			first = code
+			continue
+		}
+		assert code == first, 'VJOBS=${jobs} generated different C than VJOBS=1'
+	}
+}
+
+fn test_parallel_codegen_preserves_c_function_names_shadowed_by_locals() ! {
+	test_dir := os.join_path(os.vtmp_dir(), 'cgen_c_function_shadow_${os.getpid()}')
+	os.mkdir_all(test_dir)!
+	defer { os.rmdir_all(test_dir) or {} }
+	os.write_file(os.join_path(test_dir, 'native.h'),
+		'static int backend_probe(int value) { return value + 1; }\n')!
+	source := os.join_path(test_dir, 'main.c.v')
+	os.write_file(source, '#include "@DIR/native.h"\nfn C.backend_probe(value i32) i32\nfn main() {\n backend_probe := C.backend_probe(41)\n callback := C.backend_probe\n if backend_probe != 42 || callback(7) != 8 { panic("C function was shadowed") }\n println(backend_probe)\n}\n')!
+	program := os.join_path(test_dir, 'program')
+	exe := program + $if windows { '.exe' } $else { '' }
+	c_file := '${program}.c'
+	// The explicit C backend keeps the input used by the native compiler.
+	mut args := ['-nocache', '-no-retry-compilation', '-b', 'c']
+	// Linux native builds infer libc, while C-only builds need it spelled out.
+	$if linux && glibc ? {
+		args << '-glibc'
+	} $else $if linux && musl ? {
+		args << '-musl'
+	}
+	// vtest-self removes VFLAGS before executing tests. Keep the Ubuntu musl
+	// toolchain and GC mode explicit for these nested native builds.
+	if os.getenv('V_CI_UBUNTU_MUSL') != '' {
+		args << ['-cc', 'musl-gcc', '-gc', 'none', '-d', 'use_bundled_libgc']
+	} else if os.getenv('GITHUB_JOB') in ['sanitize-address-clang-without-gc', 'sanitize-memory-clang'] {
+		// C-only output does not select bundled TinyCC the way a native build does.
+		args << ['-cc', @CCOMPILER, '-gc', 'none']
+	}
+	args << '-o'
+	mut checked_sources := map[string]bool{}
+	for jobs in ['1', '2', '4'] {
+		for no_fused_prep in ['', '1'] {
+			environment := {
+				'VJOBS':               jobs
+				'V3_NO_PAR_CGEN_PREP': no_fused_prep
+			}
+			label := 'VJOBS=${jobs}, no fused prep=${no_fused_prep}'
+			if checked_sources.len > 0 {
+				generated := cmdexec.run_in_merged_with_env(@VEXE, [...args, c_file, source],
+					test_dir, environment)
+				assert generated.exit_code == 0, '${label}: ${generated.output}'
+				code := os.read_file(c_file)!
+				// Every setting exercises code generation. Identical C shares a runtime check.
+				if code in checked_sources {
+					continue
+				}
+			}
+			build := cmdexec.run_in_merged_with_env(@VEXE, [...args, program, source], test_dir,
+				environment)
+			assert build.exit_code == 0, '${label}: ${build.output}'
+			run := cmdexec.run(exe, [])
+			assert run.exit_code == 0, '${label}: ${run.output}'
+			assert run.output.trim_space() == '42', '${label}: ${run.output}'
+			checked_sources[os.read_file(c_file)!] = true
 		}
 	}
 }

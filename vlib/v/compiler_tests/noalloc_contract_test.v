@@ -1,9 +1,21 @@
+import arrays.parallel
+import json2
+import math
 import os
+import runtime
+import v.cmdexec
 
 struct NoallocCase {
 	name     string
 	accepted bool
+	isolated bool
 	source   string
+}
+
+struct NoallocDiagnostic {
+	file     string
+	severity string
+	message  string
 }
 
 fn test_noalloc_contracts_in_build_and_check() {
@@ -11,6 +23,96 @@ fn test_noalloc_contracts_in_build_and_check() {
 	os.mkdir_all(root) or { panic(err) }
 	defer { os.rmdir_all(root) or {} }
 	cases := [
+		NoallocCase{
+			name:     'boolean_comparisons'
+			accepted: true
+			source:   '@[noalloc]\nfn handler(x int) bool { return (x > 3 && x < 9) || x == 0 }\nfn main() { assert handler(5) }\n'
+		}
+		NoallocCase{
+			name:     'boolean_allocating_operand'
+			accepted: false
+			source:   'fn allocate() bool { return [1, 2].len > 0 }\n@[noalloc]\nfn handler(x bool) bool { return x && allocate() }\nfn main() { _ = handler(true) }\n'
+		}
+		NoallocCase{
+			name:     'overridden_default'
+			accepted: true
+			source:   'fn allocating() int { return [1, 2].len }\nstruct Item { n int = allocating() }\n@[noalloc]\nfn handler() int { return Item{n: 3}.n }\nfn main() { assert handler() == 3 }\n'
+		}
+		NoallocCase{
+			name:     'positional_overridden_default'
+			accepted: true
+			source:   'fn allocating() int { return [1, 2].len }\nstruct Item { n int = allocating() }\n@[noalloc]\nfn handler() int { return Item{3}.n }\nfn main() { assert handler() == 3 }\n'
+		}
+		NoallocCase{
+			name:     'promoted_overridden_default'
+			accepted: true
+			source:   'fn allocating() int { return [1, 2].len }\nstruct Inner { n int = allocating() }\nstruct Outer { Inner }\n@[noalloc]\nfn handler() int { return Outer{n: 3}.n }\nfn main() { assert handler() == 3 }\n'
+		}
+		NoallocCase{
+			name:     'promoted_uninitialized_default'
+			accepted: false
+			source:   'fn allocating() int { return [1, 2].len }\nstruct Inner { n int = allocating() }\nstruct Outer { Inner; other int }\n@[noalloc]\nfn handler() int { return Outer{other: 3}.n }\nfn main() { _ = handler() }\n'
+		}
+		NoallocCase{
+			name:     'negative_int_default'
+			accepted: true
+			source:   'struct Item { n int = -1 }\n@[noalloc]\nfn handler() int { return Item{}.n }\nfn main() { assert handler() == -1 }\n'
+		}
+		NoallocCase{
+			name:     'positive_int_default'
+			accepted: true
+			source:   'struct Item { n int = +1 }\n@[noalloc]\nfn handler() int { return Item{}.n }\nfn main() { assert handler() == +1 }\n'
+		}
+		NoallocCase{
+			name:     'negative_float_default'
+			accepted: true
+			source:   'struct Item { n f64 = -1.5 }\n@[noalloc]\nfn handler() f64 { return Item{}.n }\nfn main() { assert handler() == -1.5 }\n'
+		}
+		NoallocCase{
+			name:     'positive_float_default'
+			accepted: true
+			source:   'struct Item { n f64 = +1.5 }\n@[noalloc]\nfn handler() f64 { return Item{}.n }\nfn main() { assert handler() == +1.5 }\n'
+		}
+		NoallocCase{
+			name:     'parenthesized_signed_default'
+			accepted: true
+			source:   'struct Item { n int = -(1) }\n@[noalloc]\nfn handler() int { return Item{}.n }\nfn main() { assert handler() == -(1) }\n'
+		}
+		NoallocCase{
+			name:     'signed_allocating_default'
+			accepted: false
+			source:   'fn allocating() int { return [1, 2].len }\nstruct Item { n int = -allocating() }\n@[noalloc]\nfn handler() int { return Item{}.n }\nfn main() { _ = handler() }\n'
+		}
+		NoallocCase{
+			name:     'signed_overloaded_allocating_default'
+			accepted: false
+			source:   'struct Value { n int }\nfn (a Value) + (b Value) Value { _ = [a.n, b.n].str(); return Value{n: a.n + b.n} }\nstruct Item { n int = -(Value{n: 1} + Value{n: 2}).n }\n@[noalloc]\nfn handler() int { return Item{}.n }\nfn main() { _ = handler() }\n'
+		}
+		NoallocCase{
+			name:     'nil_default'
+			accepted: true
+			source:   'struct Span { base &u8 = unsafe { nil }; len int }\n@[noalloc]\nfn handler() Span { return Span{} }\nfn main() { _ = handler() }\n'
+		}
+		NoallocCase{
+			name:     'nested_overridden_default'
+			accepted: true
+			source:   'fn allocating() int { return [1, 2].len }\nstruct Inner { n int = allocating() }\nstruct Outer { inner Inner }\n@[noalloc]\nfn handler() int { return Outer{inner: Inner{n: 3}}.inner.n }\nfn main() { assert handler() == 3 }\n'
+		}
+		NoallocCase{
+			name:     'borrowed_string_view'
+			accepted: true
+			source:   "@[noalloc: strict]\nfn handler(s string, n int) string { view := unsafe { tos(s.str, n) }; return view }\nfn main() { assert handler('abc', 2) == 'ab' }\n"
+		}
+		NoallocCase{
+			name:     'string_header_aggregate'
+			accepted: true
+			source:   "struct Item { text string }\n@[noalloc: strict]\nfn handler(s string) Item { return Item{text: s} }\nfn main() { assert handler('abc').text == 'abc' }\n"
+		}
+		NoallocCase{
+			name:     'string_clone'
+			accepted: false
+			source:   "@[noalloc]\nfn handler(s string) string { return s.clone() }\nfn main() { _ = handler('abc') }\n"
+		}
 		NoallocCase{
 			name:     'recursive'
 			accepted: true
@@ -148,6 +250,7 @@ fn main() { _ = handler(true, 'value') }
 		NoallocCase{
 			name:     'generic_allocation'
 			accepted: false
+			isolated: true
 			source:   'fn stringify[T](n T) string { return n.str() }
 @[noalloc]
 fn handler() int { return stringify[int](3).len }
@@ -218,6 +321,7 @@ fn main() { _ = identity[int](2) }
 		NoallocCase{
 			name:     'generic_root_allocating'
 			accepted: false
+			isolated: true
 			source:   '@[noalloc]
 fn stringify[T](value T) string { return value.str() }
 fn main() { _ = stringify[int](2) }
@@ -410,6 +514,7 @@ fn main() { mut out := []u8{}; handler(mut out, 1) }
 		NoallocCase{
 			name:     'generic_allocation_before_terminal'
 			accepted: false
+			isolated: true
 			source:   '@[noalloc]\nfn handler[T](value T) { values := [value]; panic(values.str()) }\nfn main() { if false { handler[int](1) } }\n'
 		},
 		NoallocCase{
@@ -441,23 +546,44 @@ fn main() { mut out := []u8{}; handler(mut out, 1) }
 	// The standalone FastC parser must reject contracts it cannot check.
 	fastc_source := os.join_path(root, 'fastc.v')
 	os.write_file(fastc_source, '@[noalloc]\nfn handler() int { return 1 }\nfn main() { _ = handler() }\n') or { panic(err) }
-	fastc_result := os.exec([@VEXE, '-b', 'fastc', '-o', os.join_path(root, 'fastc.c'), fastc_source])
+	fastc_result := os.exec([@VEXE, '-cc', 'clang', '-b', 'fastc', '-o', os.join_path(root, 'fastc.c'),
+		fastc_source])
 	if !fastc_result.output.contains('fastc support is not compiled') {
 		assert fastc_result.exit_code != 0 && fastc_result.output.contains('noalloc'), fastc_result.output
 	}
 
-	for case in cases {
+	cpu_budget := math.max(1, math.min(runtime.nr_jobs(), runtime.nr_cpus()))
+	workers := math.min(4, cpu_budget)
+	compiler_env := {
+		'VJOBS': (cpu_budget / workers).str()
+	}
+	modes := ['build', 'check']
+	// Custom flags can change module lookup or limit the diagnostics in a batch.
+	individual_cases := if os.getenv('VFLAGS').trim_space() in ['', '-gc none'] {
+		// Generic diagnostics may need later compiler stages. C declarations share a global name.
+		batched := cases.filter(!it.isolated && !it.source.contains('fn C.'))
+		check_noalloc_acceptance_batch(root, batched.filter(it.accepted), modes, compiler_env)
+		check_noalloc_rejection_batch(root, batched.filter(!it.accepted), modes, compiler_env)
+		batched_names := batched.map(it.name)
+		cases.filter(it.name !in batched_names)
+	} else {
+		cases
+	}
+	// Each fixture has its own source and output. Keep its build and check in
+	// order and collect results in case order for the assertions below.
+	results := parallel.amap(individual_cases, fn [root, modes, compiler_env] (case NoallocCase) []os.Result {
 		source := os.join_path(root, '${case.name}.c.v')
 		os.write_file(source, case.source) or { panic(err) }
-		for mode in ['build', 'check'] {
-			mut command := [@VEXE, '-gc', 'none']
-			if mode == 'check' {
-				command << '-check'
-			} else {
-				command << ['-o', os.join_path(root, '${case.name}.c')]
-			}
-			command << source
-			result := os.exec(command)
+		mut outcomes := []os.Result{cap: modes.len}
+		for mode in modes {
+			outcomes << run_noalloc_fixture(source, os.join_path(root, '${case.name}.c'), mode,
+				compiler_env)
+		}
+		return outcomes
+	}, workers: workers)
+	for case_index, case in individual_cases {
+		for mode_index, mode in modes {
+			result := results[case_index][mode_index]
 			assert (result.exit_code == 0) == case.accepted, '${case.name} ${mode}: ${result.output}'
 			if !case.accepted {
 				assert result.output.contains('noalloc'), '${case.name} ${mode}: ${result.output}'
@@ -467,6 +593,85 @@ fn main() { mut out := []u8{}; handler(mut out, 1) }
 			}
 		}
 	}
+}
+
+fn write_noalloc_batch(project string, cases []NoallocCase) {
+	mut imports := []string{cap: cases.len}
+	mut calls := []string{cap: cases.len}
+	for case in cases {
+		name := 'case_${case.name}'
+		dir := os.join_path(project, name)
+		os.mkdir_all(dir) or { panic(err) }
+		fixture := if case.accepted {
+			// Keep the original entry point reachable so its calls are generated.
+			imports << 'import ${name}'
+			calls << '\t${name}.exercise()\n'
+			case.source.replace_once('\nfn main()', '\npub fn exercise()')
+		} else {
+			imports << 'import ${name} as _'
+			case.source
+		}
+		os.write_file(os.join_path(dir, '${name}.c.v'), 'module ${name}\n\n' + fixture) or {
+			panic(err)
+		}
+	}
+	os.write_file(os.join_path(project, 'main.v'), 'module main\n\n${imports.join('\n')}\n\nfn main() {\n${calls.join('')}}\n') or {
+		panic(err)
+	}
+}
+
+fn check_noalloc_acceptance_batch(root string, cases []NoallocCase, modes []string, compiler_env map[string]string) {
+	project := os.join_path(root, 'accepted')
+	c_path := os.join_path(root, 'accepted.c')
+	write_noalloc_batch(project, cases)
+	for mode in modes {
+		result := run_noalloc_fixture(project, c_path, mode, compiler_env)
+		assert result.exit_code == 0, '${mode}: ${result.output}'
+	}
+	generated_c := os.read_file(c_path) or { panic(err) }
+	for case in cases {
+		entry := 'case_${case.name}__exercise'
+		assert generated_c.contains('void ${entry}(void) {'), '${case.name}: missing generated entry point'
+		assert generated_c.contains('${entry}();'), '${case.name}: missing call to entry point'
+	}
+}
+
+fn check_noalloc_rejection_batch(root string, cases []NoallocCase, modes []string, compiler_env map[string]string) {
+	project := os.join_path(root, 'rejections')
+	write_noalloc_batch(project, cases)
+	for mode in modes {
+		result := run_noalloc_fixture(project, os.join_path(root, 'rejections.c'), mode,
+			compiler_env, '-json-errors')
+		assert result.exit_code != 0, '${mode}: ${result.output}'
+		mut diagnostics := map[string][]string{}
+		for line in result.output.split_into_lines() {
+			if !line.starts_with('{') {
+				continue
+			}
+			diagnostic := json2.decode[NoallocDiagnostic](line) or { panic(err) }
+			if diagnostic.severity == 'error' && diagnostic.message.contains('@[noalloc]') {
+				diagnostics[os.file_name(diagnostic.file)] << diagnostic.message
+			}
+		}
+		for case in cases {
+			filename := 'case_${case.name}.c.v'
+			assert filename in diagnostics, '${case.name} ${mode}: ${result.output}'
+			if case.name == 'int_to_string' {
+				assert diagnostics[filename].any(it.contains('case_int_to_string.handler -> case_int_to_string.middle')), result.output
+			}
+		}
+	}
+}
+
+fn run_noalloc_fixture(source string, output string, mode string, compiler_env map[string]string, flags ...string) os.Result {
+	mut args := ['-gc', 'none', ...flags]
+	if mode == 'check' {
+		args << '-check'
+	} else {
+		args << ['-o', output]
+	}
+	args << source
+	return cmdexec.run_in_merged_with_env(@VEXE, args, '', compiler_env)
 }
 
 fn test_noalloc_cannot_reuse_an_allocating_cached_dependency() {
@@ -505,5 +710,25 @@ fn test_noalloc_rejects_opaque_codegen_instrumentation() {
 		command << source
 		result := os.exec(command)
 		assert result.exit_code != 0 && result.output.contains('noalloc'), result.output
+	}
+}
+
+fn test_noalloc_string_views_with_warm_builtin_cache() {
+	root := os.join_path(os.vtmp_dir(), 'noalloc_warm_views_${os.getpid()}')
+	os.mkdir_all(root)!
+	defer { os.rmdir_all(root) or {} }
+	source := os.join_path(root, 'main.v')
+	program := 'fn handler(s string) string { return unsafe { tos(s.str, 2) } }\nfn main() { assert handler("abc") == "ab" }\n'
+	os.write_file(source, program)!
+	executable := os.join_path(root, 'program')
+	command := [@VEXE, '-gc', 'none', '-o', executable, source]
+	warmup := os.exec(command)
+	assert warmup.exit_code == 0, warmup.output
+	os.write_file(source, program.replace('fn handler(', '@[noalloc: strict]\nfn handler('))!
+	for _ in 0 .. 2 {
+		compiled := os.exec(command)
+		assert compiled.exit_code == 0, compiled.output
+		ran := os.exec([executable])
+		assert ran.exit_code == 0, ran.output
 	}
 }

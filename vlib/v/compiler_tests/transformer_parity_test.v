@@ -40,6 +40,27 @@ fn parse_checked_transform_source(source string) &flat.FlatAst {
 	return a
 }
 
+// parse_checked_transform_source_with_builtin is parse_checked_transform_source with a
+// `module builtin` stand-in file parsed first. Only module builtin may define methods on
+// builtin collection types such as `array` (7d98ceea18), so a fixture that declares one of
+// the builtin methods itself has to declare it there.
+fn parse_checked_transform_source_with_builtin(builtin_source string, source string) &flat.FlatAst {
+	builtin_src := os.join_path(os.temp_dir(), 'v3_transformer_checked_parity_builtin.v')
+	src := os.join_path(os.temp_dir(), 'v3_transformer_checked_parity_input.v')
+	os.write_file(builtin_src, 'module builtin\n' + builtin_source) or { panic(err) }
+	os.write_file(src, source) or { panic(err) }
+	prefs := pref.new_preferences()
+	mut p := parser.Parser.new(prefs)
+	mut a := p.parse_files([builtin_src, src])
+	mut tc := types.TypeChecker.new(a)
+	tc.diagnose_unknown_calls = true
+	tc.collect(a)
+	tc.check_semantics()
+	assert tc.errors.len == 0, tc.errors.str()
+	transform.transform(mut a, &tc)
+	return a
+}
+
 // find_fn resolves find fn information for v3 tests.
 fn find_fn(a &flat.FlatAst, name string) flat.Node {
 	for node in a.nodes {
@@ -291,9 +312,13 @@ fn choose(flag bool) int {
 // test_if_expr_value_lowers_to_temp_and_branch_assigns validates this v3 regression case.
 fn test_if_expr_value_lowers_to_temp_and_branch_assigns() {
 	a := parse_transform_source('
+fn one() int {
+	return 1
+}
+
 fn main() {
 	x := if true {
-		1
+		one()
 	} else {
 		2
 	}
@@ -321,8 +346,12 @@ fn use(x int) int {
 	return x
 }
 
+fn one() int {
+	return 1
+}
+
 fn main() {
-	x := use(if true { 1 } else { 2 })
+	x := use(if true { one() } else { 2 })
 }
 ')
 	rhs := decl_rhs(a, 'main', 'x')
@@ -336,10 +365,14 @@ fn main() {
 // test_nested_if_expr_branch_lowers_to_outer_temp_assignment validates this v3 regression case.
 fn test_nested_if_expr_branch_lowers_to_outer_temp_assignment() {
 	a := parse_transform_source('
+fn one() int {
+	return 1
+}
+
 fn main() {
 	x := if true {
 		if false {
-			1
+			one()
 		} else {
 			2
 		}
@@ -361,6 +394,117 @@ fn main() {
 	}
 	assert if_count == 2
 	assert assign_count == 4
+}
+
+// test_scalar_if_expr_value_stays_conditional checks that a select between two
+// plain scalar values stays an if-expression, cast to the result type, which
+// the C backend emits as `(T)(cond ? a : b)`; a temporary assigned in an if
+// statement would keep C compilers from vectorizing loops over it.
+fn test_scalar_if_expr_value_stays_conditional() {
+	a := parse_transform_source('
+struct Pixel {
+	r u8
+	g u8
+}
+
+fn pick(mask []u32, a []f32, i int, p Pixel, limit f32) f32 {
+	x := if mask[i] != 0 && p.r > p.g { a[i] * 2 } else { limit }
+	return x
+}
+')
+	rhs := decl_rhs(a, 'pick', 'x')
+	assert rhs.kind == .cast_expr
+	assert rhs.children_count == 1
+	assert a.child_node(&rhs, 0).kind == .if_expr
+	pick_fn := find_fn(a, 'pick')
+	mut assign_count := 0
+	for i in 0 .. pick_fn.children_count {
+		assign_count += count_kind(a, a.child(&pick_fn, i), .assign)
+	}
+	assert assign_count == 0
+}
+
+// test_scalar_if_expr_operand_keeps_conditional_initializer checks that an
+// operand snapshot preserves the conditional form instead of branch assignments.
+fn test_scalar_if_expr_operand_keeps_conditional_initializer() {
+	a := parse_transform_source('
+fn pick(flag bool, a int, b int) int {
+	x := (if flag { a } else { b }) + 1
+	return x
+}
+')
+	rhs := decl_rhs(a, 'pick', 'x')
+	assert rhs.kind == .infix
+	assert count_kind(a, a.child(&rhs, 0), .if_expr) == 0
+	pick_fn := find_fn(a, 'pick')
+	mut conditional_decls := 0
+	mut assign_count := 0
+	for i in 0 .. pick_fn.children_count {
+		child_id := a.child(&pick_fn, i)
+		child := a.child_node(&pick_fn, i)
+		assign_count += count_kind(a, child_id, .assign)
+		if child.kind == .decl_assign && child.children_count == 2 {
+			mut value := a.child_node(child, 1)
+			for value.kind == .paren && value.children_count == 1 {
+				value = a.child_node(value, 0)
+			}
+			if value.kind == .cast_expr && value.children_count == 1
+				&& a.child_node(value, 0).kind == .if_expr {
+				conditional_decls++
+			}
+		}
+	}
+	assert conditional_decls == 1
+	assert assign_count == 0
+}
+
+// test_scalar_if_expr_select_nests_in_lowered_value checks that a plain inner
+// select stays conditional when its outer if-expression still lowers.
+fn test_scalar_if_expr_select_nests_in_lowered_value() {
+	a := parse_transform_source('
+fn one() int {
+	return 1
+}
+
+fn main() {
+	x := if true {
+		if false {
+			1
+		} else {
+			2
+		}
+	} else {
+		one()
+	}
+}
+')
+	rhs := decl_rhs(a, 'main', 'x')
+	assert rhs.kind == .ident
+	assert rhs.value.starts_with('__if_val_')
+	main_fn := find_fn(a, 'main')
+	mut cast_count := 0
+	mut assign_count := 0
+	for i in 0 .. main_fn.children_count {
+		child_id := a.child(&main_fn, i)
+		cast_count += count_kind(a, child_id, .cast_expr)
+		assign_count += count_kind(a, child_id, .assign)
+	}
+	assert cast_count == 1
+	assert assign_count == 2
+}
+
+// test_non_scalar_if_expr_value_still_lowers checks that selects between
+// values that are not scalars, such as strings, keep the temporary.
+fn test_non_scalar_if_expr_value_still_lowers() {
+	a := parse_transform_source("
+fn label(ok bool) string {
+	s := if ok { 'yes' } else { 'no' }
+	return s
+}
+")
+	rhs := decl_rhs(a, 'label', 's')
+	assert rhs.kind == .ident
+	assert rhs.value.starts_with('__if_val_')
 }
 
 // test_multi_return_decl_lowers_to_temp_field_decls validates this v3 regression case.
@@ -581,13 +725,13 @@ fn main() {
 	assert sql_expr_count == 0
 	users := decl_rhs(a, 'main', 'users')
 	assert users.kind == .call
-	assert users.typ == '![]User'
+	assert users.typ_text() == '![]User'
 	count := decl_rhs(a, 'main', 'count')
 	assert count.kind == .call
-	assert count.typ == '!int'
+	assert count.typ_text() == '!int'
 	created := decl_rhs(a, 'main', 'created')
 	assert created.kind == .call
-	assert created.typ == '!int'
+	assert created.typ_text() == '!int'
 }
 
 // test_or_expr_lowers_to_temp_and_if validates this v3 regression case.
@@ -722,7 +866,7 @@ fn main() {
 		if stmt.kind == .decl_assign && stmt.children_count >= 2 {
 			lhs := a.child_node(stmt, 0)
 			if lhs.kind == .ident && lhs.value == key_tmp {
-				assert stmt.typ == '[2]string'
+				assert stmt.typ_text() == '[2]string'
 				found_key_decl = true
 			}
 		}
@@ -730,14 +874,20 @@ fn main() {
 	assert found_key_decl
 }
 
+// Methods on a map of builtin types are rejected outside module builtin (b65d402374), so
+// the receiver map holds a local type.
 fn test_exact_map_receiver_method_wins_over_builtin_lowering() {
 	a := parse_checked_transform_source('
-fn (m map[string]int) keys() int {
+struct Count {
+	n int
+}
+
+fn (m map[string]Count) keys() int {
 	return 7
 }
 
 fn main() {
-	mut m := map[string]int{}
+	mut m := map[string]Count{}
 	n := m.keys()
 }
 ')
@@ -746,8 +896,8 @@ fn main() {
 	mut builtin_count := 0
 	for i in 0 .. main_fn.children_count {
 		child_id := a.child(&main_fn, i)
-		exact_count += count_call_name(a, child_id, 'map[string]int.keys')
-		exact_count += count_call_name(a, child_id, 'main.map[string]int.keys')
+		exact_count += count_call_name(a, child_id, 'map[string]Count.keys')
+		exact_count += count_call_name(a, child_id, 'main.map[string]Count.keys')
 		builtin_count += count_call_name(a, child_id, 'map__keys')
 		builtin_count += count_call_name(a, child_id, 'map.keys')
 	}
@@ -792,7 +942,9 @@ fn main() {
 	mut selector_count := 0
 	for i in 0 .. main_fn.children_count {
 		child_id := a.child(&main_fn, i)
-		direct_count += count_call_name(a, child_id, 'Tool.make')
+		// Static type methods have an internal name of their own (73287062e9).
+		direct_count += count_call_name(a, child_id, flat.encode_static_type_method_name('Tool',
+			'make'))
 		selector_count += count_selector_value(a, child_id, 'make')
 	}
 	assert direct_count == 1
@@ -800,12 +952,12 @@ fn main() {
 }
 
 fn test_array_builtin_method_fallback_lowers_to_direct_call() {
-	a := parse_checked_transform_source('
+	a := parse_checked_transform_source_with_builtin('
 @[unsafe]
-fn (a array) pointers() []voidptr {
+pub fn (a array) pointers() []voidptr {
 	return []voidptr{}
 }
-
+', '
 fn main() {
 	nums := [1, 2, 3]
 	unsafe {
@@ -863,12 +1015,12 @@ fn main() {
 }
 
 fn test_fixed_array_pointers_uses_intrinsic_without_copy() {
-	a := parse_checked_transform_source('
+	a := parse_checked_transform_source_with_builtin('
 @[unsafe]
-fn (a array) pointers() []voidptr {
+pub fn (a array) pointers() []voidptr {
 	return []voidptr{}
 }
-
+', '
 fn main() {
 	mut fixed := [3]int{}
 	unsafe {
@@ -891,19 +1043,25 @@ fn main() {
 	assert selector_count == 0
 }
 
+// Methods on an array of builtin types are rejected outside module builtin (b65d402374), so
+// the receiver array holds a local type.
 fn test_fixed_array_dynamic_receiver_method_wins_over_array_builtin() {
-	a := parse_checked_transform_source('
+	a := parse_checked_transform_source_with_builtin('
 @[unsafe]
-fn (a array) pointers() []voidptr {
+pub fn (a array) pointers() []voidptr {
 	return []voidptr{}
 }
+', '
+struct Item {
+	n int
+}
 
-fn (a []int) pointers() int {
+fn (a []Item) pointers() int {
 	return 7
 }
 
 fn main() {
-	mut fixed := [3]int{}
+	mut fixed := [3]Item{}
 	n := fixed.pointers()
 }
 ')
@@ -912,30 +1070,38 @@ fn main() {
 	mut builtin_count := 0
 	for i in 0 .. main_fn.children_count {
 		child_id := a.child(&main_fn, i)
-		dynamic_count += count_call_name(a, child_id, '[]int.pointers')
-		dynamic_count += count_call_name(a, child_id, 'main.[]int.pointers')
+		dynamic_count += count_call_name(a, child_id, '[]Item.pointers')
+		dynamic_count += count_call_name(a, child_id, 'main.[]Item.pointers')
 		builtin_count += count_call_name(a, child_id, 'array.pointers')
 	}
 	assert dynamic_count == 1
 	assert builtin_count == 0
 }
 
+// As above, the exact receiver array holds a local type (b65d402374).
 fn test_exact_array_receiver_method_wins_over_builtin_fallback() {
-	a := parse_checked_transform_source('
+	a := parse_checked_transform_source_with_builtin('
 @[unsafe]
-fn (a array) pointers() []voidptr {
+pub fn (a array) pointers() []voidptr {
 	return []voidptr{}
 }
+', '
+struct Item {
+	n int
+}
 
-fn (a []int) pointers() []int {
+fn (a []Item) pointers() []Item {
 	return a
 }
 
 fn main() {
-	mut nums := []int{}
-	nums << 1
-	nums << 2
-	nums << 3
+	mut nums := []Item{}
+	nums << Item{
+		n: 1
+	}
+	nums << Item{
+		n: 2
+	}
 	ptrs := nums.pointers()
 }
 ')
@@ -944,8 +1110,8 @@ fn main() {
 	mut builtin_count := 0
 	for i in 0 .. main_fn.children_count {
 		child_id := a.child(&main_fn, i)
-		exact_count += count_call_name(a, child_id, '[]int.pointers')
-		exact_count += count_call_name(a, child_id, 'main.[]int.pointers')
+		exact_count += count_call_name(a, child_id, '[]Item.pointers')
+		exact_count += count_call_name(a, child_id, 'main.[]Item.pointers')
 		builtin_count += count_call_name(a, child_id, 'array.pointers')
 	}
 	assert exact_count == 1

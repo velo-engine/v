@@ -129,9 +129,10 @@ fn (mut c H1PooledConn) refresh_timeouts(req &Request) {
 		if req.read_timeout > 0 {
 			c.ssl.set_read_timeout(req.read_timeout)
 		}
+		c.ssl.set_write_timeout(req.write_timeout)
 	} else if mut v := c.vsc {
-		// Unlike the ssl branch above (read-only, guarded on > 0 — 0 there
-		// means "leave whatever timeout this connection already has"), both
+		// Unlike the SSL read timeout above (guarded on > 0, where 0
+		// preserves the connection's existing read timeout), both
 		// directions are applied unconditionally here: SO_RCVTIMEO/SO_SNDTIMEO
 		// are independent Winsock options where 0 has its own well-defined
 		// meaning ("block indefinitely"), so forwarding it is correct, not a
@@ -158,10 +159,7 @@ fn (mut c H1PooledConn) exchange(req &Request, raw string) !(Response, bool) {
 // is safe for concurrent use; fetch()/Request.do() share one process-global
 // instance (see default_transport).
 //
-// Note: idle_timeout is enforced lazily on checkout of the same pool key; there
-// is no background reaper, so a connection to an origin that is never revisited
-// is reclaimed by the global max_idle_conns cap (or close_idle_connections())
-// rather than on a timer. A time-based reaper is a planned follow-up.
+// Idle connections expire in the background even when their origin is never revisited.
 @[heap]
 pub struct Transport {
 pub mut:
@@ -174,11 +172,12 @@ pub mut:
 	// 0 disables the global cap.
 	max_idle_conns int = 100
 	// idle_timeout is how long an idle connection may sit in the pool before it
-	// is discarded instead of reused.
+	// is closed. Background cleanup runs at intervals of at most one second.
 	idle_timeout time.Duration = 90 * time.second
 mut:
-	mu      &sync.Mutex = sync.new_mutex()
-	h1_idle map[string][]&H1PooledConn
+	mu                  &sync.Mutex = sync.new_mutex()
+	h1_idle             map[string][]&H1PooledConn
+	idle_reaper_running bool
 	// h2_conns holds the one pooled, multiplexed H2MuxConn per pool key (an h2
 	// connection multiplexes all concurrent requests to an origin, unlike the
 	// h1 pool's per-connection list). h2_dial_id tags which dial "owns" the
@@ -318,13 +317,16 @@ fn transport_pool_key(req &Request, scheme string, host string, port int) string
 	// them), so keep the plain-http pool unsplit.
 	h2 := scheme == 'https' && req.enable_http2
 	h3 := scheme == 'https' && req.enable_http3
+	// Multiplexed streams share one TLS writer. Keep its timeout fixed for
+	// the connection, rather than changing it underneath another request.
+	write_timeout := if h2 { req.write_timeout } else { i64(0) }
 	// Length-prefix the free-form string fields (host and the TLS paths/PEM
 	// blobs) so a value containing the '|' separator cannot collide with a
 	// different field split — e.g. cert='a|b',cert_key='c' vs cert='a',
 	// cert_key='b|c' — which would let a request reuse a connection dialed with
 	// the wrong CA or client certificate. Bools and the int port cannot contain
 	// '|', and scheme is a fixed literal, so they need no prefixing.
-	return '${scheme}|${pk_part(host)}|${port}|${h2}|${h3}|${req.validate}|${pk_part(req.verify)}|${pk_part(req.cert)}|${pk_part(req.cert_key)}|${req.in_memory_verification}'
+	return '${scheme}|${pk_part(host)}|${port}|${h2}|${h3}|${req.validate}|${pk_part(req.verify)}|${pk_part(req.cert)}|${pk_part(req.cert_key)}|${req.in_memory_verification}|${write_timeout}'
 }
 
 // pk_part length-prefixes a string (`len:value`) so concatenated pool-key
@@ -334,7 +336,7 @@ fn pk_part(s string) string {
 }
 
 // transport_is_idempotent reports whether a request with this method can be
-// replayed safely after a failure on a reused connection (RFC 7231 4.2.2).
+// replayed based on method semantics (RFC 9110 §9.2.2).
 fn transport_is_idempotent(method Method) bool {
 	return method in [.get, .head, .options, .trace, .put, .delete]
 }
@@ -403,6 +405,7 @@ fn (mut t Transport) checkin(mut conn H1PooledConn) {
 	}
 	list << conn
 	t.h1_idle[conn.key] = list
+	t.start_idle_reaper_locked()
 	mut evicted := t.evict_oldest_idle_locked('', '')
 	t.mu.unlock()
 	if evicted.h1 != unsafe { nil } {
@@ -415,6 +418,94 @@ fn (mut t Transport) checkin(mut conn H1PooledConn) {
 	if evicted.h2 != unsafe { nil } {
 		evicted.h2.shutdown_when_idle()
 		evicted.h2.release()
+	}
+}
+
+// start_idle_reaper_locked starts one worker while this transport owns connections.
+// The caller must hold t.mu; construction itself never spawns a thread.
+fn (mut t Transport) start_idle_reaper_locked() {
+	if t.idle_reaper_running {
+		return
+	}
+	t.idle_reaper_running = true
+	spawn t.reap_idle_connections()
+}
+
+fn (mut t Transport) reap_idle_connections() {
+	for {
+		t.mu.lock()
+		mut interval := t.idle_timeout / 2
+		if interval < 10 * time.millisecond {
+			interval = 10 * time.millisecond
+		}
+		if interval > time.second {
+			interval = time.second
+		}
+		t.mu.unlock()
+		time.sleep(interval)
+		mut expired := []&H1PooledConn{}
+		mut h2_expired := []&H2MuxConn{}
+		mut h3_expired := []&H3MuxConn{}
+		t.mu.lock()
+		for key in t.h1_idle.keys() {
+			list := t.h1_idle[key] or { continue }
+			mut remaining := []&H1PooledConn{}
+			for conn in list {
+				if time.now() - conn.idle_since > t.idle_timeout || conn.idle_tcp_closed() {
+					expired << conn
+				} else {
+					remaining << conn
+				}
+			}
+			if remaining.len == 0 {
+				t.h1_idle.delete(key)
+			} else {
+				t.h1_idle[key] = remaining
+			}
+		}
+		for key in t.h2_conns.keys() {
+			mut conn := t.h2_conns[key] or { continue }
+			if conn.is_idle_expired(t.idle_timeout) {
+				t.h2_conns.delete(key)
+				t.h2_dial_id.delete(key)
+				h2_expired << conn
+			}
+		}
+		for key in t.h3_conns.keys() {
+			mut conn := t.h3_conns[key] or { continue }
+			conn.qmu.lock()
+			is_expired := conn.active_streams == 0 && time.now() - conn.idle_since > t.idle_timeout
+			conn.qmu.unlock()
+			if is_expired {
+				t.h3_conns.delete(key)
+				t.h3_dial_id.delete(key)
+				h3_expired << conn
+			}
+		}
+		finished := t.h1_idle.len == 0 && t.h2_conns.len == 0 && t.h3_conns.len == 0
+		t.mu.unlock()
+		// Teardown may call back into the transport, so it must run outside t.mu.
+		for mut conn in expired {
+			conn.close_conn()
+		}
+		for mut conn in h2_expired {
+			conn.shutdown_when_idle()
+			conn.release()
+		}
+		for mut conn in h3_expired {
+			conn.shutdown_when_idle()
+			conn.release()
+		}
+		if finished {
+			t.mu.lock()
+			// Check again after teardown: another request may have checked in meanwhile.
+			if t.h1_idle.len == 0 && t.h2_conns.len == 0 && t.h3_conns.len == 0 {
+				t.idle_reaper_running = false
+				t.mu.unlock()
+				return
+			}
+			t.mu.unlock()
+		}
 	}
 }
 
@@ -669,10 +760,18 @@ fn (mut t Transport) round_trip(req &Request, method Method, scheme string, host
 			}
 			conn = t.dial_h1_tcp(req, key, host, port)!
 		} else {
+			if conn.idle_tcp_closed() {
+				conn.close_conn()
+				continue
+			}
 			conn.refresh_timeouts(req)
 		}
 		resp, reusable := conn.exchange(req, raw) or {
 			conn.close_conn()
+			if err is ProgressCallbackError || err is ResponseDecompressionLimitError
+				|| err is ResponseContentEncodingLayerLimitError {
+				return err
+			}
 			// The write helpers do partial writes and cannot report how many
 			// bytes reached the server, so a failed exchange may have delivered
 			// part of the request. Only idempotent methods are safe to replay;
@@ -683,7 +782,7 @@ fn (mut t Transport) round_trip(req &Request, method Method, scheme string, host
 			if !transport_is_idempotent(method) {
 				return error_with_code(err.msg(), transport_err_unsafe_retry)
 			}
-			if reused {
+			if reused && req.max_retries > 0 {
 				// Drain stale pooled connections, then fall through to a fresh dial.
 				continue
 			}
@@ -732,6 +831,7 @@ fn (mut t Transport) tls_fresh_round_trip_ssl(req &Request, key string, raw stri
 	if req.read_timeout > 0 {
 		ssl_conn.set_read_timeout(req.read_timeout)
 	}
+	ssl_conn.set_write_timeout(req.write_timeout)
 	if req.enable_http2 && ssl_conn.negotiated_alpn() == 'h2' {
 		return req.h2_do(mut ssl_conn, method, host, port, path, data, header)
 	}
@@ -741,6 +841,10 @@ fn (mut t Transport) tls_fresh_round_trip_ssl(req &Request, key string, raw stri
 	}
 	resp, reusable := conn.exchange(req, raw) or {
 		conn.close_conn()
+		if err is ProgressCallbackError || err is ResponseDecompressionLimitError
+			|| err is ResponseContentEncodingLayerLimitError {
+			return err
+		}
 		// Past the TLS handshake the request bytes may have been (partially)
 		// written; a non-idempotent method must not be replayed by the outer
 		// retry loop. (A dial/handshake failure above propagates before this and

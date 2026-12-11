@@ -55,25 +55,55 @@ fn install_iconv() {
 }
 
 fn test_pure_v_math_module() {
-	exec_args(['v', '-silent', '-exclude', '@vlib/math/*.c.v', 'test', 'vlib/math/'])
+	exec_args(['v', '-silent', '-d', 'pure_v_math', '-exclude', '@vlib/math/*.c.v', 'test', 'vlib/math/'])
 }
 
 fn self_tests() {
-	// Do not select the V1 compatibility compiler here. It is a separate V 0.5.2
-	// installation, so `test-self vlib` would resolve `vlib` under *its* VROOT and
-	// test the release's own standard library instead of this repository's.
-	// Individual files still fall back to it when the default compiler cannot
-	// build them.
-	// The module cache setup costs more than it saves for these independent test
-	// builds. Keep cache behavior covered by the dedicated compiler tests, and
-	// use every core on the 7 GB runners instead of the one-job memory default.
+	$if macos {
+		// Metal frame callbacks stop when the display sleeps. Keep the real GPU
+		// probes running, and release the assertion even if a failed command exits.
+		mut display_guard := os.new_process('/usr/bin/caffeinate')
+		display_guard.set_args(['-d', '-u', '-w', os.getpid().str()])
+		display_guard.run()
+		defer {
+			display_guard.signal_term()
+			display_guard.wait()
+			display_guard.close()
+		}
+		run_self_tests()
+	} $else {
+		run_self_tests()
+	}
+}
+
+// warm_full_compiler builds the full optional compiler before the tests need it.
+// CI's production compiler lacks the native and eval backends, so the first test that
+// uses one would otherwise spend part of its time limit building that compiler.
+fn warm_full_compiler() {
+	probe_dir := os.join_path(os.vtmp_dir(), 'macos_ci_full_compiler_${os.getpid()}')
+	os.mkdir_all(probe_dir) or { panic(err) }
+	defer {
+		os.rmdir_all(probe_dir) or {}
+	}
+	source := os.join_path(probe_dir, 'main.v')
+	os.write_file(source, 'fn main() {}\n') or { panic(err) }
+	exec_args(['v', '-no-memory-limit', '-b', 'eval', source])
+}
+
+fn run_self_tests() {
+	// Exercise default caching throughout the standard library suite. Respect the
+	// workflow's worker count as well as the aggregate runner's serial setting.
 	if common.is_github_job {
-		exec_args(['env', 'VJOBS=' + '${runtime.nr_cpus()}', 'v', '-nocache', '-no-memory-limit',
-			'-silent', 'test-self', 'vlib'])
+		warm_full_compiler()
+		vjobs := os.getenv_opt('VJOBS') or {
+			if os.getenv('VTEST_FAIL_FAST') == '1' { '1' } else { '${runtime.nr_cpus()}' }
+		}
+		exec_args(['env', 'VJOBS=' + '${vjobs}', 'v', '-no-memory-limit', '-silent', 'test-self',
+			'vlib'])
 	} else {
 		vjobs := os.getenv_opt('VJOBS') or { '1' }
-		exec_args(['env', 'VJOBS=' + '${vjobs}', 'v', '-nocache', '-no-memory-limit', '-progress',
-			'test-self', 'vlib'])
+		exec_args(['env', 'VJOBS=' + '${vjobs}', 'v', '-no-memory-limit', '-progress', 'test-self',
+			'vlib'])
 	}
 }
 
@@ -130,10 +160,6 @@ fn build_blog_autofree() {
 		eprintln('> skipping ownership/autofree test')
 		return
 	}
-	// `-autofree` still needs the V1 compatibility compiler, and the frozen V 0.5.2
-	// release behind it ships a vlib without `json2`, which the blog imports. Build
-	// the tutorial with the default compiler until V3 ownership can run it;
-	// build_tetris_autofree keeps the autofree path covered.
 	exec_args(['v', '-o', 'blog', 'tutorials/building_a_simple_web_blog_with_veb/code/blog'])
 }
 
@@ -160,17 +186,17 @@ fn v_self_compilation_usecache() {
 		eprintln('> ${@LOCATION} use `-d enable_usecache_test` in VFLAGS to enable this task')
 		return
 	}
-	exec_args(['v', '-usecache', 'examples/hello_world.v'])
+	exec_args(['v', 'examples/hello_world.v'])
 	exec_args(['./examples/hello_world'])
-	exec_args(['v', '-o', 'v2', '-usecache', 'cmd/v'])
-	exec_args(['./v2', '-o', 'v3', '-usecache', 'cmd/v'])
+	exec_args(['v', '-o', 'v2', 'cmd/v'])
+	exec_args(['./v2', '-o', 'v3', 'cmd/v'])
 	exec_args(['./v3', 'version'])
-	exec_args(['./v3', '-o', 'tetris', '-usecache', 'examples/tetris/tetris.v'])
+	exec_args(['./v3', '-o', 'tetris', 'examples/tetris/tetris.v'])
 }
 
 fn v_self_compilation_parallel_cc() {
 	exec_args(['v', '-o', 'vp', '-parallel-cc', 'cmd/v'])
-	// exec_args(['./v2', '-o', 'v3', '-usecache', 'cmd/v'])
+	// exec_args(['./v2', '-o', 'v3', 'cmd/v'])
 	exec_args(['./vp', 'version'])
 	exec_args(['./vp', '-o', 'tetris', 'examples/tetris/tetris.v'])
 }
@@ -261,6 +287,21 @@ fn save_ci_progress(path string, task_name string) ! {
 	os.rename(tmp_path, path)!
 }
 
+// check_macho_signing runs the native signing tests without resume or test filters.
+fn check_macho_signing() {
+	$if macos {
+		vexe := os.getenv_opt('V_CI_VEXE') or { os.join_path_single(@VEXEROOT, 'v') }
+		tcc := os.join_path(os.dir(os.real_path(vexe)), 'thirdparty', 'tcc', 'tcc.exe')
+		if !os.is_executable(tcc) {
+			eprintln('Mach-O signing check requires TinyCC at ${tcc}; run `make` first.')
+			exit(1)
+		}
+		eprintln('Checking Mach-O signing before resuming CI tasks.')
+		// Run the file directly so test filters and saved successes cannot skip it.
+		exec_args(['env', 'VTEST_ONLY_FN=', 'v', '-silent', 'vlib/v/util/machosign/macho_sign_test.v'])
+	}
+}
+
 // run_ci_tasks mirrors the active ci/macos_ci.vsh steps in
 // .github/workflows/macos_ci.yml. The generic `all` mode intentionally remains
 // exhaustive, including tasks that are currently disabled in the workflow.
@@ -278,8 +319,9 @@ fn run_ci_tasks(reset bool) ! {
 	os.setenv('VTEST_SHOW_LONGEST_BY_COMPTIME', '3', true)
 	os.setenv('VTEST_SHOW_LONGEST_BY_TOTALTIME', '3', true)
 	os.setenv('VTEST_SKIP_OWNERSHIP', '1', true)
-	os.setenv('V_MACOS_V3_NO_FALLBACK', '1', true)
 	os.setenv('V_MACOS_MULTIWINDOW_TESTS', '0', true)
+
+	check_macho_signing()
 
 	progress_path := ci_progress_path()
 	progress_dir := '${progress_path}.d'
@@ -330,7 +372,7 @@ const all_tasks = {
 	'build_examples_v_compiled_with_tcc': Task{build_examples_v_compiled_with_tcc, 'Build examples with V build with tcc'}
 	'v_doctor':                           Task{v_doctor, 'v doctor'}
 	'build_v_with_prealloc':              Task{build_v_with_prealloc, 'Build V with prealloc'}
-	'v_self_compilation_usecache':        Task{v_self_compilation_usecache, 'V self compilation with -usecache'}
+	'v_self_compilation_usecache':        Task{v_self_compilation_usecache, 'V self compilation with default caching'}
 	'v_self_compilation_parallel_cc':     Task{v_self_compilation_parallel_cc, 'V self compilation with -parallel-cc'}
 	'test_password_input':                Task{test_password_input, 'Test password input'}
 	'test_readline':                      Task{test_readline, 'Test readline'}

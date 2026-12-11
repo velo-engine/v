@@ -1,8 +1,8 @@
 module main
 
 import os
-import v.vmod
 import v.help
+import v.vmod
 
 enum InstallResult {
 	installed
@@ -27,17 +27,31 @@ fn vpm_install(query []string) {
 
 	mut selector := new_install_server_selector()
 	dep_strings := if query.len == 0 {
-		if os.exists('./v.mod') {
-			// Case: `v install` was run in a directory of another V-module to install its dependencies
-			// - without additional module arguments.
-			println('Detected v.mod file inside the project directory. Using it...')
-			manifest := vmod.from_file('./v.mod') or { panic(err) }
-			manifest.dependencies
-		} else {
+		// Case: `v install` was run in a directory of another V-module to install its dependencies
+		// - without additional module arguments. Inside a workspace this resolves to the
+		// workspace root, so members share one install and one lockfile.
+		root_dir := current_project_root()
+		if root_dir == '' {
 			vpm_error('specify at least one module for installation.',
 				details: 'example: `v install publisher.package` or `v install https://github.com/owner/repository`'
 			)
 			exit(2)
+		}
+		is_local_project := root_dir == os.real_path(os.getwd())
+		if is_local_project {
+			println('Detected v.mod file inside the project directory. Using it...')
+		} else {
+			println('Detected workspace root at `${root_dir}`. Using it...')
+		}
+		path := os.join_path(root_dir, 'v.mod')
+		manifest := vmod.from_file(path) or {
+			label := if is_local_project { './v.mod' } else { path }
+			vpm_error('failed to read `${label}`', details: err.msg())
+			exit(1)
+		}
+		project_deps_for_manifest(root_dir, manifest) or {
+			vpm_error(err.msg())
+			exit(1)
 		}
 	} else {
 		query
@@ -102,10 +116,60 @@ fn vpm_install(query []string) {
 		exit(1)
 	}
 	scope.finish()
+	suggest_fmt_hook()
+}
+
+// suggest_fmt_hook prints a one-line pointer to the pre-commit hook when the
+// current directory is a git repository holding V files without one installed.
+// Silent otherwise, so bulk installs stay quiet.
+fn suggest_fmt_hook() {
+	top := git_top_level(os.getwd()) or { return }
+	if os.exists(os.join_path(top, '.git', 'hooks', 'pre-commit')) {
+		return
+	}
+	if !dir_has_v_files(top) {
+		return
+	}
+	println('Tip: run `v git-fmt-hook install` to format V files automatically before every commit.')
+}
+
+// git_top_level climbs from `start` to the nearest directory holding `.git`.
+fn git_top_level(start string) ?string {
+	mut dir := os.abs_path(start)
+	for _ in 0 .. 255 {
+		if os.is_dir(os.join_path(dir, '.git')) {
+			return dir
+		}
+		parent := os.dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return none
+}
+
+// dir_has_v_files reports whether `dir` itself holds V source files. Only the
+// top level is listed: cheap, and enough to tell a V project from elsewhere.
+fn dir_has_v_files(dir string) bool {
+	for entry in os.ls(dir) or { return false } {
+		if entry.ends_with('.v') || entry.ends_with('.vsh') {
+			return true
+		}
+	}
+	return false
 }
 
 fn install_modules(modules []Module, selected_server_url string, mut scope LockScope) {
 	vpm_log(@FILE_LINE, @FN, 'modules: ${modules}')
+	// Verify all binary payloads before replacing any installed checkout.
+	for m in modules {
+		m.prepare_binaries() or {
+			vpm_error('failed to prepare binaries for `${m.name}`: ${err.msg()}')
+			for candidate in modules { os.rmdir_all(candidate.tmp_path) or {} }
+			exit(1)
+		}
+	}
 	mut errors := 0
 	for m in modules {
 		vpm_log(@FILE_LINE, @FN, 'module: ${m}')
@@ -214,6 +278,10 @@ fn (m Module) install(mut scope LockScope) InstallResult {
 						return .failed
 					}
 					scope.record(m)
+					m.install_prepared_binaries() or {
+						vpm_error(err.msg())
+						return .failed
+					}
 					return .skipped
 				}
 			}
@@ -222,6 +290,10 @@ fn (m Module) install(mut scope LockScope) InstallResult {
 			&& head_revision(m.install_path) != ''
 			&& head_revision(m.install_path) == head_revision(m.tmp_path) {
 			println('Module `${m.name}${at_version(m.version)}` is already installed.')
+			m.install_prepared_binaries() or {
+				vpm_error(err.msg())
+				return .failed
+			}
 			scope.record(m)
 			return .skipped
 		}
@@ -236,6 +308,10 @@ fn (m Module) install(mut scope LockScope) InstallResult {
 				installed_revision := head_revision(m.install_path)
 				if installed_revision == entry.revision {
 					verbose_println('`${m.name}` is already installed at the locked revision `${entry.revision}`.')
+					m.install_prepared_binaries() or {
+						vpm_error(err.msg())
+						return .failed
+					}
 					return .skipped
 				}
 				// The installed checkout drifted from the locked revision: put the
@@ -245,6 +321,10 @@ fn (m Module) install(mut scope LockScope) InstallResult {
 				println('Restoring `${m.name}` to the locked revision `${entry.revision}` ...')
 				(m.vcs or { settings.vcs }).checkout(m.install_path, entry.revision) or {
 					vpm_error('failed to restore `${m.name}` to the locked revision `${entry.revision}` in `${m.install_path_fmted}`: ${err.msg()}')
+					return .failed
+				}
+				m.install_prepared_binaries() or {
+					vpm_error(err.msg())
 					return .failed
 				}
 				return .skipped

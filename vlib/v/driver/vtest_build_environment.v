@@ -31,6 +31,7 @@ pub fn vtest_build_environment(vroot string, args []string) TestBuildEnvironment
 	mut parallel_cc := false
 	mut dump_c_flags := false
 	mut libc_mode := ''
+	mut gc_mode := ''
 	mut user_defines := []string{}
 	mut compile_values := map[string]string{}
 	mut i := 0
@@ -38,8 +39,14 @@ pub fn vtest_build_environment(vroot string, args []string) TestBuildEnvironment
 		arg := args[i]
 		has_value := i + 1 < args.len
 		if arg in ['-b', '-backend'] && has_value {
-			backend = if args[i + 1] in ['js_browser', 'js_node'] { 'js' } else { args[i + 1] }
+			backend = normalize_backend_name(args[i + 1])
 			i += 2
+		} else if arg == '-native' {
+			backend = 'native'
+			i++
+		} else if arg.starts_with('-b=') || arg.starts_with('-backend=') {
+			backend = normalize_backend_name(arg.all_after('='))
+			i++
 		} else if arg == '-os' && has_value {
 			target_os = args[i + 1]
 			i += 2
@@ -49,6 +56,26 @@ pub fn vtest_build_environment(vroot string, args []string) TestBuildEnvironment
 		} else if arg == '-arch' && has_value {
 			target_arch = args[i + 1]
 			i += 2
+		} else if arg == '-gc' && has_value {
+			gc_mode = args[i + 1]
+			i += 2
+		} else if arg in ['-syscalls', '-bare', '-freestanding', '-vlibc', '-shim-libc',
+			'-no-system-libc'] {
+			match arg {
+				'-syscalls', '-bare' {
+					record_user_define(mut user_defines, mut compile_values, 'syscalls')
+				}
+				'-freestanding', '-vlibc' {
+					record_user_define(mut user_defines, mut compile_values, arg[1..])
+				}
+				else {
+					record_user_define(mut user_defines, mut compile_values, 'no_system_libc')
+					if arg == '-shim-libc' {
+						record_user_define(mut user_defines, mut compile_values, 'vlibc')
+					}
+				}
+			}
+			i++
 		} else if arg == '-cc' && has_value {
 			c_compiler = args[i + 1]
 			c_compiler_explicit = true
@@ -88,6 +115,9 @@ pub fn vtest_build_environment(vroot string, args []string) TestBuildEnvironment
 			i++
 		}
 	}
+	if backend == 'native' {
+		backend = pref.native_backend_for_arch(target_arch)
+	}
 	if race && !c_compiler_explicit {
 		c_compiler = v3_race_default_c_compiler(c_compiler)
 	}
@@ -97,7 +127,13 @@ pub fn vtest_build_environment(vroot string, args []string) TestBuildEnvironment
 	}
 	target := pref.target_from(target_os, target_arch) or { pref.host_target() }
 	host_target := pref.host_target()
+	disable_gc := v3_configure_runtime_gc(false, cross_output, target.os, target.arch, backend,
+		gc_mode, mut user_defines, mut compile_values)
+	mut compiler_defines := user_defines.clone()
+	apply_v3_gc_mode(gc_mode, disable_gc, mut compiler_defines, mut compile_values) or {}
 	selection := v3_select_c_compiler(vroot, V3BundledTccProbeOptions{
+		prefer_platform_cc:  v3_gc_prefers_platform_cc(compiler_defines)
+			|| v3_bare_needs_platform_cc(user_defines, target, backend)
 		backend:             backend
 		is_prod:             is_prod
 		is_c_debug:          is_c_debug
@@ -110,8 +146,10 @@ pub fn vtest_build_environment(vroot string, args []string) TestBuildEnvironment
 		host_target:         host_target
 		target:              target
 		bundled_tcc:         os.join_path(vroot, 'thirdparty', 'tcc', 'tcc.exe')
-		host_rejects_tcc:    pref.host_rejects_tcc_executables()
 	})
+	if gc_mode != '' {
+		user_defines << compiler_defines[user_defines.len..]
+	}
 	v3_apply_libc_define(mut user_defines, mut compile_values, libc_mode, selection.c_compiler,
 		v3_should_infer_host_libc(false, false, '', cross_output, target, host_target))
 	mut defines := []string{}

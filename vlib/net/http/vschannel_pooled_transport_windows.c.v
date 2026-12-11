@@ -77,10 +77,8 @@ fn new_vschannel_pooled_transport(host string, port int, validate bool, alpn_pro
 }
 
 // set_timeouts (re)applies the pooled connection's socket-level read/write
-// timeouts and write()'s stall budget together. Unlike mbedTLS/OpenSSL (one
-// shared duration field reused for both directions' internal retry loop,
-// needing widen-then-restore around every write -- see h2_pooled_transport.v),
-// SO_RCVTIMEO/SO_SNDTIMEO are independent Winsock options that stay in effect
+// timeouts and write()'s stall budget together. SO_RCVTIMEO/SO_SNDTIMEO are
+// independent Winsock options that stay in effect
 // until changed again. Called once at dial time with the caller's intended
 // timeouts, and again by h2_dial_probe_vschannel when repurposing a probe
 // connection dialed for h2 (short poll reads, long write stall) for h1
@@ -284,6 +282,7 @@ fn (mut t Transport) vschannel_fresh_round_trip(req &Request, key string, raw st
 	}
 	resp, reusable := conn.exchange(req, raw) or {
 		conn.close_conn()
+		if err is ProgressCallbackError { return err }
 		// Past the TLS handshake the request bytes may have been (partially)
 		// written; a non-idempotent method must not be replayed by the outer
 		// retry loop. (A dial/handshake failure above propagates before this

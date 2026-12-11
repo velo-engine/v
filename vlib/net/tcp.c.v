@@ -183,29 +183,31 @@ pub fn (mut c TcpConn) close() ! {
 pub fn (c TcpConn) read_ptr(buf_ptr &u8, len int) !int {
 	mut res := 0
 	mut ecode := 0
-	// A deadline-only read still uses select; ordinary blocking reads let recv enforce the timeout.
+	if deadline_set(c.read_deadline) && time.now() >= c.read_deadline {
+		return error_with_code(err_timed_out.msg(), err_timed_out.code())
+	}
+	// A read with a deadline set still uses select, so the deadline bounds it (see wait_for_common);
+	// ordinary blocking reads let recv enforce the timeout.
 	socket_read_timeout := c.is_blocking && c.read_timeout_in_socket
 		&& c.read_timeout == c.socket_read_timeout_value
 		&& c.sock.handle == c.socket_read_timeout_handle
-		&& (c.read_timeout != 0 || c.read_deadline.unix() == 0)
-	$if is_coroutine ? {
-		res = C.photon_recv(c.sock.handle, voidptr(buf_ptr), len, 0, c.read_timeout)
-		ecode = error_code()
-	} $else {
-		if c.is_blocking {
-			if !socket_read_timeout {
-				c.wait_for_read()!
-			}
-			res = C.recv(c.sock.handle, voidptr(buf_ptr), len, 0)
-		} else {
-			res = C.recv(c.sock.handle, voidptr(buf_ptr), len, msg_dontwait)
+		&& !deadline_set(c.read_deadline)
+	if c.is_blocking {
+		if !socket_read_timeout {
+			c.wait_for_read()!
 		}
-		ecode = error_code()
+		res = C.recv(c.sock.handle, voidptr(buf_ptr), len, 0)
+	} else {
+		res = C.recv(c.sock.handle, voidptr(buf_ptr), len, msg_dontwait)
 	}
+	ecode = error_code()
 	if res == 0 {
 		return io.Eof{}
 	}
 	if res > 0 {
+		if deadline_set(c.read_deadline) && time.now() >= c.read_deadline {
+			return error_with_code(err_timed_out.msg(), err_timed_out.code())
+		}
 		$if trace_tcp ? {
 			eprintln('<<< TcpConn.read_ptr  | c.sock.handle: ${c.sock.handle} | buf_ptr: ${ptr_str(buf_ptr)} | len: ${len} | res: ${res} |\n' +
 				unsafe { buf_ptr.vstring_with_len(len) })
@@ -217,21 +219,20 @@ pub fn (c TcpConn) read_ptr(buf_ptr &u8, len int) !int {
 		return res
 	}
 	if socket_read_timeout && ecode in [int(error_ewouldblock), int(error_eagain)] {
-		return err_timed_out
+		return error_with_code(err_timed_out.msg(), err_timed_out.code())
 	}
 	if ecode in [int(error_ewouldblock), int(error_eagain), C.EINTR] {
 		c.wait_for_read()!
-		res = $if is_coroutine ? {
-			C.photon_recv(c.sock.handle, voidptr(buf_ptr), len, 0, c.read_timeout)
-		} $else {
-			if c.is_blocking {
-				C.recv(c.sock.handle, voidptr(buf_ptr), len, 0)
-			} else {
-				C.recv(c.sock.handle, voidptr(buf_ptr), len, msg_dontwait)
-			}
+		res = if c.is_blocking {
+			C.recv(c.sock.handle, voidptr(buf_ptr), len, 0)
+		} else {
+			C.recv(c.sock.handle, voidptr(buf_ptr), len, msg_dontwait)
 		}
 		if res == 0 {
 			return io.Eof{}
+		}
+		if res > 0 && deadline_set(c.read_deadline) && time.now() >= c.read_deadline {
+			return error_with_code(err_timed_out.msg(), err_timed_out.code())
 		}
 		$if trace_tcp ? {
 			eprintln('<<< TcpConn.read_ptr  | c.sock.handle: ${c.sock.handle} | buf_ptr: ${ptr_str(buf_ptr)} | len: ${len} | res: ${res} | code: ${ecode} |\n' +
@@ -257,8 +258,9 @@ pub fn (c TcpConn) read(mut buf []u8) !int {
 	return c.read_ptr(buf.data, buf.len)!
 }
 
+// read_deadline returns the current read deadline, or an error when it is unset.
 pub fn (mut c TcpConn) read_deadline() !time.Time {
-	if c.read_deadline.unix() == 0 {
+	if deadline_set(c.read_deadline) {
 		return c.read_deadline
 	}
 	return error('none')
@@ -284,11 +286,7 @@ pub fn (mut c TcpConn) write_ptr(b &u8, len int) !int {
 		for total_sent < len {
 			ptr := ptr_base + total_sent
 			remaining := len - total_sent
-			mut sent := $if is_coroutine ? {
-				C.photon_send(c.sock.handle, ptr, remaining, msg_nosignal, c.write_timeout)
-			} $else {
-				C.send(c.sock.handle, ptr, remaining, msg_nosignal)
-			}
+			mut sent := C.send(c.sock.handle, ptr, remaining, msg_nosignal)
 			code := error_code()
 			$if trace_tcp_data_write ? {
 				eprintln('>>> TcpConn.write_ptr | data chunk, total_sent: ${total_sent:6}, remaining: ${remaining:6}, ptr: ${voidptr(ptr):x} => sent: ${sent:6}')
@@ -325,8 +323,9 @@ pub fn (mut c TcpConn) set_read_deadline(deadline time.Time) {
 	c.read_deadline = deadline
 }
 
+// write_deadline returns the current write deadline, or an error when it is unset.
 pub fn (mut c TcpConn) write_deadline() !time.Time {
-	if c.write_deadline.unix() == 0 {
+	if deadline_set(c.write_deadline) {
 		return c.write_deadline
 	}
 	return error('none')
@@ -345,7 +344,7 @@ pub fn (c &TcpConn) read_timeout() time.Duration {
 pub fn (mut c TcpConn) set_read_timeout(t time.Duration) {
 	c.read_timeout = t
 	c.read_timeout_in_socket = false
-	$if !windows && !is_coroutine ? {
+	$if !windows {
 		if t < 0 && t != infinite_timeout {
 			return
 		}
@@ -593,26 +592,16 @@ pub fn (mut l TcpListener) accept_only() !&TcpConn {
 	}
 
 	// The blocking mode `accept()` does not support a timeout option, so `select` is used instead.
-	$if !is_coroutine ? {
-		if l.is_blocking {
-			l.wait_for_accept()!
-		}
+	if l.is_blocking {
+		l.wait_for_accept()!
 	}
 
-	mut new_handle := $if is_coroutine ? {
-		C.photon_accept(l.sock.handle, 0, 0, tcp_default_read_timeout)
-	} $else {
-		C.accept(l.sock.handle, 0, 0)
-	}
+	mut new_handle := C.accept(l.sock.handle, 0, 0)
 	code := error_code()
 	if !l.is_blocking && new_handle <= 0 {
 		if code in [int(error_einprogress), int(error_ewouldblock), int(error_eagain), C.EINTR] {
 			l.wait_for_accept()!
-			new_handle = $if is_coroutine ? {
-				C.photon_accept(l.sock.handle, 0, 0, tcp_default_read_timeout)
-			} $else {
-				C.accept(l.sock.handle, 0, 0)
-			}
+			new_handle = C.accept(l.sock.handle, 0, 0)
 		}
 	}
 	if new_handle <= 0 {
@@ -627,8 +616,9 @@ pub fn (mut l TcpListener) accept_only() !&TcpConn {
 	}
 }
 
+// accept_deadline returns the current accept deadline, or an error when it is unset.
 pub fn (c &TcpListener) accept_deadline() !time.Time {
-	if c.accept_deadline.unix() != 0 {
+	if deadline_set(c.accept_deadline) {
 		return c.accept_deadline
 	}
 	return error('invalid deadline')
@@ -666,11 +656,7 @@ pub struct TcpSocket {
 // `noline` ensure that in `-prod` mode(CFLAG = `-O3 -flto`), gcc does not generate wrong instruction sequence
 @[noinline]
 pub fn new_tcp_socket(family AddrFamily) !TcpSocket {
-	handle := $if is_coroutine ? {
-		socket_error(C.photon_socket(i32(family), i32(SocketType.tcp), 0))!
-	} $else {
-		socket_error(C.socket(i32(family), i32(SocketType.tcp), 0))!
-	}
+	handle := socket_error(C.socket(i32(family), i32(SocketType.tcp), 0))!
 	mut s := TcpSocket{
 		handle: handle
 	}
@@ -788,11 +774,7 @@ const connect_timeout = 5 * time.second
 
 fn (mut s TcpSocket) connect(a Addr) ! {
 	$if net_nonblocking_sockets ? {
-		res := $if is_coroutine ? {
-			C.photon_connect(s.handle, voidptr(&a), a.len(), tcp_default_read_timeout)
-		} $else {
-			C.connect(s.handle, voidptr(&a), a.len())
-		}
+		res := C.connect(s.handle, voidptr(&a), a.len())
 		ecode := error_code()
 		if res == 0 {
 			return
@@ -823,16 +805,12 @@ fn (mut s TcpSocket) connect(a Addr) ! {
 				}
 				return
 			}
-			return err_timed_out
+			return error_with_code(err_timed_out.msg(), err_timed_out.code())
 		}
 		wrap_error(ecode)!
 		return
 	} $else {
-		x := $if is_coroutine ? {
-			C.photon_connect(s.handle, voidptr(&a), a.len(), tcp_default_read_timeout)
-		} $else {
-			C.connect(s.handle, voidptr(&a), a.len())
-		}
+		x := C.connect(s.handle, voidptr(&a), a.len())
 		socket_error(x)!
 	}
 }

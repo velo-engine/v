@@ -80,6 +80,18 @@ PowerShell.
 To build with Visual Studio, run `makev.bat -msvc`. If the bundled TCC bootstrap cannot be
 compiled or fails while building the next compiler stage, the script retries with MSVC,
 then Clang and GCC.
+Windows ARM64 releases are available as `v_windows_arm64.zip`. Install Visual Studio's
+C++ ARM64 build tools and a Windows SDK, then use `v -cc msvc file.v` to build native
+applications with the C backend. To build the compiler and release tools from source,
+run `./cmd/tools/builders/windows_arm64_release.ps1` in native ARM64 PowerShell 7 on Windows 11.
+Source bootstrapping also needs Visual Studio's x64 C++ tools and Windows 11's x64 emulation
+to run the downloaded Windows snapshot. The script then explicitly targets ARM64 for the
+compiler stages, release tools, and application smoke test, checking their PE architecture.
+It builds and runs an application before packaging and does not require an x64 TCC bundle.
+On native Windows ARM64, `v up -skip_v_self` uses this same bootstrap script and requires
+native ARM64 PowerShell 7 and both Visual Studio toolchains; it keeps the compiler native.
+`makev.bat -clang` keeps Clang's installed target: LLVM-MinGW uses its GNU runtime,
+while Visual Studio's Clang uses the adjacent `clang-cl.exe` and the MSVC SDK.
 Note: On FreeBSD, OpenBSD, NetBSD, DragonFly, and Solaris, install GNU `make` and run it as
 `gmake`.
 Note: On Ubuntu/Debian, you may need to run `sudo apt install git build-essential make` first.
@@ -94,11 +106,22 @@ make
 That should be it, and you should find your V executable at `[path to V repo]/v`.
 `[path to V repo]` can be anywhere.
 
-On macOS, `make` guards Linux-only `prctl` code in older bootstrap snapshots before
-streaming `vc/v.c` to the C compiler. The single snapshot stays unchanged on disk.
+On Unix-like systems, `make` and the `v self` bootstrap fallback stream compatibility fixes
+for older `vc/v.c` snapshots to the C compiler. These match the peak RSS helper's return type
+to `i64`, guard Linux-only `prctl` code, and teach pre-`uint` compilers the new integer
+spelling and allocator signatures. The snapshot stays unchanged on disk.
+On FreeBSD, the filter preserves the snapshot's time types in headerless mode and uses
+the system definitions when building with native headers.
+The compatibility filter uses the system `sh`; Bash is not required.
 
-On Windows, `makev.bat` generates the first compiler stage as C and links it directly.
+On Windows, builds use PowerShell to prepare a temporary snapshot with the same integer
+compatibility fixes. `makev.bat` generates the first compiler stage as C and links it directly.
 This also works with older bootstrap snapshots whose process-spawn code is broken.
+Direct TCC links add the installed bundle's `thirdparty\tcc\lib\openlibm.o`, when present,
+for C99 math functions such as `remainder`. Each bundle ships this object for its own compiler,
+so an existing amd64 or i386 checkout links a matching object even when it differs from the
+branch selected by the host, `-tcc32`, or `TCC_BRANCH`.
+For paths longer than 260 characters, see [Long paths on Windows](doc/windows_long_paths.md).
 
 (Like the note above says, on Windows, use `makev.bat`, instead of `make`.)
 
@@ -115,6 +138,10 @@ v up
 ```
 
 This also refreshes the bundled TCC binaries used for fast C compilation.
+When the V checkout or TCC changes, or the compiler is rebuilt, it runs `v wipe-cache`
+to clear module, object, temporary, and compiled tool caches. If nothing changes,
+the caches are preserved. Subsequent builds recreate the caches they need;
+`v up` does not replay previously recorded build configurations or test selectors.
 
 > [!NOTE]
 > If you run into any trouble, or you have a different operating
@@ -136,6 +163,33 @@ $ make
 ```
 
 ### Docker
+
+Official images for V are published as [`thevlang/vlang`](https://hub.docker.com/r/thevlang/vlang),
+built from [`vlang/docker`](https://github.com/vlang/docker):
+
+```bash
+docker run --rm -it -v "$PWD":/src -w /src thevlang/vlang:latest
+```
+
+The release workflow targets these variants; each tag is available after successful publication:
+
+| Tag | Base | Notes |
+| --- | --- | --- |
+| `:latest`, `:debian` | Debian | the default: programs built here run on Debian, Ubuntu, Fedora |
+| `:alpine` | Alpine | musl; use this one for static executables |
+| `:nix` | `nixos/nix` | pinned nixpkgs toolchain; `nix-shell -p <pkg>` works inside |
+| `:static-<version>` | `scratch` | a static V compiler; base for compiled static programs |
+| `:<dist>-dev` | the `-build` image | a full V checkout; excludes the `scratch` static variant |
+
+Release builds target both `linux/amd64` and `linux/arm64`. Podman reads the same
+Dockerfiles and needs no daemon, so `podman build -f ... .` works too;
+In rootless mode, Podman maps the container's root user to your user, so files written
+into a mounted source tree stay owned by you.
+
+Manual release publishing accepts a numeric release tag such as `0.5.2`, or a `weekly.*` tag.
+The input is limited to 120 characters so each generated Docker image tag fits its limit.
+
+To build one locally instead:
 
 ```bash
 git clone --depth=1 https://github.com/vlang/v
@@ -211,6 +265,14 @@ make
 Note: there is *no* need for `sudo ./v symlink` on Termux (and sudo is not installed by default).
 For faster development builds, keep the Termux `tcc` package installed; V will use it by default
 when no compatible bundled `thirdparty/tcc` binary is available on the host.
+To check that a program compiles with TCC without retrying with Clang, run
+`./v -cc tcc -no-retry-compilation run examples/hello_world.v`.
+V supplies the Android/Termux atomic fence and dynamic-loading link dependencies. Older TCC
+packages may still need updates for Bionic headers and compiler builtins; their errors remain
+visible with `-no-retry-compilation`.
+
+On Android devices that forbid hard links in app storage, V publishes native C cache objects
+with an atomic no-replace rename. This preserves completed objects during concurrent builds.
 
 ### C compiler
 
@@ -222,10 +284,10 @@ working `tcc` from `PATH`, before using the platform compiler. The system fallba
 when required V runtime artifacts are available, including the bundled `libgc.a` used by default
 glibc and Windows Boehm builds.
 
-On macOS 27 (Darwin 27) and later, V never selects TCC by itself, and `make` and `v self` build
-V with the system compiler: depending on their layout, TCC-linked executables can start there
-with corrupted global variables ([#29744](https://github.com/vlang/v/issues/29744)). An explicit
-`-cc tcc` is still honored.
+On macOS, regular builds and `v self` use TCC by default, including on Darwin 27 and later.
+Use a current TCC bundle built with the Mach-O zero-fill fix for
+[#29744](https://github.com/vlang/v/issues/29744); older bundles can corrupt global variables.
+An explicit `-cc` overrides the default, and `CC` also overrides the compiler used by `v self`.
 
 `-prod` builds never default to TCC, which cannot do their optimizations. On x64 Windows,
 without `-cc`, a `-prod` build uses MSVC when an x64 Visual Studio Developer environment is
@@ -305,6 +367,8 @@ shell/editor after that, so that it can pick up the new PATH variable.
 > `v up`, restarts, and so on. You only need to run it again if you decide to move the V repo
 > folder somewhere else.
 
+`v symlink` preserves shared compiler temporary files, including the directory selected by `VTMP`.
+
 ## Editor/IDE Plugins
 
 - [Atom](https://github.com/vlang/awesome-v#atom)
@@ -318,8 +382,12 @@ shell/editor after that, so that it can pick up the new PATH variable.
 - [Zed](https://github.com/lv37/zed-v)
 
 
-To bring IDE functions for the V programming languages to your editor, check out
-[v-analyzer](https://github.com/vlang/v-analyzer). It provides language server capabilities.
+Use `v ls --install` to install [VLS](https://github.com/vlang/vls), the V language server.
+See `v help ls` for update and source build options.
+
+`v ls --check` reports whether the VLS launcher has an installed, executable language server.
+It exits successfully when none is installed. Use `--path` to check a specific executable.
+
 
 ## Testing and running the examples
 
@@ -336,17 +404,49 @@ hello world
 >>>
 ```
 
-`v self` defaults to `-gc none`. Pass `-gc <mode>` if you need a different GC mode.
-`v -prod self` uses a single production build of one C unit instead of the three-pass
-PGO cycle. Use `v -prod -parallel-cc self` to compile the generated C units in parallel.
+`v self` defaults to `-gc none` and includes only the C backend. Selecting an omitted backend
+automatically builds and runs a cached full compiler. Later requests reuse it while its sources
+are current. Use `v -all-backends self` or `v -compile-backend fastc self` to include optional
+backends in the main executable. Pass `-gc <mode>` if you need a different GC mode.
+On non-Windows hosts, `v -prod self` uses profile-guided optimization (PGO) when the selected C
+compiler is Clang and `llvm-profdata` is available. Clang's reported installation directory and
+resolved executable directory are searched before `PATH` and macOS `xcrun` for the profile tool,
+keeping LLVM versions together.
+Both `-cc clang` and `-cc=clang` select that toolchain; the last compiler option takes precedence.
+You can also select a system Clang with an absolute path such as `-cc /usr/bin/cc` on macOS.
+V builds an instrumented compiler, trains it on
+uncached self-compilation, then builds the optimized compiler. This takes longer to build the
+production compiler. Other C toolchains and failed PGO attempts use a regular production build.
+Use `v -prod -parallel-cc self` to skip PGO and compile the generated C units in parallel.
+Explicit `-no-prod-options` or profile-related `-cflags` also skip automatic PGO.
 
-On macOS ARM64, first run `v -compile-backend arm64 self` to include the native backend in
-the current compiler. Then use `v -b arm64 self` to rebuild the full compiler with the native
-ARM64 backend. `v -b arm64 self x2` replaces the compiler twice, so the second build runs the
-compiler produced by the first native build. Use `-o v_arm64` to keep the current compiler
-and write a separate executable. Native self-builds use `-gc none` and retain commands
-such as `self`, `fmt`, and `version`. The native compiler includes the C backend and leaves
-out FastC by default.
+Pass `-pgo` after `self` to require profiling, including when using `-parallel-cc`.
+For example, build a separate production compiler with PGO and full LTO on Linux:
+
+```bash
+./v self -prod -cc clang -parallel-cc -pgo \
+  -cflags '-flto' -cflags '-fuse-ld=lld' -o v-pgo
+```
+
+This example uses Clang, LLD and a matching `llvm-profdata`. Add `-cflags '-mcpu=native'`
+for a compiler tuned to the build host. The instrumented build skips LTO and the final compiler
+uses the requested C flags. Explicit `-pgo` reports a failure if it cannot complete profiling.
+
+Use `v -native file.v` or `v -b native file.v` to select the native backend for the target
+architecture: `-b amd64` (`-b x64` remains an alias) for AMD64, or `-b arm64` for ARM64.
+Without `-arch`, the target defaults to the compiler's host architecture. Pass `-arch arm64`
+or `-arch amd64` to select a different target. macOS ARM64 and Linux AMD64 support executables.
+Linux ARM64 links executables with a Linux AArch64 C toolchain and builds C objects named by
+`#flag` from adjacent sources. On Linux, select an ELF object with `-o hello_world.o`.
+Use `v -b arm64 self` or `v -b amd64 self` to rebuild
+the full compiler with the selected native backend. A backend-specific `self x2` replaces
+the compiler twice, so the second build runs the compiler produced by the first native
+build. Use `-o v_arm64` or `-o v_amd64` to keep the current compiler and write a separate
+executable. Native self-builds use `-gc none` and retain commands such as `self`, `fmt`,
+and `version`. The native compiler includes the C backend and leaves out FastC by default.
+For amd64, add `-prod` to enable SSA optimization, register allocation and optimized C helpers.
+Very large amd64 modules may skip the global SSA pass to bound compiler memory. The ARM64
+backend retains its existing optimization behavior.
 
 ```bash
 cd examples

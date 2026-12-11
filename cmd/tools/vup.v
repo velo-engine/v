@@ -4,6 +4,7 @@ import os
 import v.skills
 import v.util.version
 import v.util.recompilation
+import v.util.winpath
 
 const vexe = os.real_path(os.getenv_opt('VEXE') or { @VEXE })
 
@@ -34,10 +35,11 @@ const args = arguments()
 const usage = 'Usage: v up [options]\n' +
 	'\n' +
 	'Options:\n' +
-	'  -v                 Print more details about the update.\n' +
+	'  -v                 Print more details.\n' +
 	'  -prod              Compile the updated V with the -prod flag.\n' +
 	'  -skills            Refresh the installed agent skills that fell behind.\n' +
 	'  -skip_v_self       Rebuild with make or makev.bat instead of `v self`.\n' +
+	'                     Windows ARM64 uses the native PowerShell bootstrap script.\n' +
 	'  -skip_current      Recompile even when the checkout is already at the\n' +
 	'                     revision.\n' +
 	'  -h, -help, --help  Show this help and exit.\n' +
@@ -87,27 +89,44 @@ fn main() {
 	}
 	app := new_app()
 	recompilation.must_be_enabled(app.vroot, 'Please install V from source, to use `v up` .')
+	// Keep caller-relative cache locations stable for wipe-cache after entering the checkout.
+	start := os.getwd()
+	vcache := os.getenv_opt('VCACHE') or { os.join_path(os.vmodules_dir(), '.cache') }
+	if vcache.trim_space() != '' {
+		os.setenv('VCACHE', caller_path('VCACHE', vcache, start), true)
+	}
+	for name in ['V3CACHE', 'VTOOLS_CACHE_DIR', 'VTMP'] {
+		if cache := os.getenv_opt(name) {
+			if cache.trim_space() != '' {
+				os.setenv(name, caller_path(name, cache, start), true)
+			}
+		}
+	}
+	os.setenv('VTMP', caller_path('VTMP', os.vtmp_dir(), start), true)
 	os.chdir(app.vroot)!
 	println('Updating V...')
+	previous_checkout_hash := version.githash(app.vroot) or { '' }
 	app.update_from_master()
-	if !app.update_tcc() {
+	tcc_updated := app.update_tcc() or {
 		app.show_current_v_version()
 		eprintln('Updating TCC *failed*.')
 		eprintln('Try running `${get_tcc_update_cmd()}` .')
 		exit(1)
 	}
 	current_v_hash := app.current_v_hash() or {
-		// A fallback-built tool can restore a missing primary compiler at its own
-		// revision. An existing compiler with an unknown revision must rebuild.
+		// Rebuild an existing compiler with an unknown revision.
 		if !os.exists(app.current_vexe_path()) { @VCURRENTHASH } else { '' }
 	}
 	current_hash_from_filesystem := version.githash(vroot) or { '' }
+	mut needs_cache_wipe := tcc_updated || previous_checkout_hash == ''
+		|| previous_checkout_hash != current_hash_from_filesystem
 	if !app.skip_current && !app.is_prod && !app.skip_v_self
 		&& current_v_hash != '' && current_hash_from_filesystem != ''
 		&& current_v_hash == current_hash_from_filesystem {
 		println('V is already updated.')
 		current_vexe_path := app.current_vexe_path()
-		if !os.exists(current_vexe_path) {
+		missing_compiler := !os.exists(current_vexe_path)
+		if missing_compiler {
 			eprintln('`${current_vexe_path}` is missing, trying `${get_make_cmd_name()}` to restore it...')
 			if !app.make('') {
 				app.show_current_v_version()
@@ -116,8 +135,7 @@ fn main() {
 				exit(1)
 			}
 		}
-		app.show_current_v_version()
-		app.report_skills()
+		app.finish_update(needs_cache_wipe || missing_compiler)
 		return
 	}
 	if os.user_os() == 'windows' {
@@ -131,6 +149,7 @@ fn main() {
 			eprintln('Try running `${get_make_cmd_name()}` .')
 			exit(1)
 		}
+		needs_cache_wipe = true
 	} else {
 		println('> compiler sources did not change, not recompiling V.')
 	}
@@ -139,8 +158,66 @@ fn main() {
 		eprintln('`v up` failed. Run `cd ${os.quoted_path(app.vroot)} && ${v_upstream_pull_command()} && ${get_make_cmd_name()}` to finish updating V.')
 		exit(1)
 	}
+	app.finish_update(needs_cache_wipe)
+}
+
+// caller_path makes the cache folder `path`, which the setting `name` holds, absolute from the
+// folder `start` that `v up` was started from, before `v up` enters the checkout. A `..` in it is
+// left for the system to take, as the folder above the one the path has led to so far, through any
+// link on the way: that is how builds and `v wipe-cache` take it, while `os.abs_path` takes it as
+// text. Windows takes `..` as text too, and it takes `C:cache` from the folder that is current on
+// drive `C:`, and `\cache` from the root of the current drive. Windows itself makes such a path and a
+// relative one absolute, all of it at once, as for the wipe; a link that the current folder is, is
+// not followed. A tool that V starts is not told which folder is current on a drive other than the
+// current one, so `Q:cache` is taken from the root of `Q:` there, and not as the wipe takes it. When
+// `start` has no name (it was removed, or a folder above it may not be read), a relative path names
+// no folder that can be told, and `v up` stops.
+fn caller_path(name string, path string, start string) string {
+	// On Windows `os.is_abs_path` takes `\cache` for absolute, which is another folder after a change
+	// of drive. Elsewhere `winpath` gives the path as it is.
+	separators := [u8(`\\`), `/`]
+	no_drive := path.len > 0 && path[0] in separators && !(path.len > 1 && path[1] in separators)
+	full := if no_drive || !os.is_abs_path(path) { winpath.absolute_path(path) } else { path }
+	if os.is_abs_path(full) {
+		return full
+	}
+	if start == '' {
+		eprintln('v up: ${name} holds the relative path `${path}`, and the folder `v up` was started from has no name (it was removed, or a folder above it may not be read), so there is no telling which folder that is.')
+		exit(1)
+	}
+	return start.trim_right(os.path_separator) + os.path_separator + path
+}
+
+// finish_update reports the result and clears caches only when the update requires it.
+// On Windows, the launcher cleans caches after this executable exits.
+fn (app App) finish_update(needs_cache_wipe bool) {
+	// Private handshake; keep in sync with cmd/v/toolcache.v.
+	deferred_wipe_exit_code := 80
 	app.show_current_v_version()
+	defer_cleanup := $if windows {
+		os.getenv('VUP_DEFER_CACHE_WIPE') == '1'
+	} $else {
+		false
+	}
+	if needs_cache_wipe && !defer_cleanup {
+		app.wipe_cache()
+	}
 	app.report_skills()
+	app.report_fmt_hook()
+	if needs_cache_wipe && defer_cleanup {
+		exit(deferred_wipe_exit_code)
+	}
+}
+
+fn (app App) wipe_cache() {
+	result := os.exec([app.current_vexe_path(), 'wipe-cache'])
+	if result.output != '' {
+		println(result.output.trim_space())
+	}
+	if result.exit_code != 0 {
+		eprintln('v up: wiping caches failed; try running `v wipe-cache`.')
+		exit(1)
+	}
 }
 
 // skills_refresh_hint is what the report tells the user to run.
@@ -208,6 +285,47 @@ fn (app App) report_skills() {
 	}
 }
 
+// report_fmt_hook suggests the pre-commit hook when it would help and is
+// missing: the V checkout holds V files but no hook is installed there.
+// Silent otherwise, so routine `v up` runs stay quiet.
+fn (app App) report_fmt_hook() {
+	top := git_top_level(app.vroot) or { return }
+	if os.exists(os.join_path(top, '.git', 'hooks', 'pre-commit')) {
+		return
+	}
+	if !dir_has_v_files(top) {
+		return
+	}
+	println('Tip: run `v git-fmt-hook install` inside a git repository to format V files automatically before every commit.')
+}
+
+// git_top_level climbs from `start` to the nearest directory holding `.git`.
+fn git_top_level(start string) ?string {
+	mut dir := os.abs_path(start)
+	for _ in 0 .. 255 {
+		if os.is_dir(os.join_path(dir, '.git')) {
+			return dir
+		}
+		parent := os.dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return none
+}
+
+// dir_has_v_files reports whether `dir` itself holds V source files. Only the
+// top level is listed: cheap, and enough to tell a V project from elsewhere.
+fn dir_has_v_files(dir string) bool {
+	for entry in os.ls(dir) or { return false } {
+		if entry.ends_with('.v') || entry.ends_with('.vsh') {
+			return true
+		}
+	}
+	return false
+}
+
 // refresh_skills hands the refresh to `v skills`, which owns the rule for what
 // may be overwritten, so the rule is stated and tested in one place.
 //
@@ -260,12 +378,18 @@ fn v_upstream_pull_command() string {
 	return 'git pull --rebase ${v_upstream_url} ${v_upstream_branch}'
 }
 
-fn (app App) update_tcc() bool {
+// update_tcc returns whether TCC changed. Unknown revisions require cache cleanup too.
+fn (app App) update_tcc() !bool {
+	$if windows && arm64 {
+		app.vprintln('> Windows ARM64 uses MSVC; no bundled TCC update is needed.')
+		return false
+	}
 	command := get_tcc_update_cmd()
 	if os.user_os() != 'windows' {
 		make_sure_cmd_is_available(get_tcc_make_cmd_name())
 	}
-	println('> updating TCC ...')
+	println('> checking for TCC updates ...')
+	old_revision := tcc_revision()
 	result := os.exec(if os.user_os() == 'windows' && command == 'makev.bat' {
 		['cmd.exe', '/d', '/c', 'makev.bat']
 	} else {
@@ -274,11 +398,33 @@ fn (app App) update_tcc() bool {
 	if result.exit_code != 0 {
 		eprintln('> `${command}` failed:')
 		eprintln(result.output)
-		return false
+		return error('failed to update TCC')
 	}
 	app.vprintln(result.output)
-	println('> done updating TCC.')
-	return true
+	new_revision := tcc_revision()
+	if new_revision == '' {
+		println('> done updating TCC.')
+	} else if new_revision == old_revision {
+		println('> TCC is already up to date.')
+	} else {
+		println('> updated TCC to ${new_revision#[..7]}.')
+	}
+	return old_revision == '' || new_revision == '' || old_revision != new_revision
+}
+
+// tcc_revision returns the commit of the bundled TCC checkout, or '' when there is
+// no such checkout or git cannot read it.
+fn tcc_revision() string {
+	tcc_dir := os.join_path('thirdparty', 'tcc')
+	// Without its own .git, git would report the revision of the V checkout around it.
+	if !os.exists(os.join_path(tcc_dir, '.git')) {
+		return ''
+	}
+	result := os.exec(['git', '-C', tcc_dir, 'rev-parse', 'HEAD'])
+	if result.exit_code != 0 {
+		return ''
+	}
+	return result.output.trim_space()
 }
 
 // compiler_sources_unchanged checks whether nothing the compiler is built from
@@ -312,8 +458,11 @@ fn (app App) recompile_v() bool {
 	// `os.system` does preserve redirected stdout and stderr through `_wsystem`.
 	mut self_exit_code := -1
 	$if windows {
-		self_exit_code = os.system_args([vexe_path, ...(os.split_args(opts) or { panic(err) }),
-			'self'])
+		opts_args := os.split_args(opts) or { panic(err) }
+		mut self_args := [vexe_path]
+		self_args << opts_args
+		self_args << 'self'
+		self_exit_code = os.system_args(self_args)
 	} $else {
 		mut self_process := os.new_process(vexe_path)
 		self_process.set_args(if app.is_prod { ['-prod', 'self'] } else { ['self'] })
@@ -351,11 +500,18 @@ fn (app App) recompile_vup() bool {
 fn (app App) make(_vself string) bool {
 	println('> running make ...')
 	make := get_make_cmd_name()
-	make_result := os.exec(if os.user_os() == 'windows' {
-		['cmd.exe', '/d', '/c', 'makev.bat']
-	} else {
-		[make]
-	})
+	mut command := []string{}
+	$if windows && arm64 {
+		command = ['pwsh', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+			os.join_path(app.vroot, 'cmd', 'tools', 'builders', 'windows_arm64_release.ps1')]
+	} $else {
+		command = if os.user_os() == 'windows' {
+			['cmd.exe', '/d', '/c', 'makev.bat']
+		} else {
+			[make]
+		}
+	}
+	make_result := os.exec(command)
 	if make_result.exit_code != 0 {
 		eprintln('> ${make} failed:')
 		eprintln('> make output:')
@@ -424,17 +580,6 @@ fn (app App) current_vbackup_name() string {
 }
 
 fn (app App) current_vexe_path() string {
-	// The V3 dispatcher delegates building `vup` to `v1_fallback`. In that case
-	// @VEXE identifies the fallback, but `v up` must inspect and rebuild the main
-	// compiler next to it.
-	if os.file_name(app.vexe) in ['v1_fallback', 'v1_fallback.exe'] {
-		primary_vexe := os.join_path_single(app.vroot, if os.user_os() == 'windows' {
-			'v.exe'
-		} else {
-			'v'
-		})
-		return primary_vexe
-	}
 	if os.exists(app.vexe) {
 		return app.vexe
 	}
@@ -501,6 +646,9 @@ fn (app App) install_git() {
 }
 
 fn get_make_cmd_name() string {
+	$if windows && arm64 {
+		return 'cmd/tools/builders/windows_arm64_release.ps1'
+	}
 	if os.user_os() == 'windows' {
 		return 'makev.bat'
 	}

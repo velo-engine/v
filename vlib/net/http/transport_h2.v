@@ -171,6 +171,7 @@ fn h2_dial_probe_ssl(req &Request, host string, port int) !H2ProbeResult {
 	if req.read_timeout > 0 {
 		ssl_conn.set_read_timeout(req.read_timeout)
 	}
+	ssl_conn.set_write_timeout(req.write_timeout)
 	if ssl_conn.negotiated_alpn() != 'h2' {
 		return H2ProbeResult{
 			is_h2:     false
@@ -294,6 +295,9 @@ fn (mut t Transport) h2_dial_and_do(req &Request, key string, raw string, method
 			}
 			resp, reusable := conn.exchange(req, raw) or {
 				conn.close_conn()
+				if err is ResponseDecompressionLimitError || err is ResponseContentEncodingLayerLimitError {
+					return err
+				}
 				// Past the TLS handshake the request bytes may have been
 				// (partially) written; a non-idempotent method must not be
 				// replayed by the outer retry loop, mirroring
@@ -320,6 +324,9 @@ fn (mut t Transport) h2_dial_and_do(req &Request, key string, raw string, method
 		}
 		resp, reusable := conn.exchange(req, raw) or {
 			conn.close_conn()
+			if err is ResponseDecompressionLimitError || err is ResponseContentEncodingLayerLimitError {
+				return err
+			}
 			// Past the TLS handshake the request bytes may have been (partially)
 			// written; a non-idempotent method must not be replayed by the outer
 			// retry loop, mirroring tls_fresh_round_trip's own error handling.
@@ -369,6 +376,7 @@ fn (mut t Transport) h2_dial_and_do(req &Request, key string, raw string, method
 	}
 	mut mux := new_h2_mux_conn(transport, close_transport)
 	t.h2_conns[key] = mux
+	t.start_idle_reaper_locked()
 	t.h2_dial_id[key] = dial_id
 	t.key_proto[key] = 2
 	t.dialing.delete(key)
@@ -390,6 +398,9 @@ fn (mut t Transport) h2_dial_and_do(req &Request, key string, raw string, method
 	call.mu.unlock()
 	call.cv.broadcast()
 	if orphan != unsafe { nil } {
+		// Let an idle reader stop on its next timeout instead of repeatedly
+		// taking the TLS I/O lock while release() waits to close the transport.
+		orphan.shutdown_when_idle()
 		orphan.release()
 	}
 	if evicted.h1 != unsafe { nil } {
@@ -485,11 +496,17 @@ fn (mut t Transport) h2_use_h1_pool_or_dial(req &Request, key string, raw string
 	h1conn.refresh_timeouts(req)
 	resp, reusable := h1conn.exchange(req, raw) or {
 		h1conn.close_conn()
+		if err is ResponseDecompressionLimitError || err is ResponseContentEncodingLayerLimitError {
+			return err
+		}
 		// Mirrors round_trip's own stale-pooled-connection handling: a
 		// reused connection that fails is drained by falling through to a
-		// fresh dial, except a non-idempotent method must not be replayed.
+		// fresh dial, unless replay is unsafe or retries are disabled.
 		if !transport_is_idempotent(method) {
 			return error_with_code(err.msg(), transport_err_unsafe_retry)
+		}
+		if req.max_retries <= 0 {
+			return err
 		}
 		return t.tls_fresh_round_trip(req, key, raw, method, host, port, path, data, header)
 	}
@@ -534,5 +551,9 @@ fn do_h2(req &Request, mut conn H2MuxConn, method Method, host string, port int,
 	if req.on_finish != unsafe { nil } {
 		req.on_finish(req, u64(h2resp.body.len))!
 	}
-	return h2_response_to_http(h2resp)
+	return h2_response_to_http(h2resp,
+		raw_body:                     req.raw_response_body
+		max_total_decompressed_bytes: req.max_total_decompressed_bytes
+		stop_copying_limit:           req.stop_copying_limit
+	)
 }

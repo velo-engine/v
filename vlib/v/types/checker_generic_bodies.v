@@ -1,5 +1,6 @@
 module types
 
+import os
 import v.flat
 
 // A check and a build check the body of a generic function whose type
@@ -9,7 +10,9 @@ import v.flat
 // is wrong with one of them is wrong with the function: `e = x` for `x T` with
 // `T Number` and `e int`, as `f64` is not an `int`. The body of a generic
 // function with a type parameter without a constraint is left to its
-// instances, as before: V checks those.
+// instances, as before: V checks those. Only what it uses of another module
+// that is private there is reported for the function itself, in the program's
+// own files (check_generic_fn_body_visibility).
 
 // check_generic_fn_body checks the body of the generic function `node`, whose
 // type parameters are `params`, when they all have a constraint. The body is
@@ -18,20 +21,33 @@ import v.flat
 // their errors come back. The checks against the constraints report what a
 // member or an operator of a type parameter does wrong
 // (checker_generic_constraints.v): a statement with one of those errors gets
-// no other.
-fn (mut tc TypeChecker) check_generic_fn_body(node flat.Node, fn_idx int, params map[string]bool) {
+// no other. With a type parameter without a constraint, only the uses of what
+// is private to another module are reported.
+fn (mut tc TypeChecker) check_generic_fn_body(node flat.Node, fn_idx int, params map[u32]bool) {
 	if params.len == 0 {
 		return
 	}
+	// Direct checker clients can bypass check_semantics_opt. Warm the parent
+	// before making body forks, whose private scan results do not flow back.
+	tc.comptime_methods_loop_exists()
 	constraints := tc.generic_constraints_of(node)
 	for name, _ in params {
 		if name !in constraints {
+			// As the check of its instances, for the program's own functions: a
+			// library function that the program reaches costs it no check here.
+			if tc.diagnostic_files.len == 0 || tc.cur_file in tc.diagnostic_files {
+				tc.check_generic_fn_body_visibility(node, fn_idx, params)
+			}
 			return
 		}
 	}
+	// Fixture mode defers constrained-body diagnostics, but module privacy also applies there.
+	if !tc.check_generic_bodies {
+		return
+	}
 	// With its type parameters open, the checker says of a statement that does
 	// not depend on them what it says in every instance.
-	open := tc.check_generic_fn_body_as(node, fn_idx, map[string]string{})
+	open := tc.check_generic_fn_body_as(node, fn_idx, map[u32]u32{})
 	dependent := tc.type_param_dependent_names(node, params)
 	mut statements := map[int]bool{}
 	for notice in open.notices {
@@ -54,6 +70,25 @@ fn (mut tc TypeChecker) check_generic_fn_body(node flat.Node, fn_idx int, params
 		}
 		return
 	}
+	// Opt-in diagnostics for constrained branches whose expected witness is absent.
+	// This changes neither the checked instances nor the errors returned to callers.
+	trace_name := os.getenv('V3_GENERIC_BODY_TRACE')
+	trace_body := trace_name != '' && (trace_name == '1' || node.value.contains(trace_name))
+	if trace_body {
+		classes := tc.type_param_branch_classes(node, texts, constraints)
+		for name, options in texts {
+			mut group_texts := []string{}
+			for group in classes[name] {
+				group_texts << group.map(flat.source_type_name(it)).join('|')
+			}
+			name_text := flat.source_type_name(name)
+			option_texts := options.map(flat.source_type_name(it))
+			condition_texts := tc.comptime_conditions_on(node, name, texts.keys())
+			eprintln('generic-body ${node.value} ${name_text}')
+			eprintln('  options: ${option_texts}; groups: ${group_texts}')
+			eprintln('  conditions: ${condition_texts}')
+		}
+	}
 	reported := tc.statements_with_errors(fn_idx)
 	mut independent := map[string]bool{}
 	for err in open.errors {
@@ -63,8 +98,29 @@ fn (mut tc TypeChecker) check_generic_fn_body(node flat.Node, fn_idx int, params
 	// in every check that found it there.
 	mut at_position := map[string]int{}
 	mut found := []GenericBodyError{}
-	for combination in tc.generic_body_combinations(node, texts, constraints) {
+	combinations := tc.generic_body_combinations(node, texts, constraints)
+	if trace_body {
+		eprintln('generic-body ${node.value}: ${combinations.len} selected combinations')
+	}
+	for combination in combinations {
 		instance := tc.check_generic_fn_body_as(node, fn_idx, closed_type_param_texts(combination))
+		if trace_body {
+			mut chosen := []string{}
+			mut all_float := true
+			for name in texts.keys() {
+				actual := flat.source_type_name(combination[name])
+				chosen << '${flat.source_type_name(name)}=${actual}'
+				if actual !in ['f32', 'f64'] {
+					all_float = false
+				}
+			}
+			if all_float {
+				eprintln('generic-body ${node.value}: ${chosen.join(', ')} errors=${instance.errors.len}')
+				for err in instance.errors {
+					eprintln('generic-body diagnostic: ${err.msg}')
+				}
+			}
+		}
 		for err in instance.errors {
 			statement := tc.enclosing_body_statement(err.node, fn_idx) or { continue }
 			if reported[int(statement)] {
@@ -99,21 +155,60 @@ fn (mut tc TypeChecker) check_generic_fn_body(node flat.Node, fn_idx int, params
 	}
 }
 
+// check_generic_fn_body_visibility checks the body of the generic function
+// `node`, which has a type parameter without a constraint, for what it uses of
+// another module that is private there: a field, a method, a function, a
+// constant or a type. Whether a name is private does not depend on the type
+// parameters, so the body is checked once with them open, as the body of any
+// other function of its module, and only those errors are reported: `s.priv = 1`
+// for `s lib.S` is as wrong in `fn f[T](mut s lib.S, x T)` as in a function
+// without type parameters. A member reached through a type parameter has no
+// type in that check, and is left to the instances with the rest of the body.
+// An undeclared name is wrong in every instance too, so the check also reports
+// an unknown identifier of a statement that does not depend on the type
+// parameters: `arr` in `new_len := arr.len * n` is undefined whether `T` is
+// `int` or `string`.
+fn (mut tc TypeChecker) check_generic_fn_body_visibility(node flat.Node, fn_idx int, params map[u32]bool) {
+	open := tc.check_generic_fn_body_as(node, fn_idx, map[u32]u32{})
+	dependent := tc.type_param_dependent_names(node, params)
+	mut statements := map[int]bool{}
+	for err in open.errors {
+		if is_visibility_error(err.msg)
+			|| (err.kind == .unknown_ident
+				&& !tc.diagnostic_depends_on_type_params(err.node, fn_idx, dependent, params, mut
+					statements)) {
+			tc.errors << err
+		}
+	}
+}
+
+// is_visibility_error reports whether `msg` says that a module uses what is
+// private to another one: a field, a method, a function, a constant, a global
+// or a type.
+fn is_visibility_error(msg string) bool {
+	return msg.ends_with('` is not public') || msg.ends_with('` is private')
+		|| msg.starts_with('cannot access private field `')
+		|| msg.contains('` was declared as private to module `')
+		|| msg.starts_with('cannot stringify private type `')
+		|| msg.starts_with('cannot dump private type `')
+		|| msg.contains('` cannot implement private interface `')
+}
+
 // GenericBodyError is an error that the checks of a generic body found at one
 // place, with the types that each type parameter had in the checks that found
 // it there with the same words.
 struct GenericBodyError {
 	err TypeError
 mut:
-	types map[string][]string
+	types map[u32][]u32
 }
 
 // add_types notes the types of `combination`, a check that found the error.
-fn (mut e GenericBodyError) add_types(combination map[string]string) {
-	for name, text in combination {
-		mut taken := e.types[name] or { []string{} }
-		if text !in taken {
-			taken << text
+fn (mut e GenericBodyError) add_types(combination map[u32]u32) {
+	for name, id in combination {
+		mut taken := (e.types[name] or { []u32{} }).clone()
+		if id !in taken {
+			taken << id
 			e.types[name] = taken
 		}
 	}
@@ -128,7 +223,7 @@ struct GenericBodyDiagnostics {
 // check_generic_fn_body_as checks the body of the generic function `node` in a
 // fork of the checker, with each type parameter that `texts` names as the type
 // written there, or with its type parameters open when it names none.
-fn (tc &TypeChecker) check_generic_fn_body_as(node flat.Node, fn_idx int, texts map[string]string) GenericBodyDiagnostics {
+fn (tc &TypeChecker) check_generic_fn_body_as(node flat.Node, fn_idx int, texts map[u32]u32) GenericBodyDiagnostics {
 	w := tc.checked_generic_fn_body(node, fn_idx, texts, false)
 	return GenericBodyDiagnostics{
 		errors:  w.errors
@@ -140,7 +235,7 @@ fn (tc &TypeChecker) check_generic_fn_body_as(node flat.Node, fn_idx int, texts 
 // of the generic function `node` (see check_generic_fn_body_as); with
 // `keep_placeholders`, it keeps the types that are a type parameter itself too
 // (see placeholder_types).
-fn (tc &TypeChecker) checked_generic_fn_body(node flat.Node, fn_idx int, texts map[string]string, keep_placeholders bool) &TypeChecker {
+fn (tc &TypeChecker) checked_generic_fn_body(node flat.Node, fn_idx int, texts map[u32]u32, keep_placeholders bool) &TypeChecker {
 	mut w := tc.fork_for_parallel_check()
 	w.keep_placeholder_types = keep_placeholders
 	w.fn_context.node_id = fn_idx
@@ -151,20 +246,20 @@ fn (tc &TypeChecker) checked_generic_fn_body(node flat.Node, fn_idx int, texts m
 		// A function without type parameters, whose types name the ones given.
 		w.type_param_texts = texts.clone()
 		w.type_cache.parse_enabled = false
-		w.fn_context.generic_params = []string{}
-		return_text := if node.typ.ends_with('?') && !node.typ.starts_with('?') {
-			node.typ.trim_right('?')
+		w.fn_context.generic_params = []u32{}
+		return_type := if !flat.source_type_shape(node.typ).has(.option_type) {
+			flat.source_type_syntax(node.typ).question_trimmed()
 		} else {
 			node.typ
 		}
-		w.cur_fn_ret_type = w.parse_type(return_text)
+		w.cur_fn_ret_type = w.parse_type(return_type)
 		w.fn_context.return_type = w.cur_fn_ret_type
 	} else {
 		w.fn_context.generic_params = tc.fn_context.generic_params.clone()
 		w.fn_context.return_type = tc.fn_context.return_type
 		w.cur_fn_ret_type = tc.cur_fn_ret_type
 	}
-	w.index_local_decl_rhs(flat.NodeId(fn_idx))
+	w.prepare_local_decl_rhs_index(flat.NodeId(fn_idx))
 	$if ownership ? {
 		w.ownership_begin_fn(node)
 	}
@@ -186,41 +281,41 @@ fn (tc &TypeChecker) checked_generic_fn_body(node flat.Node, fn_idx int, texts m
 // its type parameters as types that their constraints admit (see
 // check_generic_fn_body_as): each of them is its type there, and no parse comes
 // from the cache or goes to it, which holds the types of other functions.
-fn (tc &TypeChecker) parse_type_as_instance(typ string) Type {
-	mut names := []string{cap: tc.type_param_texts.len}
-	mut args := []string{cap: tc.type_param_texts.len}
-	mut name_set := map[string]bool{}
-	for name, text in tc.type_param_texts {
+fn (tc &TypeChecker) parse_type_as_instance(typ_id u32) Type {
+	mut names := []u32{cap: tc.type_param_texts.len}
+	mut args := []u32{cap: tc.type_param_texts.len}
+	mut name_set := map[u32]bool{}
+	for name, text_id in tc.type_param_texts {
 		if tc.type_params_expanding[name] {
 			continue
 		}
 		names << name
-		args << text
+		args << text_id
 		name_set[name] = true
 	}
-	if names.len == 0 || !type_text_names_any(typ, name_set) {
-		_, result := tc.intern_type(tc.parse_type_uncached(typ))
-		return result
+	if names.len == 0 || !type_id_names_any(typ_id, name_set) {
+		_, result := tc.intern_type(tc.parse_type_uncached(typ_id))
+		return *result
 	}
 	// A type parameter that the texts put in still name, `T` of
 	// `[T Comparable[T]]` (see closed_type_param_texts), is open inside them: `T`
 	// is `Comparable[T]`, not `Comparable[Comparable[...]]`. Only this fork
 	// parses with these texts, on one thread.
 	mut fork := unsafe { tc }
-	mut expanding := []string{}
+	mut expanding := []u32{}
 	for name, _ in tc.type_param_texts {
-		mut one := map[string]bool{}
+		mut one := map[u32]bool{}
 		one[name] = true
-		if !tc.type_params_expanding[name] && args.any(type_text_names_any(it, one)) {
+		if !tc.type_params_expanding[name] && args.any(type_id_names_any(it, one)) {
 			fork.type_params_expanding[name] = true
 			expanding << name
 		}
 	}
-	_, result := tc.intern_type(tc.parse_type_uncached(subst_generic_text(typ, args, names)))
+	_, result := tc.intern_type(tc.parse_type_uncached(subst_generic_text(typ_id, args, names)))
 	for name in expanding {
 		fork.type_params_expanding.delete(name)
 	}
-	return result
+	return *result
 }
 
 // instance_type_text is the type that `text` stands for in a `$if` of a generic
@@ -228,25 +323,20 @@ fn (tc &TypeChecker) parse_type_as_instance(typ string) Type {
 // the type of a type parameter, and the type of a value that the `$if` tests,
 // `x` in `$if x is f64`, a parameter declared with a type parameter or a local.
 // Anything else is `text`.
-fn (tc &TypeChecker) instance_type_text(text string) string {
-	if tc.type_param_texts.len == 0 {
-		return text
-	}
-	if instance := tc.type_param_texts[text] {
-		return instance
-	}
+fn (tc &TypeChecker) instance_type_text(text_id u32) u32 {
+	if tc.type_param_texts.len == 0 { return text_id }
+	if instance_id := tc.type_param_texts[text_id] { return instance_id }
+	text := flat.source_type_name(text_id)
 	fn_id := flat.NodeId(tc.fn_context.node_id)
 	if tc.valid_node_id(fn_id) {
 		if param := tc.fn_param_type_param(tc.a.node(fn_id), text, tc.type_param_texts.keys()) {
-			return tc.type_param_texts[param] or { text }
+			return tc.type_param_texts[param] or { text_id }
 		}
 	}
-	if typ := tc.cur_scope.lookup(text) {
-		if typ !is Unknown {
-			return typ.name()
-		}
+	if typ := tc.cur_scope.lookup_id(flat.source_type_id(text)) {
+		if typ !is Unknown { return typ.source_type_id() }
 	}
-	return text
+	return text_id
 }
 
 // ComptimeInTerm is a term `x in [int, $float]` or `T !in [f64]` of a `$if`.
@@ -296,7 +386,7 @@ fn comptime_in_term(cond string) ?ComptimeInTerm {
 fn (tc &TypeChecker) instance_comptime_in_value(term ComptimeInTerm) ?bool {
 	mut matched := false
 	for item in term.items {
-		if tc.comptime_type_matches(term.left, item)? {
+		if tc.comptime_type_matches(flat.source_type_id(term.left), flat.source_type_id(item))? {
 			matched = true
 			break
 		}
@@ -311,17 +401,17 @@ fn (tc &TypeChecker) instance_comptime_in_value(term ComptimeInTerm) ?bool {
 // parameter against, `$if x is User`, whose branch the interface does not take.
 // A type may name a type parameter, its own, `[T Comparable[T]]`, or another,
 // `[C Container[T], T Named]` (see closed_type_param_texts).
-fn (tc &TypeChecker) type_param_instance_texts(node flat.Node, params map[string]bool, constraints map[string]GenericConstraint) ?map[string][]string {
-	mut names := []string{}
+fn (tc &TypeChecker) type_param_instance_texts(node flat.Node, params map[u32]bool, constraints map[u32]GenericConstraint) ?map[u32][]u32 {
+	mut names := []u32{}
 	for name, _ in params {
 		names << name
 	}
-	mut texts := map[string][]string{}
+	mut texts := map[u32][]u32{}
 	for name, _ in params {
 		constraint := constraints[name] or { return none }
-		mut options := []string{}
+		mut options := []u32{}
 		if constraint.is_interface {
-			options << constraint.iface.name
+			options << constraint.iface.source_type_id()
 			for tested in tc.comptime_tested_types(node, name, names) {
 				if tested !in options
 					&& tc.generic_constraint_accepts(constraint, tc.parse_type(tested)) {
@@ -330,10 +420,10 @@ fn (tc &TypeChecker) type_param_instance_texts(node flat.Node, params map[string
 			}
 		} else {
 			for typ in constraint.types {
-				options << typ.name()
+				options << typ.source_type_id()
 			}
 		}
-		if options.len == 0 || options.any(it.len == 0) {
+		if options.len == 0 || options.any(it == 0) {
 			return none
 		}
 		texts[name] = options
@@ -347,9 +437,12 @@ fn (tc &TypeChecker) type_param_instance_texts(node flat.Node, params map[string
 // `$if x in [User, Admin]`, or through a local whose value comes from any type
 // parameter, `y := x` and `$if y is User`; `!is` and `!in` too, whose `$else`
 // is those types. `names` are the type parameters of `node`.
-fn (tc &TypeChecker) comptime_tested_types(node flat.Node, param string, names []string) []string {
-	mut found := []string{}
-	for cond in tc.comptime_conditions_on(node, param, names) {
+fn (tc &TypeChecker) comptime_tested_types(node flat.Node, param_id u32, names []u32) []u32 {
+	mut found := []u32{}
+	// The conditions are source text, with each tested value written as its
+	// type parameter.
+	param := flat.source_type_name(param_id)
+	for cond in tc.comptime_conditions_on(node, param_id, names) {
 		for alternative in cond.split('||') {
 			for part in alternative.split('&&') {
 				mut term := part.trim_space()
@@ -359,8 +452,12 @@ fn (tc &TypeChecker) comptime_tested_types(node flat.Node, param string, names [
 				if in_term := comptime_in_term(term) {
 					if in_term.left == param {
 						for item in in_term.items {
-							if !item.starts_with('$') && item !in found {
-								found << item
+							if item.starts_with('$') {
+								continue
+							}
+							item_id := flat.source_type_id(item)
+							if item_id !in found {
+								found << item_id
 							}
 						}
 					}
@@ -370,9 +467,11 @@ fn (tc &TypeChecker) comptime_tested_types(node flat.Node, param string, names [
 					idx := term.index(op) or { continue }
 					left := term[..idx].trim_space()
 					right := term[idx + op.len..].trim_space()
-					if left == param && right.len > 0 && !right.starts_with('$')
-						&& right !in found {
-						found << right
+					if left == param && right.len > 0 && !right.starts_with('$') {
+						right_id := flat.source_type_id(right)
+						if right_id !in found {
+							found << right_id
+						}
 					}
 					break
 				}
@@ -387,8 +486,8 @@ fn (tc &TypeChecker) comptime_tested_types(node flat.Node, param string, names [
 // parameter, `$if x is User` as `$if T is User`: the one of `names`, the type
 // parameters of `node`, that a parameter is declared with, and `param` for a
 // local whose value comes from any of them, `y := x`.
-fn (tc &TypeChecker) comptime_conditions_on(node flat.Node, param string, names []string) []string {
-	mut name_set := map[string]bool{}
+fn (tc &TypeChecker) comptime_conditions_on(node flat.Node, param u32, names []u32) []string {
+	mut name_set := map[u32]bool{}
 	for name in names {
 		name_set[name] = true
 	}
@@ -408,7 +507,7 @@ fn (tc &TypeChecker) comptime_conditions_on(node flat.Node, param string, names 
 		if current.kind == .comptime_if {
 			mut tested := tc.comptime_tested_params(current.value, node, names, false)
 			for tested_name in comptime_condition_tested_names(current.value) {
-				if tested_name !in tested && tested_name !in name_set
+				if tested_name !in tested && !generic_param_ids_contain_name(names, tested_name)
 					&& tested_name in dependent {
 					tested[tested_name] = param
 				}
@@ -467,30 +566,41 @@ fn comptime_condition_terms(cond string, name string) []string {
 // it: the terms of their conditions on it, `T is f64`, `x in [f32, f64]` or
 // `T !is $float`, split its types into groups that no term tells apart. A group
 // for each type parameter takes a way through every `$if`, its `$else` too.
-fn (tc &TypeChecker) type_param_branch_classes(node flat.Node, texts map[string][]string, constraints map[string]GenericConstraint) map[string][][]string {
+fn (tc &TypeChecker) type_param_branch_classes(node flat.Node, texts map[u32][]u32, constraints map[u32]GenericConstraint) map[u32][][]u32 {
 	names := texts.keys()
-	mut classes := map[string][][]string{}
+	mut classes := map[u32][][]u32{}
 	for name, options in texts {
 		constraint := constraints[name] or {
 			classes[name] = [options.clone()]
 			continue
 		}
-		mut option_names := []string{cap: options.len}
+		mut option_names := []u32{cap: options.len}
 		for option in options {
-			option_names << tc.parse_type(option).name()
+			option_names << tc.parse_type(option).source_type_id()
 		}
 		// The terms that each type meets, a mark for each term.
 		mut marks := []string{len: options.len}
+		// The conditions are source text that spells the type parameter.
+		name_text := flat.source_type_name(name)
 		for cond in tc.comptime_conditions_on(node, name, names) {
-			for term in comptime_condition_terms(cond, name) {
-				met := tc.constraint_condition_term_types(term, name, constraint) or { continue }
+			for term in comptime_condition_terms(cond, name_text) {
+				met := tc.constraint_condition_term_types(term, name_text, constraint) or {
+					continue
+				}
 				for i, option_name in option_names {
-					marks[i] += if met.any(it.name() == option_name) { '1' } else { '0' }
+					mut matches := false
+					for candidate in met {
+						if candidate.source_type_id() == option_name {
+							matches = true
+							break
+						}
+					}
+					marks[i] += if matches { '1' } else { '0' }
 				}
 			}
 		}
 		mut group_of := map[string]int{}
-		mut groups := [][]string{}
+		mut groups := [][]u32{}
 		for i, option in options {
 			if at := group_of[marks[i]] {
 				groups[at] << option
@@ -522,7 +632,7 @@ const generic_body_branch_budget = 4 * generic_body_instance_budget
 // parameters lead to needs three types at once, which the combinations of every
 // two of them may not give; and in it, the other type parameters need their
 // types as well.
-fn (tc &TypeChecker) generic_body_combinations(node flat.Node, texts map[string][]string, constraints map[string]GenericConstraint) []map[string]string {
+fn (tc &TypeChecker) generic_body_combinations(node flat.Node, texts map[u32][]u32, constraints map[u32]GenericConstraint) []map[u32]u32 {
 	mut combinations := type_param_combinations(texts, generic_body_instance_budget)
 	mut count := 1
 	for _, options in texts {
@@ -535,30 +645,50 @@ fn (tc &TypeChecker) generic_body_combinations(node flat.Node, texts map[string]
 		return combinations
 	}
 	names := texts.keys()
-	mut seen := map[string]bool{}
-	for combination in combinations {
-		seen[type_param_combination_key(names, combination)] = true
+	mut seen := map[u64][]int{}
+	for i, combination in combinations {
+		key := type_param_combination_key(names, combination)
+		seen[key] << i
 	}
 	classes := tc.type_param_branch_classes(node, texts, constraints)
 	for combination in type_param_way_combinations(names, classes, generic_body_instance_budget,
 		generic_body_branch_budget) {
 		key := type_param_combination_key(names, combination)
-		if key !in seen {
-			seen[key] = true
+		if !type_param_combination_seen(names, combination, combinations, seen[key]) {
+			seen[key] << combinations.len
 			combinations << combination
 		}
 	}
 	return combinations
 }
 
-// type_param_combination_key is `combination` as a text, with its types in the
-// order of `names`.
-fn type_param_combination_key(names []string, combination map[string]string) string {
-	mut key := []string{cap: names.len}
+// type_param_combination_key hashes the spelling IDs of `combination` in the
+// order of `names`. Bucket lookup still verifies every ID before deduplicating.
+fn type_param_combination_key(names []u32, combination map[u32]u32) u64 {
+	mut key := u64(14_695_981_039_346_656_037) ^ u64(names.len)
 	for name in names {
-		key << combination[name]
+		key = (key ^ u64(combination[name])) * u64(1_099_511_628_211)
 	}
-	return key.join('\n')
+	return key
+}
+
+// type_param_combination_seen checks the full ordered spelling IDs in a hash
+// bucket. Indices reference combinations already retained by the caller.
+fn type_param_combination_seen(names []u32, combination map[u32]u32, combinations []map[u32]u32, candidates []int) bool {
+	for index in candidates {
+		previous := combinations[index]
+		mut matches := true
+		for name in names {
+			if combination[name] != previous[name] {
+				matches = false
+				break
+			}
+		}
+		if matches {
+			return true
+		}
+	}
+	return false
 }
 
 // type_param_way_combinations gives the combinations of the types of each way
@@ -567,7 +697,7 @@ fn type_param_combination_key(names []string, combination map[string]string) str
 // they come to at most `branch_budget` all together; else each type of each
 // group one at a time, in each way. Past `budget` ways, the first type of each
 // group stands for it, which takes every way but checks no other type.
-fn type_param_way_combinations(names []string, classes map[string][][]string, budget int, branch_budget int) []map[string]string {
+fn type_param_way_combinations(names []u32, classes map[u32][][]u32, budget int, branch_budget int) []map[u32]u32 {
 	mut sizes := []int{cap: names.len}
 	mut ways := 1
 	for name in names {
@@ -577,9 +707,9 @@ fn type_param_way_combinations(names []string, classes map[string][][]string, bu
 		}
 	}
 	if ways > budget {
-		mut firsts := map[string][]string{}
+		mut firsts := map[u32][]u32{}
 		for name in names {
-			mut first := []string{cap: classes[name].len}
+			mut first := []u32{cap: classes[name].len}
 			for group in classes[name] {
 				first << group[0]
 			}
@@ -587,15 +717,15 @@ fn type_param_way_combinations(names []string, classes map[string][][]string, bu
 		}
 		return type_param_combinations(firsts, budget)
 	}
-	mut way_texts := []map[string][]string{}
+	mut way_texts := []map[u32][]u32{}
 	for way in all_index_rows(sizes) {
-		mut texts := map[string][]string{}
+		mut texts := map[u32][]u32{}
 		for i, name in names {
 			texts[name] = classes[name][way[i]]
 		}
 		way_texts << texts
 	}
-	mut combinations := []map[string]string{}
+	mut combinations := []map[u32]u32{}
 	for texts in way_texts {
 		combinations << type_param_combinations(texts, budget)
 		if combinations.len > branch_budget {
@@ -605,7 +735,7 @@ fn type_param_way_combinations(names []string, classes map[string][][]string, bu
 	if combinations.len <= branch_budget {
 		return combinations
 	}
-	combinations = []map[string]string{}
+	combinations = []map[u32]u32{}
 	for texts in way_texts {
 		mut way_sizes := []int{cap: names.len}
 		for name in names {
@@ -622,8 +752,8 @@ fn type_param_way_combinations(names []string, classes map[string][][]string, bu
 // types (see pairwise_index_rows), what an operation between two of them
 // needs; and when even those are past it, one type parameter at a time through
 // all of its types while the others keep their first.
-fn type_param_combinations(texts map[string][]string, budget int) []map[string]string {
-	mut names := []string{cap: texts.len}
+fn type_param_combinations(texts map[u32][]u32, budget int) []map[u32]u32 {
+	mut names := []u32{cap: texts.len}
 	mut sizes := []int{cap: texts.len}
 	mut count := 1
 	for name, options in texts {
@@ -647,10 +777,10 @@ fn type_param_combinations(texts map[string][]string, budget int) []map[string]s
 
 // index_rows_combinations turns each row of `rows`, an index into the types of
 // each type parameter of `names` in `texts`, into a combination.
-fn index_rows_combinations(names []string, texts map[string][]string, rows [][]int) []map[string]string {
-	mut combinations := []map[string]string{cap: rows.len}
+fn index_rows_combinations(names []u32, texts map[u32][]u32, rows [][]int) []map[u32]u32 {
+	mut combinations := []map[u32]u32{cap: rows.len}
 	for row in rows {
-		mut combination := map[string]string{}
+		mut combination := map[u32]u32{}
 		for i, name in names {
 			combination[name] = texts[name][row[i]]
 		}
@@ -777,10 +907,10 @@ fn one_at_a_time_index_rows(sizes []int) [][]int {
 // `[C Container[T], T Named]` is `Container[Named]`. A type parameter that its
 // own type reaches again, `T` of `[T Comparable[T]]`, stays in it, open (see
 // parse_type_as_instance).
-fn closed_type_param_texts(combination map[string]string) map[string]string {
-	mut closed := map[string]string{}
+fn closed_type_param_texts(combination map[u32]u32) map[u32]u32 {
+	mut closed := map[u32]u32{}
 	for name, text in combination {
-		mut path := map[string]bool{}
+		mut path := map[u32]bool{}
 		path[name] = true
 		closed[name] = close_type_param_text(text, combination, mut path)
 	}
@@ -789,24 +919,20 @@ fn closed_type_param_texts(combination map[string]string) map[string]string {
 
 // close_type_param_text puts into `text` the types of the type parameters of
 // `combination` that it names, but those on `path`, the ones being put in.
-fn close_type_param_text(text string, combination map[string]string, mut path map[string]bool) string {
-	mut names := []string{}
-	mut args := []string{}
+fn close_type_param_text(text_id u32, combination map[u32]u32, mut path map[u32]bool) u32 {
+	mut names := []u32{}
+	mut args := []u32{}
 	for name, other in combination {
-		mut one := map[string]bool{}
+		mut one := map[u32]bool{}
 		one[name] = true
-		if name in path || !type_text_names_any(text, one) {
-			continue
-		}
+		if name in path || !type_id_names_any(text_id, one) { continue }
 		path[name] = true
 		names << name
 		args << close_type_param_text(other, combination, mut path)
 		path.delete(name)
 	}
-	if names.len == 0 {
-		return text
-	}
-	return subst_generic_text(text, args, names)
+	if names.len == 0 { return text_id }
+	return subst_generic_text(text_id, args, names)
 }
 
 // type_param_occurrence_reason says why an error that the checks found, with
@@ -814,21 +940,22 @@ fn close_type_param_text(text string, combination map[string]string, mut path ma
 // function: what the type parameters that decide it were. One that had every
 // type of `texts`, more than one, does not decide it, and is left out; one that
 // has only its interface is any type that implements it.
-fn type_param_occurrence_reason(types map[string][]string, texts map[string][]string, constraints map[string]GenericConstraint) string {
+fn type_param_occurrence_reason(types map[u32][]u32, texts map[u32][]u32, constraints map[u32]GenericConstraint) string {
 	mut parts := []string{}
-	for name, options in texts {
-		taken := types[name] or { continue }
-		constraint := constraints[name] or { continue }
+	for name_id, options in texts {
+		taken := types[name_id] or { continue }
+		constraint := constraints[name_id] or { continue }
+		name := flat.source_type_name(name_id)
 		if options.len > 1 && taken.len >= options.len {
 			continue
 		}
 		if constraint.is_interface {
-			implementers := taken.filter(it != constraint.iface.name)
+			implementers := taken.filter(it != constraint.iface.source_type_id())
 			if implementers.len == 0 || implementers.len < taken.len {
-				parts << '`${name}` is any type that implements `${constraint.name}`'
+				parts << '`${name}` is any type that implements `${constraint.name_text()}`'
 			} else {
 				verb := if implementers.len == 1 { 'implements' } else { 'implement' }
-				parts << 'when `${name}` is ${type_names_text(implementers, 'or')}, which ${verb} `${constraint.name}`'
+				parts << 'when `${name}` is ${type_names_text(implementers, 'or')}, which ${verb} `${constraint.name_text()}`'
 			}
 			continue
 		}
@@ -836,24 +963,24 @@ fn type_param_occurrence_reason(types map[string][]string, texts map[string][]st
 		missing := options.filter(it !in taken)
 		what := if missing.len > 0 && missing.len < taken.len {
 			if missing.len == 1 {
-				'not `${missing[0].all_after_last('.')}`'
+				'not `${flat.source_type_name(flat.source_type_syntax(missing[0]).unqualified())}`'
 			} else {
 				'none of ${type_names_text(missing, 'and')}'
 			}
 		} else {
 			type_names_text(taken, 'or')
 		}
-		parts << 'when `${name}` is ${what}, in its constraint `${constraint.name}`'
+		parts << 'when `${name}` is ${what}, in its constraint `${constraint.name_text()}`'
 	}
 	return parts.join(', and ')
 }
 
 // type_names_text writes `names`, types, as a list joined with `word` before
 // the last one, `f32` or `f64`: past three, the first three and how many more.
-fn type_names_text(names []string, word string) string {
+fn type_names_text(names []u32, word string) string {
 	mut shown := []string{}
 	for name in names#[..3] {
-		shown << '`${name.all_after_last('.')}`'
+		shown << '`${flat.source_type_name(flat.source_type_syntax(name).unqualified())}`'
 	}
 	if names.len > 3 {
 		return '${shown.join(', ')} ${word} ${names.len - 3} more'
@@ -869,15 +996,15 @@ fn type_names_text(names []string, word string) string {
 // `Wrapper[Container[Wrapper[C]]]` of `[C Container[T], T Wrapper[C]]`, as the
 // type parameter that it unfolds, `T`. A type that nests none, `Comparable[T]`,
 // stays.
-fn fold_type_param_expansions(msg string, constraints map[string]GenericConstraint) string {
-	mut names := map[string]bool{}
+fn fold_type_param_expansions(msg string, constraints map[u32]GenericConstraint) string {
+	mut names := map[u32]bool{}
 	for name, _ in constraints {
 		names[name] = true
 	}
 	mut folds := map[string]string{}
 	for name, constraint in constraints {
-		if type_text_names_any(constraint.name, names) {
-			folds[constraint.name] = name
+		if type_id_names_any(constraint.name, names) {
+			folds[constraint.name_text()] = flat.source_type_name(name)
 		}
 	}
 	if folds.len == 0 || !msg.contains('`') {
@@ -905,7 +1032,7 @@ fn fold_type_param_expansions(msg string, constraints map[string]GenericConstrai
 				break
 			}
 		}
-		out << if steps > 1 && text in names { text } else { part }
+		out << if steps > 1 && generic_param_set_has_name(names, text) { text } else { part }
 	}
 	return out.join('`')
 }
@@ -958,14 +1085,18 @@ fn (tc &TypeChecker) first_node_below(id flat.NodeId) int {
 // locals declared from a value that depends on them, as `ys := xs.filter(..)`
 // for `xs []T`. V has no shadowing, so a name stands for one binding in the
 // whole body.
-fn (tc &TypeChecker) type_param_dependent_names(fn_node flat.Node, params map[string]bool) map[string]bool {
-	mut names := params.clone()
+fn (tc &TypeChecker) type_param_dependent_names(fn_node flat.Node, params map[u32]bool) map[string]bool {
+	// The names of the type parameters and of the values that depend on them.
+	mut names := map[string]bool{}
+	for param, _ in params {
+		names[flat.source_type_name(param)] = true
+	}
 	mut roots := []flat.NodeId{}
 	for i in 0 .. fn_node.children_count {
 		child_id := tc.a.child(&fn_node, i)
 		child := tc.a.node(child_id)
 		if child.kind == .param {
-			if child.value.len > 0 && type_text_names_any(child.typ, params) {
+			if child.value.len > 0 && type_id_names_any(child.typ, params) {
 				names[child.value] = true
 			}
 		} else {
@@ -1000,7 +1131,7 @@ fn (tc &TypeChecker) type_param_dependent_names(fn_node flat.Node, params map[st
 					for i in 0 .. node.children_count {
 						param := tc.a.child_node(node, i)
 						if param.kind == .param && param.value.len > 0 && param.value !in names
-							&& type_text_names_any(param.typ, params) {
+							&& type_id_names_any(param.typ, params) {
 							names[param.value] = true
 							changed = true
 						}
@@ -1021,7 +1152,7 @@ fn (tc &TypeChecker) type_param_dependent_names(fn_node flat.Node, params map[st
 
 // any_child_depends reports whether a child of `node` from `first` on, but a
 // block, depends on `names` or `params` (see subtree_depends_on_type_params).
-fn (tc &TypeChecker) any_child_depends(node &flat.Node, first int, names map[string]bool, params map[string]bool) bool {
+fn (tc &TypeChecker) any_child_depends(node &flat.Node, first int, names map[string]bool, params map[u32]bool) bool {
 	for i in first .. node.children_count {
 		child_id := tc.a.child(node, i)
 		if tc.valid_node_id(child_id) && tc.a.node(child_id).kind != .block
@@ -1051,7 +1182,7 @@ fn (tc &TypeChecker) add_declared_names(node &flat.Node, first int, end int, mut
 // the body of the function `fn_idx`, is about a statement that depends on its
 // type parameters: one that names them, or a name in `names`. A diagnostic
 // outside a statement of the body depends on them too: it is not said.
-fn (tc &TypeChecker) diagnostic_depends_on_type_params(id flat.NodeId, fn_idx int, names map[string]bool, params map[string]bool, mut statements map[int]bool) bool {
+fn (tc &TypeChecker) diagnostic_depends_on_type_params(id flat.NodeId, fn_idx int, names map[string]bool, params map[u32]bool, mut statements map[int]bool) bool {
 	statement := tc.enclosing_body_statement(id, fn_idx) or { return true }
 	if depends := statements[int(statement)] {
 		return depends
@@ -1091,7 +1222,7 @@ fn (tc &TypeChecker) enclosing_body_statement(id flat.NodeId, fn_idx int) ?flat.
 // subtree_depends_on_type_params reports whether the node `id`, or a node below
 // it, names a type parameter of `params` or a name of `names`: an identifier,
 // or the text of a type, `T{}`, `[]T{}`, `x as T`, `$if T is f64 {`.
-fn (tc &TypeChecker) subtree_depends_on_type_params(id flat.NodeId, names map[string]bool, params map[string]bool) bool {
+fn (tc &TypeChecker) subtree_depends_on_type_params(id flat.NodeId, names map[string]bool, params map[u32]bool) bool {
 	mut stack := [id]
 	for stack.len > 0 {
 		current := stack.pop()
@@ -1102,11 +1233,11 @@ fn (tc &TypeChecker) subtree_depends_on_type_params(id flat.NodeId, names map[st
 		if node.kind == .ident && node.value in names {
 			return true
 		}
-		if type_text_names_any(node.typ, params) {
+		if type_id_names_any(node.typ, params) {
 			return true
 		}
 		if node.kind !in [.string_literal, .char_literal, .int_literal, .float_literal]
-			&& type_text_names_any(node.value, params) {
+			&& node_value_names_any(node, params) {
 			return true
 		}
 		for i in 0 .. node.children_count {
@@ -1116,23 +1247,44 @@ fn (tc &TypeChecker) subtree_depends_on_type_params(id flat.NodeId, names map[st
 	return false
 }
 
-// type_text_names_any reports whether `text` has a name of `names` among the
-// names it is written with: `T`, `[]T`, `map[string]T`, `Box[T]`, `fn (T) bool`.
-fn type_text_names_any(text string, names map[string]bool) bool {
-	mut start := -1
-	for i := 0; i <= text.len; i++ {
-		is_name_byte := i < text.len && (text[i].is_letter() || text[i].is_digit() || text[i] == `_`)
-		if is_name_byte {
-			if start < 0 {
-				start = i
-			}
-			continue
+// type_id_names_any reports whether the source type names any of `names`.
+fn type_id_names_any(type_id u32, names map[u32]bool) bool {
+	words := flat.source_type_syntax(type_id).words()
+	for name, _ in names {
+		if name in words {
+			return true
 		}
-		if start >= 0 {
-			if text[start..i] in names {
-				return true
-			}
-			start = -1
+	}
+	return false
+}
+
+// source_words_contain_name reports whether `name` is one of `words`, the
+// interned words of a spelling. A name that was never interned is none of them,
+// so the probe must follow the parse that interned `words`.
+@[inline]
+fn source_words_contain_name(words []u32, name string) bool {
+	name_id := flat.source_type_existing_id(name) or { return false }
+	return name_id in words
+}
+
+// source_type_id_is_name reports whether the interned spelling `id` is `name`,
+// without interning a name that no spelling has yet.
+@[inline]
+fn source_type_id_is_name(id u32, name string) bool {
+	name_id := flat.source_type_existing_id(name) or { return false }
+	return name_id == id
+}
+
+// node_value_names_any includes explicit generic call arguments when the node has
+// no separate operand spelling, matching the value_text rendering boundary.
+fn node_value_names_any(node &flat.Node, names map[u32]bool) bool {
+	value_id := node.source_value_id()
+	if value_id != 0 || node.kind != .call {
+		return type_id_names_any(value_id, names)
+	}
+	for arg in node.call_type_args() {
+		if type_id_names_any(arg, names) {
+			return true
 		}
 	}
 	return false

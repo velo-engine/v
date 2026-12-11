@@ -78,9 +78,11 @@ struct DenseArray {
 	key_bytes   int
 	value_bytes int
 mut:
-	cap     int
-	len     int
-	deletes u32 // count
+	cap             int
+	len             int
+	deletes         u32 // count
+	key_alignment   u8
+	value_alignment u8
 	// array allocated (with `cap` bytes) on first deletion
 	// has non-zero element when key deleted
 	all_deleted &u8 = unsafe { nil }
@@ -89,17 +91,19 @@ mut:
 }
 
 @[inline]
-fn new_dense_array(key_bytes int, value_bytes int) DenseArray {
+fn new_dense_array(key_bytes int, value_bytes int, key_alignment u8, value_alignment u8) DenseArray {
 	cap := 8
 	return DenseArray{
-		key_bytes:   key_bytes
-		value_bytes: value_bytes
-		cap:         cap
-		len:         0
-		deletes:     0
-		all_deleted: unsafe { nil }
-		keys:        unsafe { malloc(__at_least_one(u64(cap) * u64(key_bytes))) }
-		values:      unsafe { malloc(__at_least_one(u64(cap) * u64(value_bytes))) }
+		key_bytes:       key_bytes
+		value_bytes:     value_bytes
+		key_alignment:   key_alignment
+		value_alignment: value_alignment
+		cap:             cap
+		len:             0
+		deletes:         0
+		all_deleted:     unsafe { nil }
+		keys:            dense_array_allocate(u64(cap) * u64(key_bytes), key_alignment)
+		values:          dense_array_allocate(u64(cap) * u64(value_bytes), value_alignment)
 	}
 }
 
@@ -146,45 +150,39 @@ fn (mut d DenseArray) reserve(n int) {
 	old_cap := d.cap
 	old_key_size := d.key_bytes * old_cap
 	old_value_size := d.value_bytes * old_cap
-	d.cap = n
 	unsafe {
-		d.keys = realloc_data(d.keys, old_key_size, d.key_bytes * d.cap)
-		// Zero-sized values keep the initial one-byte allocation across growth.
-		if d.value_bytes != 0 {
-			d.values = realloc_data(d.values, old_value_size, d.value_bytes * d.cap)
+		d.keys = dense_array_resize(d.keys, old_key_size, d.key_bytes * n, d.key_alignment)
+		// Zero-sized values retain their initial one-byte allocation across growth.
+		if d.value_bytes != 0 || d.values == nil {
+			d.values = dense_array_resize(d.values, old_value_size, d.value_bytes * n, d.value_alignment)
 		}
 		if d.deletes != 0 {
-			d.all_deleted = realloc_data(d.all_deleted, old_cap, d.cap)
-			vmemset(voidptr(d.all_deleted + d.len), 0, d.cap - d.len)
+			d.all_deleted = realloc_data(d.all_deleted, old_cap, n)
+			vmemset(voidptr(d.all_deleted + d.len), 0, n - d.len)
 		}
 	}
+	// A failed later resize can leave an earlier buffer larger. The committed
+	// capacity must stay within every buffer until all of them have grown.
+	d.cap = n
 }
 
 // Make space to append an element and return index
 // Preallocated arenas retain old buffers, so doubling bounds their cumulative
 // storage and copying. Other allocators use the compact 1.125 growth factor.
 @[inline]
-fn (mut d DenseArray) expand() int {
-	old_cap := d.cap
-	old_key_size := d.key_bytes * old_cap
-	old_value_size := d.value_bytes * old_cap
+fn (mut d DenseArray) reserve_slot() {
 	if d.cap == d.len {
+		mut growth := d.cap >> 3
 		$if prealloc {
-			d.cap += d.cap
-		} $else {
-			d.cap += d.cap >> 3
+			growth = d.cap
 		}
-		unsafe {
-			d.keys = realloc_data(d.keys, old_key_size, d.key_bytes * d.cap)
-			if d.value_bytes != 0 {
-				d.values = realloc_data(d.values, old_value_size, d.value_bytes * d.cap)
-			}
-			if d.deletes != 0 {
-				d.all_deleted = realloc_data(d.all_deleted, old_cap, d.cap)
-				vmemset(voidptr(d.all_deleted + d.len), 0, d.cap - d.len)
-			}
-		}
+		d.reserve(d.cap + int_max(1, growth))
 	}
+}
+
+@[inline]
+fn (mut d DenseArray) expand() int {
+	d.reserve_slot()
 	push_index := d.len
 	unsafe {
 		if d.deletes != 0 {
@@ -216,6 +214,9 @@ mut:
 	cached_hashbits u8
 	// Used for right-shifting out used hashbits
 	shift u8
+	// Callback tags occupy existing padding and preserve custom hash/equality independently.
+	hash_kind u8
+	eq_kind   u8
 	// Array storing key-values (ordered)
 	key_values DenseArray
 	// Pointer to meta-data:
@@ -224,14 +225,16 @@ mut:
 	metas &u32
 	// Extra metas that allows for no ranging when incrementing
 	// index in the hashmap
-	extra_metas     u32
-	has_string_keys bool
-	hash_fn         MapHashFn
-	key_eq_fn       MapEqFn
-	clone_fn        MapCloneFn
-	free_fn         MapFreeFn
+	extra_metas u32
+	hash_fn     MapHashFn
+	key_eq_fn   MapEqFn
+	clone_fn    MapCloneFn
+	free_fn     MapFreeFn
 	// Number of key-values currently in the hashmap
 	count int
+	// Conservative residues of cloned standard string keys; deletions retain a superset.
+	string_length_bits u64
+	string_first_bits  u64
 }
 
 // map is the pointer-sized internal representation of a V `map` type.
@@ -300,13 +303,15 @@ fn map_map_eq(a map, b map) bool {
 	return true
 }
 
-@[inline]
+// The map takes ownership of the cloned buffer through the copied string header.
+@[inline; manualfree]
 fn map_clone_string(dest voidptr, pkey voidptr) {
 	unsafe {
 		s := *&string(pkey)
 		cloned := s.clone()
 		// Use memcpy for native backend compatibility
 		// (*&string(dest)) = cloned doesn't reliably store full struct
+		// The destination owns cloned; autofree must not release the transferred key.
 		vmemcpy(dest, voidptr(&cloned), sizeof(string))
 	}
 }
@@ -357,10 +362,80 @@ fn map_free_string(pkey voidptr) {
 fn map_free_nop(_ voidptr) {
 }
 
+// Classify once when constructing the map; zero preserves custom callbacks.
+@[inline]
+fn map_hash_kind(callback MapHashFn) u8 {
+	return if voidptr(callback) == voidptr(map_hash_string) {
+		u8(1)
+	} else if voidptr(callback) == voidptr(map_hash_int_4) {
+		u8(4)
+	} else if voidptr(callback) == voidptr(map_hash_int_8) {
+		u8(8)
+	} else {
+		u8(0)
+	}
+}
+
+@[inline]
+fn map_eq_kind(callback MapEqFn) u8 {
+	return if voidptr(callback) == voidptr(map_eq_string) {
+		u8(1)
+	} else if voidptr(callback) == voidptr(map_eq_int_4) {
+		u8(4)
+	} else if voidptr(callback) == voidptr(map_eq_int_8) {
+		u8(8)
+	} else {
+		u8(0)
+	}
+}
+
+// The extra bit enables the filter without repeating callback comparisons on reads.
+// A custom clone is excluded because it can change the stored string bytes.
+@[inline]
+fn map_length_filter_eq_kind(hash_fn MapHashFn, key_eq_fn MapEqFn, clone_fn MapCloneFn) u8 {
+	kind := map_eq_kind(key_eq_fn)
+	if kind == 1 && voidptr(hash_fn) == voidptr(map_hash_string)
+		&& voidptr(clone_fn) == voidptr(map_clone_string) {
+		return kind | u8(16)
+	}
+	return kind
+}
+
+@[inline]
+fn map_string_length_bit(key voidptr) u64 {
+	return u64(1) << (u32(unsafe { (&string(key)).len }) & u32(63))
+}
+
+@[inline]
+fn map_string_first_bit(key voidptr) u64 {
+	value := unsafe { &string(key) }
+	first := if value.len == 0 { u8(0) } else { unsafe { value.str[0] } }
+	return u64(1) << (u32(first) & u32(63))
+}
+
+@[inline]
+fn (m &VMapData) rejects_string_key(key voidptr) bool {
+	return m.eq_kind & 16 != 0
+		&& (m.string_length_bits & map_string_length_bit(key) == 0
+			|| m.string_first_bits & map_string_first_bit(key) == 0)
+}
+
+@[inline]
+fn (mut m VMapData) remember_string_key(key voidptr) {
+	if m.eq_kind & 16 == 0 {
+		return
+	}
+	m.string_length_bits |= map_string_length_bit(key)
+	m.string_first_bits |= map_string_first_bit(key)
+	if m.string_length_bits == u64(0xffffffffffffffff)
+		&& m.string_first_bits == u64(0xffffffffffffffff) {
+		// Neither saturated filter can reject another lookup until clear.
+		m.eq_kind &= u8(0xef)
+	}
+}
+
 fn new_map_data(key_bytes int, value_bytes int, hash_fn MapHashFn, key_eq_fn MapEqFn, clone_fn MapCloneFn,
 	free_fn MapFreeFn) &VMapData {
-	// for now assume anything bigger than a pointer is a string
-	has_string_keys := key_bytes > int(sizeof(voidptr))
 	// Arenas retain old metadata slabs, so reserve a modest probe tail before
 	// insertion instead of repeatedly copying the slab to add four entries.
 	mut initial_extra_metas := u32(extra_metas_inc)
@@ -373,11 +448,12 @@ fn new_map_data(key_bytes int, value_bytes int, hash_fn MapHashFn, key_eq_fn Map
 		even_index:      init_even_index
 		cached_hashbits: max_cached_hashbits
 		shift:           init_log_capicity
+		hash_kind:       map_hash_kind(hash_fn)
+		eq_kind:         map_length_filter_eq_kind(hash_fn, key_eq_fn, clone_fn)
 		key_values:      DenseArray{ key_bytes: key_bytes, value_bytes: value_bytes }
 		metas:           unsafe { nil }
 		extra_metas:     initial_extra_metas
 		count:           0
-		has_string_keys: has_string_keys
 		hash_fn:         hash_fn
 		key_eq_fn:       key_eq_fn
 		clone_fn:        clone_fn
@@ -387,31 +463,45 @@ fn new_map_data(key_bytes int, value_bytes int, hash_fn MapHashFn, key_eq_fn Map
 
 fn new_map_with_dense_array(key_bytes int, value_bytes int, hash_fn MapHashFn, key_eq_fn MapEqFn,
 	clone_fn MapCloneFn, free_fn MapFreeFn, key_values DenseArray, metas &u32) map {
-	has_string_keys := key_bytes > int(sizeof(voidptr))
-	return map{
-		data: &VMapData{
-			key_bytes:       key_bytes
-			value_bytes:     value_bytes
-			even_index:      init_even_index
-			cached_hashbits: max_cached_hashbits
-			shift:           init_log_capicity
-			key_values:      key_values
-			metas:           unsafe { metas }
-			extra_metas:     extra_metas_inc
-			count:           0
-			has_string_keys: has_string_keys
-			hash_fn:         hash_fn
-			key_eq_fn:       key_eq_fn
-			clone_fn:        clone_fn
-			free_fn:         free_fn
+	mut data := &VMapData{
+		key_bytes:       key_bytes
+		value_bytes:     value_bytes
+		even_index:      init_even_index
+		cached_hashbits: max_cached_hashbits
+		shift:           init_log_capicity
+		hash_kind:       map_hash_kind(hash_fn)
+		eq_kind:         map_length_filter_eq_kind(hash_fn, key_eq_fn, clone_fn)
+		key_values:      key_values
+		metas:           unsafe { metas }
+		extra_metas:     extra_metas_inc
+		count:           0
+		hash_fn:         hash_fn
+		key_eq_fn:       key_eq_fn
+		clone_fn:        clone_fn
+		free_fn:         free_fn
+	}
+	if data.eq_kind & 16 != 0 {
+		for i in 0 .. key_values.len {
+			if key_values.has_index(i) {
+				data.remember_string_key(key_values.key(i))
+			}
 		}
 	}
+	return map{ data: data }
 }
 
 fn new_map(key_bytes int, value_bytes int, hash_fn MapHashFn, key_eq_fn MapEqFn, clone_fn MapCloneFn, free_fn MapFreeFn) map {
 	return map{
 		data: new_map_data(key_bytes, value_bytes, hash_fn, key_eq_fn, clone_fn, free_fn)
 	}
+}
+
+fn new_map_aligned(key_bytes int, value_bytes int, hash_fn MapHashFn, key_eq_fn MapEqFn,
+	clone_fn MapCloneFn, free_fn MapFreeFn, key_alignment uint, value_alignment uint) map {
+	mut result := new_map(key_bytes, value_bytes, hash_fn, key_eq_fn, clone_fn, free_fn)
+	result.data.key_values.key_alignment = data_alignment_exponent(key_alignment)
+	result.data.key_values.value_alignment = data_alignment_exponent(value_alignment)
+	return result
 }
 
 fn new_map_init(hash_fn MapHashFn, key_eq_fn MapEqFn, clone_fn MapCloneFn, free_fn MapFreeFn, n int, key_bytes int,
@@ -452,6 +542,8 @@ pub fn (mut m map) move() map {
 		m.data = &map_empty_data
 	} else {
 		m.data = new_map_data(m.data.key_bytes, m.data.value_bytes, m.data.hash_fn, m.data.key_eq_fn, m.data.clone_fn, m.data.free_fn)
+		m.data.key_values.key_alignment = r.data.key_values.key_alignment
+		m.data.key_values.value_alignment = r.data.key_values.value_alignment
 	}
 	return r
 }
@@ -467,6 +559,9 @@ fn (mut m VMapData) clear() {
 	if m.metas == unsafe { nil } {
 		return
 	}
+	m.string_length_bits = 0
+	m.string_first_bits = 0
+	m.eq_kind = map_length_filter_eq_kind(m.hash_fn, m.key_eq_fn, m.clone_fn)
 	unsafe {
 		if m.key_values.all_deleted != 0 {
 			free(m.key_values.all_deleted)
@@ -490,20 +585,45 @@ fn (mut m VMapData) clear() {
 fn (m &VMapData) panic_nil_map_hash_fn() {
 	unsafe {
 		p := &u64(m)
-		prev2 := (&u64(usize(m) - usize(16)))[0]
-		prev1 := (&u64(usize(m) - usize(8)))[0]
-		panic('map.hash_fn is nil map_ptr=${usize(m)} key_bytes=${m.key_bytes} value_bytes=${m.value_bytes} even_index=${m.even_index} shift=${m.shift} metas=${usize(m.metas)} prev2=${prev2} prev1=${prev1} w0=${p[0]} w1=${p[1]} w2=${p[2]} w3=${p[3]} w4=${p[4]} w5=${p[5]} w6=${p[6]} w7=${p[7]} hash_fn=${usize(voidptr(m.hash_fn))}')
+		prev2 := (&u64(uint(m) - uint(16)))[0]
+		prev1 := (&u64(uint(m) - uint(8)))[0]
+		panic('map.hash_fn is nil map_ptr=${uint(m)} key_bytes=${m.key_bytes} value_bytes=${m.value_bytes} even_index=${m.even_index} shift=${m.shift} metas=${uint(m.metas)} prev2=${prev2} prev1=${prev1} w0=${p[0]} w1=${p[1]} w2=${p[2]} w3=${p[3]} w4=${p[4]} w5=${p[5]} w6=${p[6]} w7=${p[7]} hash_fn=${uint(voidptr(m.hash_fn))}')
 	}
+}
+
+// keys_equal exposes the standard string comparator to inlining while preserving
+// the callback for all other key representations and custom comparators.
+@[inline]
+fn (m &VMapData) keys_equal(a voidptr, b voidptr) bool {
+	if m.eq_kind & 1 != 0 {
+		return map_eq_string(a, b)
+	}
+	if m.eq_kind == 4 {
+		return map_eq_int_4(a, b)
+	}
+	if m.eq_kind == 8 {
+		return map_eq_int_8(a, b)
+	}
+	return m.key_eq_fn(a, b)
 }
 
 @[inline]
 fn (m &VMapData) key_to_index(pkey voidptr) (u32, u32) {
-	if voidptr(m.hash_fn) == unsafe { nil } {
-		m.panic_nil_map_hash_fn()
+	hash := if m.hash_kind & 1 != 0 {
+		map_hash_string(pkey)
+	} else if m.hash_kind == 4 {
+		map_hash_int_4(pkey)
+	} else if m.hash_kind == 8 {
+		map_hash_int_8(pkey)
+	} else {
+		if voidptr(m.hash_fn) == unsafe { nil } {
+			m.panic_nil_map_hash_fn()
+		}
+		m.hash_fn(pkey)
 	}
-	hash := m.hash_fn(pkey)
 	index := hash & m.even_index
-	meta := ((hash >> m.shift) & hash_mask) | probe_inc
+	// Valid table growth cannot exhaust the 64-bit hash before the u32 index.
+	meta := ((hash >> (m.shift & 63)) & hash_mask) | probe_inc
 	return u32(index), u32(meta)
 }
 
@@ -550,54 +670,92 @@ fn (mut m VMapData) meta_greater(_index u32, _metas u32, kvi u32) {
 }
 
 fn (mut m VMapData) ensure_extra_metas_grow() {
-	size_of_u32 := sizeof(u32)
-	old_mem_size := (m.even_index + 2 + m.extra_metas)
-	m.extra_metas += extra_metas_inc
-	mem_size := (m.even_index + 2 + m.extra_metas)
+	old_words := m.even_index + 2 + m.extra_metas
+	new_words := old_words + extra_metas_inc
 	unsafe {
-		x := realloc_data(byteptr(m.metas), int(size_of_u32 * old_mem_size), int(size_of_u32 * mem_size))
-		m.metas = &u32(x)
-		vmemset(byteptr(m.metas) + (mem_size - extra_metas_inc) * size_of_u32, 0, int(sizeof(u32) * extra_metas_inc))
+		m.metas = &u32(realloc_data(byteptr(m.metas), int(sizeof(u32) * old_words), int(sizeof(u32) * new_words)))
+		vmemset(&m.metas[old_words], 0, int(sizeof(u32) * extra_metas_inc))
 	}
+	m.extra_metas += extra_metas_inc
 }
 
 @[inline]
 fn (mut m VMapData) ensure_extra_metas(probe_count u32) {
 	if (probe_count << 1) == m.extra_metas {
-		size_of_u32 := sizeof(u32)
-		old_mem_size := (m.even_index + 2 + m.extra_metas)
-		m.extra_metas += extra_metas_inc
-		mem_size := (m.even_index + 2 + m.extra_metas)
-		unsafe {
-			x := realloc_data(byteptr(m.metas), int(size_of_u32 * old_mem_size), int(size_of_u32 * mem_size))
-			m.metas = &u32(x)
-			vmemset(byteptr(m.metas) + (mem_size - extra_metas_inc) * size_of_u32, 0, int(sizeof(u32) * extra_metas_inc))
-		}
-		// Should almost never happen
 		if probe_count == 252 {
 			panic('Probe overflow')
 		}
+		m.ensure_extra_metas_grow()
+	}
+}
+
+// When a caller can recover, acquire any space needed by the Robin Hood
+// displacement chain before changing an occupied bucket. Most inserts land
+// directly in an empty slot. Rehash builds an unpublished table.
+fn (mut m VMapData) reserve_insert_metas(start u32, initial u32) {
+	mut index := start
+	mut meta := initial
+	for unsafe { m.metas[index] } != 0 {
+		resident := unsafe { m.metas[index] }
+		if meta > resident {
+			meta = resident
+		}
+		index += 2
+		meta += probe_inc
+		if index + 2 >= m.even_index + 2 + m.extra_metas {
+			m.ensure_extra_metas_grow()
+		}
+	}
+	m.ensure_extra_metas((meta >> hashbits) - 1)
+}
+
+// The metadata table contains only integers. Treat a nil backing allocation as
+// a recoverable memory failure before the new table can be published or used.
+fn map_allocate_metas(bytes int) &u32 {
+	$if gcboehm_opt ? {
+		// malloc_noscan checks the collector result before we clear the block.
+		unsafe {
+			p := malloc_noscan(bytes)
+			vmemset(p, 0, bytes)
+			return &u32(p)
+		}
+	} $else {
+		p := unsafe { vcalloc_noscan(bytes) }
+		if p == unsafe { nil } {
+			_memory_panic(@FN, bytes)
+		}
+		return unsafe { &u32(p) }
 	}
 }
 
 // Insert new element to the map. The element is inserted if its key is
 // not equivalent to the key of any other element already in the container.
 // If the key already exists, its value is changed to the value of the new element.
+@[inline]
 fn (mut m map) set(key voidptr, value voidptr) {
 	m.data.set(key, value)
 }
 
+@[inline]
 fn (mut m VMapData) set(key voidptr, value voidptr) {
 	$if race ? {
 		// Like Go, every insertion is a write of the map, even when it only replaces the
 		// value of an existing key: it races with an unsynchronized `m.len`.
 		racewrite(&m.count)
 	}
+	if m.count == 1 && m.key_values.len == 1 && m.keys_equal(key, m.key_values.key(0)) {
+		unsafe { vmemcpy(m.key_values.value(0), value, m.value_bytes) }
+		return
+	}
+	m.set_general(key, value)
+}
+
+fn (mut m VMapData) set_general(key voidptr, value voidptr) {
 	if m.metas == unsafe { nil } {
 		// Most compiler bookkeeping maps remain empty. Allocate backing storage
 		// only on the first insertion or an explicit reservation.
-		m.key_values = new_dense_array(m.key_bytes, m.value_bytes)
-		m.metas = unsafe { &u32(vcalloc_noscan(sizeof(u32) * (m.even_index + 2 + m.extra_metas))) }
+		m.key_values.reserve(8)
+		m.metas = map_allocate_metas(int(sizeof(u32) * (m.even_index + 2 + m.extra_metas)))
 	}
 	// Integer-based load factor check: equivalent to (2*len)/even_index > 0.8
 	// which simplifies to 5*len > 2*even_index (avoids float ops broken in ARM64 backend)
@@ -610,7 +768,7 @@ fn (mut m VMapData) set(key voidptr, value voidptr) {
 	for meta == unsafe { m.metas[index] } {
 		kv_index := int(unsafe { m.metas[index + 1] })
 		pkey := unsafe { m.key_values.key(kv_index) }
-		if m.key_eq_fn(key, pkey) {
+		if m.keys_equal(key, pkey) {
 			unsafe {
 				pval := m.key_values.value(kv_index)
 				vmemcpy(pval, value, m.value_bytes)
@@ -620,30 +778,61 @@ fn (mut m VMapData) set(key voidptr, value voidptr) {
 		index += 2
 		meta += probe_inc
 	}
-	kv_index := m.key_values.expand()
+	if g_panic_state.top != unsafe { nil } {
+		m.reserve_insert_metas(index, meta)
+	}
+	m.key_values.reserve_slot()
+	kv_index := m.key_values.len
 	unsafe {
 		pkey := m.key_values.key(kv_index)
 		pvalue := m.key_values.value(kv_index)
 		m.clone_fn(pkey, key)
+		m.remember_string_key(pkey)
 		vmemcpy(pvalue, value, m.value_bytes)
 	}
 	m.meta_greater(index, meta, u32(kv_index))
+	if m.key_values.deletes != 0 {
+		unsafe { m.key_values.all_deleted[kv_index] = 0 }
+	}
+	m.key_values.len++
 	m.count++
 }
 
-// Doubles the size of the hashmap
+// expand doubles the hash table. The staged header borrows the keys and values.
+@[manualfree]
 fn (mut m VMapData) expand() {
 	old_cap := m.even_index
-	m.even_index = ((m.even_index + 2) << 1) - 2
-	// Check if any hashbits are left
-	if m.cached_hashbits == 0 {
-		m.shift += max_cached_hashbits
-		m.cached_hashbits = max_cached_hashbits
-		m.rehash()
-	} else {
-		m.cached_rehash(old_cap)
-		m.cached_hashbits--
+	old_metas := m.metas
+	old_extra := m.extra_metas
+	mut grown := VMapData{
+		...m
+		even_index: ((old_cap + 2) << 1) - 2
+		metas:      unsafe { nil }
 	}
+	mut installed := false
+	defer {
+		if !installed {
+			unsafe { free(grown.metas) }
+		}
+	}
+	if grown.cached_hashbits == 0 {
+		grown.shift += max_cached_hashbits
+		grown.cached_hashbits = max_cached_hashbits
+		grown.rehash()
+	} else {
+		grown.cached_rehash(old_metas, old_cap, old_extra)
+		grown.cached_hashbits--
+	}
+	m.even_index = grown.even_index
+	m.shift = grown.shift
+	m.cached_hashbits = grown.cached_hashbits
+	m.extra_metas = grown.extra_metas
+	m.metas = grown.metas
+	installed = true
+	$if prealloc {
+		unsafe { prealloc_discard_pages(old_metas, uint(sizeof(u32)) * uint(old_cap + 2 + old_extra)) }
+	}
+	unsafe { free(old_metas) }
 }
 
 // rehash reconstructs the hash table.
@@ -657,11 +846,19 @@ fn (mut m VMapData) rehash() {
 }
 
 fn (mut m VMapData) reserve_metas(meta_bytes u32) {
-	unsafe {
-		// TODO: use realloc_data here too
-		x := v_realloc(byteptr(m.metas), int(meta_bytes))
-		m.metas = &u32(x)
-		vmemset(m.metas, 0, int(meta_bytes))
+	if isnil(m.metas) {
+		fresh := unsafe { malloc_noscan(int(meta_bytes)) }
+		if isnil(fresh) { _memory_panic(@FN, int(meta_bytes)) }
+		unsafe {
+			vmemset(fresh, 0, int(meta_bytes))
+			m.metas = &u32(fresh)
+		}
+	} else {
+		unsafe {
+			x := v_realloc(byteptr(m.metas), int(meta_bytes))
+			m.metas = &u32(x)
+			vmemset(m.metas, 0, int(meta_bytes))
+		}
 	}
 	for i := 0; i < m.key_values.len; i++ {
 		if !m.key_values.has_index(i) {
@@ -681,23 +878,29 @@ pub fn (mut m map) reserve(n u32) {
 
 fn (mut m VMapData) reserve(n u32) {
 	if m.count == 0 {
-		old_index := m.even_index
-		for u64(n) * 5 > u64(m.even_index) * 2 {
-			m.even_index = ((m.even_index + 2) << 1) - 2
-			if m.cached_hashbits == 0 {
-				m.shift += max_cached_hashbits
-				m.cached_hashbits = max_cached_hashbits
+		mut index := m.even_index
+		mut cached := m.cached_hashbits
+		mut shift := m.shift
+		for u64(n) * 5 > u64(index) * 2 {
+			index = ((index + 2) << 1) - 2
+			if cached == 0 {
+				shift += max_cached_hashbits
+				cached = max_cached_hashbits
 			} else {
-				m.cached_hashbits--
+				cached--
 			}
 		}
-		if m.even_index != old_index || (n > 0 && m.metas == unsafe { nil }) {
+		if index != m.even_index || (n > 0 && m.metas == unsafe { nil }) {
 			// Empty maps have no entries to rehash. Allocate the final metadata
 			// table once instead of zeroing every intermediate doubled table.
-			meta_bytes := sizeof(u32) * (m.even_index + 2 + m.extra_metas)
+			meta_bytes := sizeof(u32) * (index + 2 + m.extra_metas)
 			unsafe {
+				replacement := map_allocate_metas(int(meta_bytes))
 				free(m.metas)
-				m.metas = &u32(vcalloc_noscan(meta_bytes))
+				m.metas = replacement
+				m.even_index = index
+				m.shift = shift
+				m.cached_hashbits = cached
 			}
 		}
 	} else {
@@ -709,21 +912,14 @@ fn (mut m VMapData) reserve(n u32) {
 	if dense_cap > u64(max_int) {
 		panic('map.reserve: max_int will be exceeded')
 	}
-	// DenseArray's geometric growth starts at eight slots.
-	if dense_cap > 0 && dense_cap < 8 {
-		m.key_values.reserve(8)
-	} else {
-		m.key_values.reserve(int(dense_cap))
-	}
+	m.key_values.reserve(int(dense_cap))
 }
 
 // cached_rehashd works like rehash. However, instead of rehashing the
 // key completely, it uses the bits cached in `metas`.
-fn (mut m VMapData) cached_rehash(old_cap u32) {
-	old_metas := m.metas
+fn (mut m VMapData) cached_rehash(old_metas &u32, old_cap u32, old_extra_metas u32) {
 	metasize := int(sizeof(u32) * (m.even_index + 2 + m.extra_metas))
-	m.metas = unsafe { &u32(vcalloc(metasize)) }
-	old_extra_metas := m.extra_metas
+	m.metas = map_allocate_metas(metasize)
 	for i := u32(0); i <= old_cap + old_extra_metas; i += 2 {
 		if unsafe { old_metas[i] } == 0 {
 			continue
@@ -737,10 +933,6 @@ fn (mut m VMapData) cached_rehash(old_cap u32) {
 		index, meta = m.meta_less(index, meta)
 		m.meta_greater(index, meta, kv_index)
 	}
-	$if prealloc {
-		unsafe { prealloc_discard_pages(old_metas, usize(sizeof(u32)) * usize(old_cap + 2 + old_extra_metas)) }
-	}
-	unsafe { free(old_metas) }
 }
 
 // get_and_set is used for assignment operators. If the argument-key
@@ -764,7 +956,7 @@ fn (mut m VMapData) get_and_set(key voidptr, zero voidptr) voidptr {
 			if meta == unsafe { m.metas[index] } {
 				kv_index := int(unsafe { m.metas[index + 1] })
 				pkey := unsafe { m.key_values.key(kv_index) }
-				if m.key_eq_fn(key, pkey) {
+				if m.keys_equal(key, pkey) {
 					pval := unsafe { m.key_values.value(kv_index) }
 					return unsafe { &u8(pval) }
 				}
@@ -781,6 +973,18 @@ fn (mut m VMapData) get_and_set(key voidptr, zero voidptr) voidptr {
 	return unsafe { nil }
 }
 
+// At most two dense slots cost less to compare than to hash and probe.
+// Tombstones are checked even when only one live mapping remains.
+@[inline]
+fn (m &VMapData) small_key_index(key voidptr) int {
+	for i in 0 .. m.key_values.len {
+		if m.key_values.has_index(i) && m.keys_equal(key, m.key_values.key(i)) {
+			return i
+		}
+	}
+	return -1
+}
+
 // If `key` matches the key of an element in the container,
 // the method returns a reference to its mapped value.
 // If not, a zero/default value is returned.
@@ -788,25 +992,47 @@ fn (m &map) get(key voidptr, zero voidptr) voidptr {
 	return m.data.get(key, zero)
 }
 
+@[inline]
 fn (m &VMapData) get(key voidptr, zero voidptr) voidptr {
 	if m.count == 0 {
 		return zero
 	}
+	if m.key_values.len == 1 {
+		if m.keys_equal(key, m.key_values.key(0)) {
+			return m.key_values.value(0)
+		}
+		return zero
+	}
+	return m.get_nonempty(key, zero)
+}
+
+@[inline]
+fn (m &VMapData) get_nonempty(key voidptr, zero voidptr) voidptr {
+	if m.key_values.len <= 2 {
+		i := m.small_key_index(key)
+		if i >= 0 {
+			return m.key_values.value(i)
+		}
+		return zero
+	}
+	if m.rejects_string_key(key) {
+		return zero
+	}
 	mut index, mut meta := m.key_to_index(key)
 	for {
-		if meta == unsafe { m.metas[index] } {
+		stored_meta := unsafe { m.metas[index] }
+		if meta == stored_meta {
 			kv_index := int(unsafe { m.metas[index + 1] })
 			pkey := unsafe { m.key_values.key(kv_index) }
-			if m.key_eq_fn(key, pkey) {
+			if m.keys_equal(key, pkey) {
 				pval := unsafe { m.key_values.value(kv_index) }
 				return unsafe { &u8(pval) }
 			}
+		} else if meta > stored_meta {
+			break
 		}
 		index += 2
 		meta += probe_inc
-		if meta > unsafe { m.metas[index] } {
-			break
-		}
 	}
 	return zero
 }
@@ -819,25 +1045,47 @@ fn (m &map) get_check(key voidptr) voidptr {
 	return m.data.get_check(key)
 }
 
+@[inline]
 fn (m &VMapData) get_check(key voidptr) voidptr {
 	if m.count == 0 {
 		return 0
 	}
+	if m.key_values.len == 1 {
+		if m.keys_equal(key, m.key_values.key(0)) {
+			return m.key_values.value(0)
+		}
+		return 0
+	}
+	return m.get_check_nonempty(key)
+}
+
+@[inline]
+fn (m &VMapData) get_check_nonempty(key voidptr) voidptr {
+	if m.key_values.len <= 2 {
+		i := m.small_key_index(key)
+		if i >= 0 {
+			return m.key_values.value(i)
+		}
+		return 0
+	}
+	if m.rejects_string_key(key) {
+		return 0
+	}
 	mut index, mut meta := m.key_to_index(key)
 	for {
-		if meta == unsafe { m.metas[index] } {
+		stored_meta := unsafe { m.metas[index] }
+		if meta == stored_meta {
 			kv_index := int(unsafe { m.metas[index + 1] })
 			pkey := unsafe { m.key_values.key(kv_index) }
-			if m.key_eq_fn(key, pkey) {
+			if m.keys_equal(key, pkey) {
 				pval := unsafe { m.key_values.value(kv_index) }
 				return unsafe { &u8(pval) }
 			}
+		} else if meta > stored_meta {
+			break
 		}
 		index += 2
 		meta += probe_inc
-		if meta > unsafe { m.metas[index] } {
-			break
-		}
 	}
 	return 0
 }
@@ -849,24 +1097,43 @@ fn (m &map) get_key_check(key voidptr) voidptr {
 	return m.data.get_key_check(key)
 }
 
+@[inline]
 fn (m &VMapData) get_key_check(key voidptr) voidptr {
 	if m.count == 0 {
 		return 0
 	}
+	if m.key_values.len == 1 {
+		if m.keys_equal(key, m.key_values.key(0)) {
+			return m.key_values.key(0)
+		}
+		return 0
+	}
+	return m.get_key_check_nonempty(key)
+}
+
+@[inline]
+fn (m &VMapData) get_key_check_nonempty(key voidptr) voidptr {
+	if m.key_values.len <= 2 {
+		i := m.small_key_index(key)
+		if i >= 0 {
+			return m.key_values.key(i)
+		}
+		return 0
+	}
 	mut index, mut meta := m.key_to_index(key)
 	for {
-		if meta == unsafe { m.metas[index] } {
+		stored_meta := unsafe { m.metas[index] }
+		if meta == stored_meta {
 			kv_index := int(unsafe { m.metas[index + 1] })
 			pkey := unsafe { m.key_values.key(kv_index) }
-			if m.key_eq_fn(key, pkey) {
+			if m.keys_equal(key, pkey) {
 				return unsafe { &u8(pkey) }
 			}
+		} else if meta > stored_meta {
+			break
 		}
 		index += 2
 		meta += probe_inc
-		if meta > unsafe { m.metas[index] } {
-			break
-		}
 	}
 	return 0
 }
@@ -876,24 +1143,46 @@ fn (m &map) exists(key voidptr) bool {
 	return m.data.exists(key)
 }
 
+@[inline]
 fn (m &VMapData) exists(key voidptr) bool {
 	if m.count == 0 {
 		return false
 	}
+	if m.key_values.len == 1 {
+		if m.keys_equal(key, m.key_values.key(0)) {
+			return true
+		}
+		return false
+	}
+	return m.exists_nonempty(key)
+}
+
+@[inline]
+fn (m &VMapData) exists_nonempty(key voidptr) bool {
+	if m.key_values.len <= 2 {
+		i := m.small_key_index(key)
+		if i >= 0 {
+			return true
+		}
+		return false
+	}
+	if m.rejects_string_key(key) {
+		return false
+	}
 	mut index, mut meta := m.key_to_index(key)
 	for {
-		if meta == unsafe { m.metas[index] } {
+		stored_meta := unsafe { m.metas[index] }
+		if meta == stored_meta {
 			kv_index := int(unsafe { m.metas[index + 1] })
 			pkey := unsafe { m.key_values.key(kv_index) }
-			if m.key_eq_fn(key, pkey) {
+			if m.keys_equal(key, pkey) {
 				return true
 			}
+		} else if meta > stored_meta {
+			break
 		}
 		index += 2
 		meta += probe_inc
-		if meta > unsafe { m.metas[index] } {
-			break
-		}
 	}
 	return false
 }
@@ -906,7 +1195,11 @@ fn (mut d DenseArray) delete(i int) {
 		return
 	}
 	if d.deletes == 0 {
-		d.all_deleted = vcalloc(d.cap) // sets to 0
+		bitmap := vcalloc(d.cap)
+		if isnil(bitmap) {
+			_memory_panic('map.delete', d.cap)
+		}
+		d.all_deleted = bitmap
 	}
 	d.deletes++
 	unsafe {
@@ -914,7 +1207,8 @@ fn (mut d DenseArray) delete(i int) {
 	}
 }
 
-// delete removes the mapping of a particular key from the map.
+// delete removes the mapping of a particular key from the map. Compaction
+// prepares replacement storage before removing the key.
 @[unsafe]
 pub fn (mut m map) delete(key voidptr) {
 	unsafe { m.data.delete(key) }
@@ -935,7 +1229,14 @@ fn (mut m VMapData) delete(key voidptr) {
 	for meta == unsafe { m.metas[index] } {
 		kv_index := int(unsafe { m.metas[index + 1] })
 		pkey := unsafe { m.key_values.key(kv_index) }
-		if m.key_eq_fn(key, pkey) {
+		if m.keys_equal(key, pkey) {
+			if m.key_values.compacts_after_delete(kv_index) {
+				m.delete_compacted(kv_index)
+				return
+			}
+			// The first interior deletion can allocate its bitmap. Commit the dense
+			// deletion before changing the sparse table or the public count.
+			m.key_values.delete(kv_index)
 			for (unsafe { m.metas[index + 2] } >> hashbits) > 1 {
 				unsafe {
 					m.metas[index] = m.metas[index + 2] - probe_inc
@@ -944,20 +1245,13 @@ fn (mut m VMapData) delete(key voidptr) {
 				index += 2
 			}
 			m.count--
-			m.key_values.delete(kv_index)
 			unsafe {
 				m.metas[index] = 0
 				m.free_fn(pkey)
 				// Mark key as deleted
 				vmemset(pkey, 0, m.key_bytes)
-			}
-			if m.key_values.len <= 32 {
-				return
-			}
-			// Clean up key_values if too many have been deleted
-			if m.key_values.deletes >= (m.key_values.len >> 1) {
-				m.key_values.zeros_to_end()
-				m.rehash()
+				// Deleted values must not keep their former pointees reachable by the GC.
+				vmemset(m.key_values.value(kv_index), 0, m.value_bytes)
 			}
 			return
 		}
@@ -966,13 +1260,55 @@ fn (mut m VMapData) delete(key voidptr) {
 	}
 }
 
+@[inline]
+fn dense_array_allocate(size u64, alignment u8) &u8 {
+	if alignment == 0 {
+		return unsafe { malloc(__at_least_one(size)) }
+	}
+	return alloc_array_data_aligned(size, uint(1) << alignment, false)
+}
+
+@[inline; unsafe]
+fn dense_array_free(data &u8, alignment u8) {
+	if alignment == 0 {
+		unsafe { free(data) }
+		return
+	}
+	unsafe {
+		header := &ArrayDataHeader(data - array_data_header_size())
+		free(header.allocation)
+	}
+}
+
+@[inline; unsafe]
+fn dense_array_resize(data &u8, previous int, requested int, alignment u8) &u8 {
+	if data == unsafe { nil } {
+		return dense_array_allocate(u64(requested), alignment)
+	}
+	if alignment == 0 {
+		return unsafe { realloc_data(data, previous, requested) }
+	}
+	result := dense_array_allocate(u64(requested), alignment)
+	count := if previous < requested { previous } else { requested }
+	if count > 0 {
+		unsafe { vmemcpy(result, data, count) }
+	}
+	unsafe { dense_array_free(data, alignment) }
+	return result
+}
+
 // keys returns all keys in the map.
 pub fn (m &map) keys() array {
 	return m.data.keys()
 }
 
 fn (m &VMapData) keys() array {
-	mut keys := __new_array(m.count, 0, m.key_bytes)
+	alignment := m.key_values.key_alignment
+	mut keys := if alignment == 0 {
+		__new_array(m.count, 0, m.key_bytes)
+	} else {
+		__new_array_aligned(m.count, 0, m.key_bytes, uint(1) << alignment)
+	}
 	mut item := unsafe { &u8(keys.data) }
 	if m.key_values.deletes == 0 {
 		for i := 0; i < m.key_values.len; i++ {
@@ -1003,7 +1339,12 @@ pub fn (m &map) values() array {
 }
 
 fn (m &VMapData) values() array {
-	mut values := __new_array(m.count, 0, m.value_bytes)
+	alignment := m.key_values.value_alignment
+	mut values := if alignment == 0 {
+		__new_array(m.count, 0, m.value_bytes)
+	} else {
+		__new_array_aligned(m.count, 0, m.value_bytes, uint(1) << alignment)
+	}
 	if m.count == 0 {
 		return values
 	}
@@ -1033,21 +1374,25 @@ fn (m &VMapData) values() array {
 @[unsafe]
 fn (d &DenseArray) clone() DenseArray {
 	res := DenseArray{
-		key_bytes:   d.key_bytes
-		value_bytes: d.value_bytes
-		cap:         d.cap
-		len:         d.len
-		deletes:     d.deletes
-		all_deleted: unsafe { nil }
-		values:      unsafe { nil }
-		keys:        unsafe { nil }
+		key_bytes:       d.key_bytes
+		value_bytes:     d.value_bytes
+		key_alignment:   d.key_alignment
+		value_alignment: d.value_alignment
+		cap:             d.cap
+		len:             d.len
+		deletes:         d.deletes
+		all_deleted:     unsafe { nil }
+		values:          unsafe { nil }
+		keys:            unsafe { nil }
 	}
 	unsafe {
 		if d.deletes != 0 {
 			res.all_deleted = memdup(d.all_deleted, d.cap)
 		}
-		res.keys = memdup(d.keys, d.cap * d.key_bytes)
-		res.values = memdup(d.values, d.cap * d.value_bytes)
+		res.keys = dense_array_allocate(u64(d.cap) * u64(d.key_bytes), d.key_alignment)
+		vmemcpy(res.keys, d.keys, d.cap * d.key_bytes)
+		res.values = dense_array_allocate(u64(d.cap) * u64(d.value_bytes), d.value_alignment)
+		vmemcpy(res.values, d.values, d.cap * d.value_bytes)
 	}
 	return res
 }
@@ -1067,28 +1412,52 @@ pub fn (m &map) clone() map {
 
 @[unsafe]
 fn (m &VMapData) clone() &VMapData {
-	if m.metas == unsafe { nil } {
-		return new_map_data(m.key_bytes, m.value_bytes, m.hash_fn, m.key_eq_fn, m.clone_fn, m.free_fn)
+	// clear() and deleting every key can leave large backing slabs behind.
+	// An empty clone needs its own writable header, but none of that capacity.
+	if m.count == 0 || m.metas == unsafe { nil } {
+		mut result := new_map_data(m.key_bytes, m.value_bytes, m.hash_fn, m.key_eq_fn, m.clone_fn, m.free_fn)
+		result.key_values.key_alignment = m.key_values.key_alignment
+		result.key_values.value_alignment = m.key_values.value_alignment
+		return result
+	}
+	// Reused checker maps can retain a large reservation after their contents
+	// shrink. Rebuilding a sparse clone copies only live entries, in their
+	// original insertion order, rather than all retained slabs and tombstones.
+	if m.even_index >= 128 && u64(m.count) * 8 < u64(m.even_index) {
+		mut compact := new_map_data(m.key_bytes, m.value_bytes, m.hash_fn, m.key_eq_fn,
+			m.clone_fn, m.free_fn)
+		compact.key_values.key_alignment = m.key_values.key_alignment
+		compact.key_values.value_alignment = m.key_values.value_alignment
+		compact.reserve(u32(m.count))
+		for i in 0 .. m.key_values.len {
+			if m.key_values.has_index(i) {
+				compact.set(m.key_values.key(i), m.key_values.value(i))
+			}
+		}
+		return compact
 	}
 	metasize := int(sizeof(u32) * (m.even_index + 2 + m.extra_metas))
 	res := &VMapData{
-		key_bytes:       m.key_bytes
-		value_bytes:     m.value_bytes
-		even_index:      m.even_index
-		cached_hashbits: m.cached_hashbits
-		shift:           m.shift
-		key_values:      unsafe { m.key_values.clone() }
-		metas:           unsafe { &u32(malloc_noscan(metasize)) }
-		extra_metas:     m.extra_metas
-		count:           m.count
-		has_string_keys: m.has_string_keys
-		hash_fn:         m.hash_fn
-		key_eq_fn:       m.key_eq_fn
-		clone_fn:        m.clone_fn
-		free_fn:         m.free_fn
+		key_bytes:          m.key_bytes
+		value_bytes:        m.value_bytes
+		even_index:         m.even_index
+		cached_hashbits:    m.cached_hashbits
+		shift:              m.shift
+		hash_kind:          m.hash_kind
+		eq_kind:            m.eq_kind
+		key_values:         unsafe { m.key_values.clone() }
+		metas:              unsafe { &u32(malloc_noscan(metasize)) }
+		extra_metas:        m.extra_metas
+		count:              m.count
+		string_length_bits: m.string_length_bits
+		string_first_bits:  m.string_first_bits
+		hash_fn:            m.hash_fn
+		key_eq_fn:          m.key_eq_fn
+		clone_fn:           m.clone_fn
+		free_fn:            m.free_fn
 	}
 	unsafe { vmemcpy(res.metas, m.metas, metasize) }
-	if !m.has_string_keys {
+	if m.key_bytes <= int(sizeof(voidptr)) {
 		return res
 	}
 	// clone keys
@@ -1099,6 +1468,88 @@ fn (m &VMapData) clone() &VMapData {
 		m.clone_fn(res.key_values.key(i), m.key_values.key(i))
 	}
 	return res
+}
+
+// map_clone_sharing_keys stores at `dest` a copy of the map at `src` whose keys
+// share their heap bytes with `src` instead of being cloned. Both pointers must
+// address maps of the same type. The copy's entries, index and later insertions
+// are its own; deleting from or freeing it never frees a key, so the keys of
+// `src` must outlive the copy.
+@[unsafe]
+pub fn map_clone_sharing_keys(dest voidptr, src voidptr) {
+	source := unsafe { &map(src) }
+	unsafe {
+		*(&map(dest)) = source.clone_with_shared_keys()
+	}
+}
+
+@[unsafe]
+fn (m &map) clone_with_shared_keys() map {
+	if m.data != unsafe { nil } && m.data != &map_empty_data && m.data.count > 0
+		&& m.data.metas != unsafe { nil } && voidptr(m.data.clone_fn) == voidptr(map_clone_string)
+		&& m.data.even_index >= 128 && u64(m.data.count) * 8 < u64(m.data.even_index) {
+		// A sparse map is compacted as clone() does, but its string keys stay shared.
+		return unsafe { m.compact_clone_sharing_string_keys() }
+	}
+	if m.data == unsafe { nil } || m.data == &map_empty_data || m.data.count == 0
+		|| m.data.metas == unsafe { nil } || m.data.key_bytes <= int(sizeof(voidptr))
+		|| (m.data.even_index >= 128 && u64(m.data.count) * 8 < u64(m.data.even_index)) {
+		return unsafe { m.clone() }
+	}
+	src := m.data
+	metasize := int(sizeof(u32) * (src.even_index + 2 + src.extra_metas))
+	res := &VMapData{
+		key_bytes:          src.key_bytes
+		value_bytes:        src.value_bytes
+		even_index:         src.even_index
+		cached_hashbits:    src.cached_hashbits
+		shift:              src.shift
+		hash_kind:          src.hash_kind
+		eq_kind:            src.eq_kind
+		key_values:         unsafe { src.key_values.clone() }
+		metas:              unsafe { &u32(malloc_noscan(metasize)) }
+		extra_metas:        src.extra_metas
+		count:              src.count
+		string_length_bits: src.string_length_bits
+		string_first_bits:  src.string_first_bits
+		hash_fn:            src.hash_fn
+		key_eq_fn:          src.key_eq_fn
+		clone_fn:           src.clone_fn
+		free_fn:            map_free_nop
+	}
+	unsafe { vmemcpy(res.metas, src.metas, metasize) }
+	return map{
+		data: res
+	}
+}
+
+// map_clone_string_shared stores the source key itself, without cloning its bytes.
+fn map_clone_string_shared(dest voidptr, pkey voidptr) {
+	unsafe { vmemcpy(dest, pkey, sizeof(string)) }
+}
+
+// compact_clone_sharing_string_keys is the sparse-map compaction of
+// VMapData.clone: live entries in their insertion order, at the capacity they
+// need. The copy borrows the string keys, like clone_with_shared_keys, and
+// clones the keys it inserts later.
+@[unsafe]
+fn (m &map) compact_clone_sharing_string_keys() map {
+	src := m.data
+	mut compact := new_map_data(src.key_bytes, src.value_bytes, src.hash_fn, src.key_eq_fn,
+		src.clone_fn, map_free_nop)
+	compact.key_values.key_alignment = src.key_values.key_alignment
+	compact.key_values.value_alignment = src.key_values.value_alignment
+	compact.reserve(u32(src.count))
+	compact.clone_fn = map_clone_string_shared
+	for i in 0 .. src.key_values.len {
+		if src.key_values.has_index(i) {
+			compact.set(src.key_values.key(i), src.key_values.value(i))
+		}
+	}
+	compact.clone_fn = src.clone_fn
+	return map{
+		data: compact
+	}
 }
 
 // free releases all memory resources occupied by the `map`.
@@ -1119,7 +1570,7 @@ pub fn (m &map) free() {
 @[unsafe]
 fn (m &VMapData) free() {
 	$if prealloc {
-		unsafe { prealloc_discard_pages(m.metas, usize(sizeof(u32)) * usize(m.even_index + 2 + m.extra_metas)) }
+		unsafe { prealloc_discard_pages(m.metas, uint(sizeof(u32)) * uint(m.even_index + 2 + m.extra_metas)) }
 	}
 	unsafe { free(m.metas) }
 	unsafe {
@@ -1152,20 +1603,22 @@ fn (m &VMapData) free() {
 		}
 		if m.key_values.keys != nil {
 			$if prealloc {
-				prealloc_discard_pages(m.key_values.keys, usize(m.key_values.cap) * usize(m.key_bytes))
+				prealloc_discard_pages(m.key_values.keys, uint(m.key_values.cap) * uint(m.key_bytes))
 			}
-			free(m.key_values.keys)
+			dense_array_free(m.key_values.keys, m.key_values.key_alignment)
 			m.key_values.keys = nil
 		}
 		if m.key_values.values != nil {
 			$if prealloc {
-				prealloc_discard_pages(m.key_values.values, usize(m.key_values.cap) * usize(m.value_bytes))
+				prealloc_discard_pages(m.key_values.values, uint(m.key_values.cap) * uint(m.value_bytes))
 			}
-			free(m.key_values.values)
+			dense_array_free(m.key_values.values, m.key_values.value_alignment)
 			m.key_values.values = nil
 		}
 		// TODO: the next lines assume that callback functions are static and independent from each particular
 		// map instance. Closures may invalidate that assumption, so revisit when RC for closures works.
+		m.hash_kind = 0
+		m.eq_kind = 0
 		m.hash_fn = nil
 		m.key_eq_fn = nil
 		m.clone_fn = nil
@@ -1177,7 +1630,39 @@ fn (m &VMapData) free() {
 		m.cached_hashbits = 0
 		m.shift = 0
 		m.extra_metas = 0
-		m.has_string_keys = false
+		m.string_length_bits = 0
+		m.string_first_bits = 0
 		m.count = 0
+	}
+}
+
+// Reserve every replacement before removing the key. A denied compaction
+// leaves both lookup and insertion order unchanged and may be retried.
+// The staged header transfers its replacement storage to the map on success.
+@[manualfree]
+fn (mut m VMapData) delete_compacted(index int) {
+	storage := m.key_values.compacted_without(index)
+	mut staged := VMapData{ ...m, key_values: storage, metas: unsafe { nil } }
+	mut committed := false
+	defer {
+		if !committed {
+			unsafe {
+				staged.key_values.free_storage()
+				free(staged.metas)
+			}
+		}
+	}
+	staged.rehash()
+	old_storage := m.key_values
+	old_metas := m.metas
+	m.key_values = staged.key_values
+	m.metas = staged.metas
+	m.extra_metas = staged.extra_metas
+	m.count--
+	committed = true
+	unsafe {
+		m.free_fn(old_storage.key(index))
+		old_storage.free_storage()
+		free(old_metas)
 	}
 }

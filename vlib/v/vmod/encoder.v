@@ -3,10 +3,19 @@ module vmod
 import strings
 
 fn quote(input string) string {
-	if input.contains("'") {
+	if !input.contains("'") {
+		return "'" + input + "'"
+	}
+	if !input.contains('"') {
 		return '"' + input + '"'
 	}
-	return "'" + input + "'"
+	// The value holds both quote kinds, so the delimiter has to be escaped
+	// instead of swapped; Scanner.create_string reads `\'` back as `'`.
+	mut out := "'"
+	for chr in input {
+		out += if chr == `'` { "\\'" } else { chr.ascii_str() }
+	}
+	return out + "'"
 }
 
 fn encode_array(mut b strings.Builder, input []string) {
@@ -29,7 +38,7 @@ fn encode_array(mut b strings.Builder, input []string) {
 	}
 }
 
-// encode serializes manifest metadata, including catalog and workspaces.
+// encode serializes a project manifest to v.mod syntax.
 pub fn encode(manifest Manifest) string {
 	mut b := strings.new_builder(512)
 	b.writeln('Module {')
@@ -49,9 +58,23 @@ pub fn encode(manifest Manifest) string {
 		b.write_string('\trepo_url: ')
 		b.writeln(quote(manifest.repo_url))
 	}
+	if manifest.repo_branch != 'master' {
+		b.write_string('\trepo_branch: ')
+		b.writeln(quote(manifest.repo_branch))
+	}
 	if manifest.author != '' {
 		b.write_string('\tauthor: ')
 		b.writeln(quote(manifest.author))
+	}
+	if manifest.backend != '' {
+		b.write_string('\tbackend: ')
+		b.writeln(quote(manifest.backend))
+	}
+	if manifest.require_vprod {
+		b.writeln('\trequire_vprod: true')
+	}
+	if manifest.value_semantics {
+		b.writeln('\tvalue_semantics: true')
 	}
 	b.write_string('\tdependencies: ')
 	encode_array(mut b, manifest.dependencies)

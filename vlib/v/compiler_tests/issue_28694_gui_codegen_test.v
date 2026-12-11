@@ -10,15 +10,6 @@ fn run_issue_28694_probe(name string, source string, files map[string]string) {
 	defer {
 		os.rmdir_all(temp_dir) or {}
 	}
-	old_report_disabled := os.getenv_opt('V_C_ERROR_BUG_REPORT_DISABLED')
-	os.setenv('V_C_ERROR_BUG_REPORT_DISABLED', '1', true)
-	defer {
-		if value := old_report_disabled {
-			os.setenv('V_C_ERROR_BUG_REPORT_DISABLED', value, true)
-		} else {
-			os.unsetenv('V_C_ERROR_BUG_REPORT_DISABLED')
-		}
-	}
 	os.write_file(os.join_path(temp_dir, 'v.mod'), "Module { name: 'issue_28694' }\n") or {
 		panic(err)
 	}
@@ -34,7 +25,7 @@ fn run_issue_28694_probe(name string, source string, files map[string]string) {
 		'probe'
 	})
 	os.write_file(source_path, source) or { panic(err) }
-	build := os.exec([@VEXE, '-new-compiler', '-nocache', '-o', output_path, source_path])
+	build := os.exec([@VEXE, '-nocache', '-o', output_path, source_path])
 	assert build.exit_code == 0, '${name}: ${build.output}'
 	run := os.exec([output_path])
 	assert run.exit_code == 0, '${name}: ${run.output}'
@@ -89,11 +80,12 @@ pub fn lookup(value u8) u8 {
 fn test_issue_28694_forwarded_c_callbacks() {
 	run_issue_28694_probe('callbacks', '#include "@VMODROOT/callbacks.h"
 
+// C `int` is `i32` in V; V `int` is 64-bit on 64-bit targets.
 @[typedef]
 struct C.GuiCallbacks {
-	on_marked_text fn (&char, int, voidptr)
+	on_marked_text fn (&char, i32, voidptr)
 	on_insert_text fn (&char, voidptr)
-	on_clause      fn (int, int, int, voidptr)
+	on_clause      fn (i32, i32, i32, voidptr)
 }
 
 fn C.gui_invoke_callbacks(callbacks &C.GuiCallbacks, user_data voidptr)
@@ -108,7 +100,7 @@ mut:
 	clause_style  int
 }
 
-fn marked_text(text &char, selection int, data voidptr) {
+fn marked_text(text &char, selection i32, data voidptr) {
 	mut state := unsafe { &CallbackState(data) }
 	state.marked_byte = unsafe { u8(text[0]) }
 	state.selection = selection
@@ -119,16 +111,16 @@ fn insert_text(text &char, data voidptr) {
 	state.inserted_byte = unsafe { u8(text[0]) }
 }
 
-fn clause(start int, end int, style int, data voidptr) {
+fn clause(start i32, end i32, style i32, data voidptr) {
 	mut state := unsafe { &CallbackState(data) }
 	state.clause_start = start
 	state.clause_end = end
 	state.clause_style = style
 }
 
-fn make_callbacks(on_marked_text fn (&char, int, voidptr),
+fn make_callbacks(on_marked_text fn (&char, i32, voidptr),
 	on_insert_text fn (&char, voidptr),
-	on_clause fn (int, int, int, voidptr)) C.GuiCallbacks {
+	on_clause fn (i32, i32, i32, voidptr)) C.GuiCallbacks {
 	return C.GuiCallbacks{
 		on_marked_text: on_marked_text
 		on_insert_text: on_insert_text

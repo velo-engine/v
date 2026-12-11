@@ -42,6 +42,7 @@ carries no 2026-only fields, and vice versa.
 | `server/discover`                                                | ✅ 2026-07-28      |
 | Stateless operation (no handshake, per-request `_meta`)          | ✅ 2026-07-28      |
 | `subscriptions/listen`                                           | ✅ 2026-07-28      |
+| Skills extension (`skills/list`, `skills/get`, `resources/directory/read`) | ✅ 2026-07-28 |
 | Multi Round-Trip Requests (MRTR, `resultType: input_required`)   | ✅ 2026-07-28      |
 | `resultType` on every result                                     | ✅ 2026-07-28      |
 | CacheableResult `ttlMs` / `cacheScope`                           | ✅ 2026-07-28      |
@@ -88,6 +89,14 @@ fn main() {
 	server.serve_stdio()!
 }
 ```
+
+The stdio server and process client each accept frames up to 16 MiB by
+default. Set `ServerConfig.max_stdio_frame_bytes` or
+`ClientConfig.max_stdio_frame_bytes` to override the corresponding inbound
+limit. The limit counts bytes before LF, including any CR in a CRLF delimiter.
+The server returns JSON-RPC error `-32600` with `id: null` for an oversized
+frame and resumes reading at the next line. The client reports the error to
+its caller.
 
 ## Mounting on an existing HTTP server
 
@@ -197,6 +206,35 @@ These block until the client returns the matching JSON-RPC response (or until
 the timeout fires). They are a 2025-11-25 facility; under 2026-07-28 a server
 cannot originate requests at all and uses MRTR instead — see below.
 
+On stdio, the request is written as soon as it is sent, and the answer is read
+by a loop that goes on reading while handlers run, so a tool, resource or prompt
+handler may call these and wait for the answer. The client's next requests are
+handled in order once that handler returns. To react to the client,
+`ServerConfig.notification_handler` sees every notification it sends; a server
+that wants the client's roots asks once the handshake is done and again when
+they change, from another thread so that the client's next requests are not held
+up:
+
+```v oksyntax
+import mcp
+import time
+
+mut server := mcp.new_server(
+	name:                 'demo'
+	version:              '0'
+	notification_handler: fn (ctx mcp.Context, method string, _ string) {
+		if method in ['notifications/initialized', 'notifications/roots/list_changed'] {
+			// asked from another thread, so that the client's next requests
+			// are not held up while it waits
+			spawn fn (ctx mcp.Context) {
+				roots := ctx.list_roots(5 * time.second) or { return }
+				eprintln(roots.roots.map(it.uri))
+			}(ctx)
+		}
+	}
+)
+```
+
 ## Content blocks
 
 Tool, prompt and resource handlers return arrays of MCP content blocks. The
@@ -219,6 +257,79 @@ resource_link := mcp.resource_link_content(mcp.Resource{
 
 Each helper returns a JSON string conforming to the spec's `ContentBlock`
 union (`type: "text" | "image" | "audio" | "resource" | "resource_link"`).
+
+## Skills extension
+
+The [MCP Skills extension][skills-ext] publishes agent skills - directories of
+files with a `SKILL.md` entry - alongside tools and resources, so a host can get
+the instructions for using a server from the server itself.
+
+[skills-ext]: https://skills.extensions.modelcontextprotocol.io/
+
+Turn it on with `enable_skills`, and add directory reads with
+`enable_directory_read`:
+
+```v oksyntax
+import mcp
+
+mut server := mcp.new_server(
+	name:                  'skills-demo'
+	version:               '0.1.0'
+	enable_skills:         true
+	enable_directory_read: true
+)
+```
+
+`add_skill_dir` serves one skill directory. It reads the `SKILL.md` YAML
+frontmatter, digests every file with SHA-256 and serves each as a
+`skill://<prefix>/<name>/<relative-path>` resource; the per-skill limits (512
+files, 16 MiB) are enforced:
+
+```v oksyntax
+import mcp
+
+mut server := mcp.new_server(name: 'skills-demo', version: '0.1.0', enable_skills: true)
+server.add_skill_dir('', 'vlib/v/skills/v-lang')!
+```
+
+`add_skill` registers an entry you built yourself, with a handler that serves its
+files:
+
+```v oksyntax
+import mcp
+
+mut server := mcp.new_server(name: 'skills-demo', version: '0.1.0', enable_skills: true)
+server.add_skill(mcp.Skill{
+	uri:         'skill://demo/SKILL.md'
+	frontmatter: '{"name":"demo","description":"A demo skill"}'
+	resources:   '"dynamic"'
+}, fn (_ mcp.Context, uri string) !mcp.ReadResourceResult {
+	return mcp.ReadResourceResult{
+		contents: [
+			mcp.ResourceContents{
+				uri:       uri
+				mime_type: 'text/markdown'
+				text:      '# Demo'
+			},
+		]
+	}
+})!
+```
+
+On the client, `list_skills`, `get_skill(uri)` and `read_resource_directory(uri)`
+call the extension methods, and `extension(name)` reports what a server declared:
+
+```v oksyntax
+import mcp
+
+fn read_skills(mut client mcp.Client) ! {
+	if declared := client.extension(mcp.skills_extension) {
+		println(declared)
+		skills := client.list_skills()!
+		println(skills.skills.len)
+	}
+}
+```
 
 ## 2026-07-28 stateless mode
 
@@ -377,6 +488,23 @@ On the client, register `roots_handler`, `sampling_handler` and
 requests and retries automatically (up to 8 rounds).
 The client reads the top-level `resultType` regardless of JSON member order or
 formatting; a result without that member is treated as complete.
+
+## FUSE mounts (Linux)
+
+`mcp.fusefs` turns a `Vfs` into a real mount with libfuse3:
+
+```v ignore
+import mcp.fusefs
+import mcp.vfs
+
+mounted, _ := vfs.connect([vfs.ServerSpec{ uri: 'https://example.com/mcp' }], vfs.Config{})!
+fusefs.mount(mounted, '/mnt/mcp')!
+```
+
+The mount is read-only, single threaded and runs in the foreground until
+`fusermount3 -u /mnt/mcp`. It needs the FUSE 3 development files
+(`libfuse3-dev` on Debian/Ubuntu); on other platforms the module still compiles,
+but `mount` returns an error.
 
 ## Streamable HTTP details
 

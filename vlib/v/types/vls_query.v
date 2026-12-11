@@ -89,7 +89,12 @@ struct VlsTarget {
 pub fn (mut tc TypeChecker) vls_answer(q VlsQuery) string {
 	file_id := tc.vls_file_id(q.path) or { return '' }
 	file := tc.a.source_files[file_id] or { return '' }
-	source := os.read_file(file.name) or { return '' }
+	// The text that was parsed: a question's file is completed where it is
+	// being written (see vls_complete_source).
+	source := tc.vls_source(file_id)
+	if source == '' {
+		return ''
+	}
 	// Inlay hints are about the whole file, whatever position comes with them.
 	if q.method == .inlay_hints {
 		return tc.vls_inlay_hints(file_id, source)
@@ -223,7 +228,7 @@ fn (tc &TypeChecker) vls_condition_value_hover_at(file_id int, offset int, sourc
 	}
 	for i in 0 .. decl.children_count {
 		param := tc.a.child_node(&decl, i)
-		if param.kind == .param && param.value == word && param.typ.len > 0 {
+		if param.kind == .param && param.value == word && param.typ != 0 {
 			declared := tc.parse_type(param.typ)
 			if type_contains_unknown(declared) {
 				return tc.vls_generic_value_text(id, word, param.typ)
@@ -325,7 +330,7 @@ fn (tc &TypeChecker) vls_decl_contains_offset(decl flat.Node, offset int) bool {
 	mut return_function_tokens := 0
 	if decl.is_mut {
 		mut return_scanner := scanner.new_scanner(&pref.Preferences{}, .normal)
-		return_scanner.init(unsafe { nil }, decl.typ)
+		return_scanner.init(unsafe { nil }, decl.typ_text())
 		for {
 			return_token := return_scanner.scan()
 			if return_token == .eof { break }
@@ -625,7 +630,7 @@ fn vls_name_span(node flat.Node, source string) ?(int, int) {
 			return start, end
 		}
 		.cast_expr, .struct_init {
-			name := node.value
+			name := node.value_text()
 			if name.len == 0 || start + name.len > end || !vls_holds_at(source, start, name) {
 				return none
 			}
@@ -633,7 +638,7 @@ fn vls_name_span(node flat.Node, source string) ?(int, int) {
 		}
 		.is_expr, .as_expr {
 			// `x is Type`: the type ends the node.
-			name := node.value
+			name := node.value_text()
 			if name.len == 0 || name.len > end - start || !vls_holds_at(source, end - name.len, name) {
 				return none
 			}

@@ -1,6 +1,74 @@
 module arm64
 
 import v.ssa
+import os
+
+fn arm64_constant_shift_words(op ssa.OpCode, width int, unsigned bool, count string) []u32 {
+	mut m := ssa.Module.new()
+	typ := if unsigned { m.type_store.get_uint(width) } else { m.type_store.get_int(width) }
+	count_type := m.type_store.get_int(64)
+	func_id := m.new_function('shift', typ)
+	block := m.add_block(func_id, 'entry')
+	lhs := m.add_value(.argument, typ, 'value', 0)
+	m.func_add_param(func_id, lhs)
+	rhs := m.get_or_add_const(count_type, count)
+	result := m.add_instr(op, block, typ, [lhs, rhs])
+	mut g := Gen.new(m)
+	g.reset_value_slots(&m.funcs[func_id])
+	g.set_stack_slot(lhs, -8)
+	g.set_stack_slot(result, -16)
+	g.gen_instr(result)
+	return g.text_words
+}
+
+fn test_constant_integer_shifts_emit_immediate_instructions() {
+	// ldur x8, [x29, #-8]; lsl/asr/lsr x8, x8, #17; stur x8, [x29, #-16]
+	for i, op in [ssa.OpCode.shl, .ashr, .lshr] {
+		shift := [u32(0xd36fb908), 0x9351fd08, 0xd351fd08][i]
+		assert arm64_constant_shift_words(op, 64, false, '17') == [u32(0xf85f83a8), shift, 0xf81f03a8]
+	}
+}
+
+fn test_constant_left_shift_wraps_to_byte_width() {
+	// ldur; lsl x8, x8, #7; sxtb/ubfx; stur
+	assert arm64_constant_shift_words(.shl, 8, false, '7') == [u32(0xf85f83a8), 0xd379e108, 0x93401d08,
+		0xf81f03a8]
+	assert arm64_constant_shift_words(.shl, 8, true, '7') == [u32(0xf85f83a8), 0xd379e108, 0xd3401d08,
+		0xf81f03a8]
+	// movz x8, #0; stur x8, [x29, #-16]
+	for count in ['8', '64', '-1'] {
+		assert arm64_constant_shift_words(.shl, 8, false, count) == [u32(0xd2800008), 0xf81f03a8]
+	}
+}
+
+fn test_pruning_keeps_exported_bodies_aliases_and_dependencies() {
+	mut m := ssa.Module.new()
+	m.target = ssa.TargetData{ os: 'linux', arch: 'arm64' }
+	i64_type := m.type_store.get_int(64)
+	main_id := m.new_function('main', i64_type)
+	callback := m.new_function('callback', i64_type)
+	helper := m.new_function('helper', i64_type)
+	same_name := m.new_function('same_name', i64_type)
+	unused := m.new_function('unused', i64_type)
+	m.export_aliases['callback'] = 'external_callback'
+	m.export_aliases['same_name'] = 'same_name'
+	answer := m.add_value(.constant, i64_type, '42', 0)
+	for id in [main_id, helper, same_name, unused] {
+		block := m.add_block(id, 'entry')
+		m.add_instr(.ret, block, i64_type, [answer])
+	}
+	block := m.add_block(callback, 'entry')
+	callee := m.add_value(.func_ref, i64_type, 'helper', helper)
+	result := m.add_instr(.call, block, i64_type, [callee])
+	m.add_instr(.ret, block, i64_type, [result])
+	mut g := Gen.new(m)
+	g.prune_unused = true
+	g.gen()
+	for name in ['main', 'callback', 'helper', 'same_name', 'external_callback'] {
+		assert '_' + name in g.macho.sym_by_name, name
+	}
+	assert '_unused' !in g.macho.sym_by_name
+}
 
 fn test_native_main_stack_matches_macos_c_backend() {
 	mut linker := Linker.new(MachOObject.new())
@@ -130,6 +198,7 @@ fn test_aggregate_bitcast_copies_every_word() {
 
 fn test_large_c_variadic_aggregate_passes_its_address() {
 	mut m := ssa.Module.new()
+	m.target = ssa.TargetData{ os: 'macos', arch: 'arm64' }
 	i64_type := m.type_store.get_int(64)
 	large_type := m.type_store.get_tuple([i64_type, i64_type, i64_type])
 	external_id := m.new_function('consume', ssa.TypeID(0))
@@ -310,6 +379,7 @@ fn test_c_f32_homogeneous_float_aggregate_return_uses_simd_registers() {
 
 fn test_literal_c_variadic_string_stores_both_words() {
 	mut m := ssa.Module.new()
+	m.target = ssa.TargetData{ os: 'macos', arch: 'arm64' }
 	i64_type := m.type_store.get_int(64)
 	i32_type := m.type_store.get_int(32)
 	ptr_type := m.type_store.get_ptr(m.type_store.get_int(8))
@@ -339,4 +409,94 @@ fn test_literal_c_variadic_string_stores_both_words() {
 	}
 	assert asm_str_imm(Reg(8), sp, 0) in words
 	assert asm_str_imm(Reg(10), sp, 1) in words
+}
+
+fn float_binop_words(mut m ssa.Module, fop ssa.OpCode, arg_type ssa.TypeID, ret_type ssa.TypeID,
+	a string, b string) []u32 {
+	func_id := m.new_function('caller', ret_type)
+	block_id := m.add_block(func_id, 'entry')
+	lhs := m.add_value(.constant, arg_type, a, 0)
+	rhs := m.add_value(.constant, arg_type, b, 0)
+	result := m.add_instr(fop, block_id, ret_type, [lhs, rhs])
+	mut g := Gen.new(m)
+	g.reset_value_slots(&m.funcs[func_id])
+	g.gen_instr(int(result))
+	g.materialize_text()
+	mut words := []u32{}
+	for i := 0; i < g.macho.text_data.len; i += 4 {
+		words << read_u32_le(g.macho.text_data, i)
+	}
+	return words
+}
+
+fn test_f32_arithmetic_stays_single_precision() {
+	mut m := ssa.Module.new()
+	f32_type := m.type_store.get_float(32)
+	words := float_binop_words(mut m, .fadd, f32_type, f32_type, '1', '2')
+	assert asm_fadd_s(0, 0, 1) in words
+	// The old path widened both operands to f64, operated, and narrowed back;
+	// none of that register traffic should survive for a plain f32 add.
+	assert asm_fadd_d0_d0_d1() !in words
+	assert asm_fcvt_d_s(0, 0) !in words
+	assert asm_fcvt_s_d(0, 0) !in words
+}
+
+fn test_f64_arithmetic_uses_double_precision() {
+	mut m := ssa.Module.new()
+	f64_type := m.type_store.get_float(64)
+	words := float_binop_words(mut m, .fadd, f64_type, f64_type, '1', '2')
+	assert asm_fadd_d0_d0_d1() in words
+	assert asm_fadd_s(0, 0, 1) !in words
+}
+
+fn test_f32_comparison_stays_single_precision() {
+	mut m := ssa.Module.new()
+	f32_type := m.type_store.get_float(32)
+	bool_type := m.type_store.get_int(1)
+	words := float_binop_words(mut m, .lt, f32_type, bool_type, '1', '2')
+	// The operands are f32 even though the comparison's result is not, so FCMP
+	// runs at the operands' width.
+	assert asm_fcmp_s(Reg(0), Reg(1)) in words
+	assert asm_fcmp_d(Reg(0), Reg(1)) !in words
+}
+
+fn test_native_output_writer_preserves_binary_bytes() {
+	path := os.join_path(os.vtmp_dir(), 'arm64-binary-writer-${os.getpid()}.o')
+	defer {
+		os.rm(path) or {}
+	}
+	bytes := [u8(0xCF), 0xFA, 0xED, 0xFE, 0, 10, 13, 26, 255]
+	assert write_file_array_raw(path, bytes)
+	assert os.read_bytes(path)! == bytes
+}
+
+fn test_c_variadic_argument_registers_follow_target_abi() {
+	for target_os in ['macos', 'linux'] {
+		mut m := ssa.Module.new()
+		m.target = ssa.TargetData{ os: target_os, arch: 'arm64' }
+		i64_type := m.type_store.get_int(64)
+		f64_type := m.type_store.get_float(64)
+		external_id := m.new_function('printf', ssa.TypeID(0))
+		m.funcs[external_id].is_c_extern = true
+		m.funcs[external_id].is_variadic = true
+		m.funcs[external_id].variadic_start = 1
+		callee := m.add_value(.func_ref, ssa.TypeID(0), 'printf', external_id)
+		caller := m.new_function('caller', ssa.TypeID(0))
+		block := m.add_block(caller, 'entry')
+		format := m.add_value(.constant, i64_type, '0', 0)
+		integer := m.add_value(.constant, i64_type, '42', 0)
+		float := m.add_value(.constant, f64_type, '3.5', 0)
+		call := m.add_instr(.call, block, ssa.TypeID(0), [callee, format, integer, float])
+		mut g := Gen.new(m)
+		instruction := m.instrs[m.values[call].index]
+		assert g.call_stack_arg_size(instruction) == if target_os == 'linux' { 0 } else { 16 }
+		g.reset_value_slots(&m.funcs[caller])
+		g.gen_call(int(call), instruction)
+		g.materialize_text()
+		mut words := []u32{}
+		for i := 0; i < g.macho.text_data.len; i += 4 {
+			words << read_u32_le(g.macho.text_data, i)
+		}
+		assert (asm_fmov_d_x(0, Reg(9)) in words) == (target_os == 'linux')
+	}
 }

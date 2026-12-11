@@ -7,6 +7,30 @@ import v.pref
 import v.transform
 import v.types
 
+fn test_qualified_selector_names_require_an_identifier_root() {
+	mut a := flat.FlatAst.new()
+	mut b := Builder{ a: &a }
+	for kind in [flat.NodeKind.ident, .index, .call, .prefix, .paren] {
+		root := a.add_node(flat.Node{ kind: kind, value: 'root' })
+		start := a.children.len
+		a.children << root
+		field := a.add_node(flat.Node{ kind: .selector, value: 'field', children_start: start, children_count: 1 })
+		nested_start := a.children.len
+		a.children << field
+		nested := a.add_node(flat.Node{ kind: .selector, value: 'nested', children_start: nested_start, children_count: 1 })
+		assert b.selector_qualified_name(a.nodes[field]) == if kind == .ident {
+			'root.field'
+		} else {
+			''
+		}
+		assert b.selector_qualified_name(a.nodes[nested]) == if kind == .ident {
+			'root.field.nested'
+		} else {
+			''
+		}
+	}
+}
+
 fn test_native_noreturn_calls_terminate_only_their_control_flow_edges() {
 	m := native_thread_test_module('noreturn', 'module main
 fn C.exit(int)
@@ -67,15 +91,12 @@ fn main() {}
 }
 
 fn test_native_field_type_lookup_preserves_containers_through_pointer_receivers() {
-	b := Builder{
-		struct_field_types: {
-			'Checker.ids': 'map[string][]int'
-		}
-	}
+	mut b := Builder{}
+	b.struct_field_types.set('Checker.ids', 'map[string][]int')
 	for receiver in ['Checker', '&Checker', '&&Checker', 'types.Checker', '&types.Checker'] {
-		assert b.field_type_name(receiver, 'ids') == 'map[string][]int'
+		assert flat.source_type_name(b.field_type_name(flat.source_type_id(receiver), 'ids')) == 'map[string][]int'
 	}
-	assert b.field_type_name('&Checker', 'missing') == ''
+	assert b.field_type_name(flat.source_type_id('&Checker'), 'missing') == u32(0)
 }
 
 // test_bench_runtime_stubs_include_macos_rss_helper validates this v3 regression case.
@@ -151,6 +172,54 @@ fn test_char_literal_value_decodes_unicode_and_escapes() {
 	}
 }
 
+fn test_64_bit_integer_constant_casts_use_the_target_type() {
+	path := os.join_path(os.vtmp_dir(), 'ssa_i64_constant_casts_${os.getpid()}.v')
+	defer { os.rm(path) or {} }
+	os.write_file(path, 'fn high_bit() u64 { return u64(9223372036854775808) }
+fn signed_high_bit() i64 { return i64(u64(9223372036854775808)) }
+fn unsigned_again() u64 { return u64(i64(u64(0xffff_ffff_ffff_ffff))) }
+fn dynamic_cast(value i64) u64 { return u64(value) }
+')!
+	mut p := parser.Parser.new(pref.new_preferences())
+	a := p.parse_file(path)
+	assert p.diagnostics.len == 0, p.diagnostics.str()
+	mut tc := types.TypeChecker.new(a)
+	tc.collect(a)
+	_ = tc.check_semantics_opt(false)
+	assert tc.errors.len == 0, tc.errors.str()
+	tc.annotate_types()
+	m := build_with_options(a, map[string]bool{}, &tc, BuildOptions{
+		target: TargetData{ ptr_size: 8 }
+	})
+
+	names := {
+		'high_bit':        '9223372036854775808'
+		'signed_high_bit': '-9223372036854775808'
+		'unsigned_again':  '18446744073709551615'
+	}
+	mut found := 0
+	for f in m.funcs {
+		if f.name !in names && f.name != 'dynamic_cast' {
+			continue
+		}
+		last := m.blocks[f.blocks[0]].instrs.last()
+		ret := m.instrs[m.values[last].index]
+		assert ret.op == .ret
+		result := m.values[ret.operands[0]]
+		typ := m.type_store.types[result.typ]
+		assert typ.kind == .int_t && typ.width == 64
+		assert typ.is_unsigned == (f.name != 'signed_high_bit')
+		if f.name == 'dynamic_cast' {
+			assert result.kind == .instruction && m.instrs[result.index].op == .bitcast
+		} else {
+			assert result.kind == .constant, f.name
+			assert result.name == names[f.name], f.name
+		}
+		found++
+	}
+	assert found == 4
+}
+
 fn test_rune_literals_use_rune_width() {
 	path := os.join_path(os.vtmp_dir(), 'ssa_rune_literals_${os.getpid()}.v')
 	defer { os.rm(path) or {} }
@@ -173,8 +242,13 @@ fn test_rune_literals_use_rune_width() {
 			instruction := m.instrs[m.values[last].index]
 			assert instruction.op == .ret
 			value := m.values[instruction.operands[0]]
-			assert value.name == want
 			assert m.type_store.types[value.typ].width == 32
+			assert value.kind == .instruction
+			conversion := m.instrs[value.index]
+			assert conversion.op == .bitcast && conversion.operands.len == 1
+			literal := m.values[conversion.operands[0]]
+			assert literal.kind == .constant && literal.name == want
+			assert m.type_store.types[literal.typ].width == 32
 			found++
 		}
 	}
@@ -194,24 +268,24 @@ fn test_runtime_helpers_remain_used_when_module_qualified() {
 
 // test_native_c_tm_uses_the_platform_abi_layout validates this v3 regression case.
 fn test_native_c_tm_uses_the_platform_abi_layout() {
-	assert native_c_struct_field_type('C.tm', 'tm_gmtoff') or { '' } == 'i64'
+	assert native_c_struct_field_type('C.tm', 'tm_gmtoff') or { u32(0) } == flat.source_type_i64
 	assert native_c_struct_field_type('C.tm', 'tm_sec') == none
 }
 
 // test_native_task_basic_info_uses_the_platform_abi_layout validates this v3 regression case.
 fn test_native_task_basic_info_uses_the_platform_abi_layout() {
-	abi := native_c_struct_abi('C.task_basic_info', 8) or { panic('missing task info ABI') }
+	abi := native_c_struct_abi('C.task_basic_info', TargetData{ ptr_size: 8 }) or { panic('missing task info ABI') }
 	assert abi.field_names[1] == 'resident_size'
-	assert abi.field_types == ['u64', 'u64', 'u64', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32']
-	assert native_c_struct_abi('C.other', 8) == none
+	assert abi.field_types_text() == ['u64', 'u64', 'u64', 'i32', 'i32', 'i32', 'i32', 'i32', 'i32']
+	assert native_c_struct_abi('C.other', TargetData{ ptr_size: 8 }) == none
 }
 
 // test_native_rusage_uses_the_platform_abi_layout validates this v3 regression case.
 fn test_native_rusage_uses_the_platform_abi_layout() {
-	abi := native_c_struct_abi('C.rusage', 8) or { panic('missing rusage ABI') }
+	abi := native_c_struct_abi('C.rusage', TargetData{ ptr_size: 8 }) or { panic('missing rusage ABI') }
 	assert abi.field_names[4] == 'ru_maxrss'
-	assert abi.field_types.len == 18
-	assert abi.field_types.all(it == 'i64')
+	assert abi.field_types_text().len == 18
+	assert abi.field_types_text().all(it == 'i64')
 	assert '_proc_pid_rusage' in arm64_force_external_syms
 }
 
@@ -224,9 +298,9 @@ fn test_native_darwin_pthread_types_use_the_platform_abi_layout() {
 		'C.pthread_condattr_t':   '[2]u64'
 	}
 	for name, field_type in expected {
-		abi := native_c_struct_abi(name, 8) or { panic('missing ${name} ABI') }
+		abi := native_c_struct_abi(name, TargetData{ ptr_size: 8 }) or { panic('missing ${name} ABI') }
 		assert abi.field_names == ['opaque']
-		assert abi.field_types == [field_type]
+		assert abi.field_types_text() == [field_type]
 	}
 }
 
@@ -357,7 +431,7 @@ fn test_native_modulecache_metadata_helper_uses_hash_fallback() {
 	for f in m.funcs {
 		if f.name == 'v3_modulecache_file_metadata' {
 			assert !f.is_c_extern
-			assert f.params.len == 8
+			assert f.params.len == 9
 			assert f.blocks.len == 1
 			return
 		}
@@ -405,9 +479,10 @@ fn test_wasm32_and_native_string_layouts() {
 			pointer_type := m.type_store.types[string_type].fields[0]
 			assert m.type_size(pointer_type) == pointer_size
 			assert m.type_align(pointer_type) == pointer_size
+			assert m.type_store.types[m.type_store.types[string_type].fields[1]].width == pointer_size * 8
 			assert m.struct_field_offset(string_type, 1) == pointer_size
-			assert m.struct_field_offset(string_type, 2) == pointer_size + 4
-			assert m.type_size(string_type) == pointer_size + 8
+			assert m.struct_field_offset(string_type, 2) == pointer_size * 2
+			assert m.type_size(string_type) == pointer_size * 3
 			found = true
 		}
 		assert found
@@ -519,7 +594,7 @@ fn test_wasm32_indirect_call_numeric_parameter_types() {
 		callee_id := a.child(&node, 0)
 		if a.nodes[int(callee_id)].value == 'callback' {
 			// Transformed local callees recover their signature from the binding.
-			a.nodes[int(callee_id)].typ = ''
+			a.nodes[int(callee_id)].set_type_text('')
 			tc.expr_type_set[int(callee_id)] = false
 		}
 	}
@@ -756,6 +831,31 @@ fn test_used_function_names_preserve_method_receivers() ! {
 	assert !m.funcs.any(it.name == 'os.CommandArgs.close')
 }
 
+fn test_used_main_function_does_not_retain_same_named_module_function() {
+	mut p := parser.Parser.new(pref.new_preferences())
+	p.parse_text('library.v', 'module library\nfn parse() { unreachable_generic_call() }\n')
+	p.parse_text('main.v', 'module main\nfn parse() int { return 17 }\nfn main() { parse() }\n')
+	assert p.diagnostics.len == 0, p.diagnostics.str()
+	for library_used in [false, true] {
+		mut used := {
+			'parse': true
+		}
+		if library_used {
+			used['library.parse'] = true
+		}
+		mut b := Builder{ used_fns: used, a: p.a }
+		b.prepare_used_fn_lookups()
+		b.collect_export_fn_shadows()
+		assert b.source_fn_is_used('parse', 'main')
+		assert b.source_fn_is_used('parse', 'library') == library_used
+	}
+	m := build_with_used(p.a, {
+		'parse': true
+	}, unsafe { nil })
+	assert m.funcs.any(it.name == 'parse' && it.blocks.len > 0)
+	assert !m.funcs.any(it.name == 'library.parse')
+}
+
 fn test_enum_lookup_keeps_exact_keyword_members_before_fallback() {
 	b := Builder{
 		enum_values: {
@@ -766,11 +866,11 @@ fn test_enum_lookup_keeps_exact_keyword_members_before_fallback() {
 		}
 	}
 	for member in ['none', '@none', 'Keyword.none', 'Keyword.@none'] {
-		assert b.enum_value_for_type('Keyword', member) or { 0 } == -10
+		assert b.enum_value_for_type(flat.source_type_id('Keyword'), member) or { 0 } == -10
 	}
-	assert b.enum_value_for_type('Plain', '@struct') or { 0 } == 7
-	assert b.enum_value_for_type('Distinct', 'none') or { 0 } == 2
-	assert b.enum_value_for_type('Distinct', '@none') or { 0 } == 4
+	assert b.enum_value_for_type(flat.source_type_id('Plain'), '@struct') or { 0 } == 7
+	assert b.enum_value_for_type(flat.source_type_id('Distinct'), 'none') or { 0 } == 2
+	assert b.enum_value_for_type(flat.source_type_id('Distinct'), '@none') or { 0 } == 4
 }
 
 fn test_native_enum_registration_evaluates_escaped_initializer_references() {
@@ -792,7 +892,7 @@ fn test_native_enum_registration_evaluates_escaped_initializer_references() {
 		'plain_exact':   20
 		'escaped_exact': 26
 	} {
-		assert b.enum_value_for_type('models.Kind', field) or { -1 } == expected, field
+		assert b.enum_value_for_type(flat.source_type_id('models.Kind'), field) or { -1 } == expected, field
 	}
 }
 
@@ -879,7 +979,7 @@ fn main() { job := spawn stop(); job.wait() }
 	assert 'pthread_create' in native_thread_function_calls(m, main_function)
 	for block_id in main_function.blocks {
 		block := m.blocks[block_id]
-		if block.name.starts_with('thread_failed_') {
+		if block.name.starts_with('thread_failed') {
 			continue
 		}
 		for value_id in block.instrs {
@@ -1081,10 +1181,10 @@ fn main() {}
 		// Duplicate C declarations can leave the checked return type wider than
 		// the ABI signature, as with sysconf in builtin and os.
 		for tc.expr_type_values.len <= i {
-			tc.expr_type_values << types.Primitive{ props: .integer, size: 64 }
+			tc.expr_type_values << tc.parse_type(flat.source_type_i64)
 			tc.expr_type_set << false
 		}
-		tc.expr_type_values[i] = types.Primitive{ props: .integer, size: 64 }
+		tc.expr_type_values[i] = tc.parse_type(flat.source_type_i64)
 		tc.expr_type_set[i] = true
 		checked_call = flat.NodeId(i)
 	}
@@ -1206,4 +1306,17 @@ return values[1] }
 		}
 	}
 	assert runtime_call_found
+}
+
+fn test_used_bare_name_does_not_materialize_unlowered_imported_body() {
+	mut p := parser.Parser.new(pref.new_preferences())
+	p.parse_text('library.v', 'module library\nfn run() { unreachable_generic_call() }\n')
+	p.parse_text('main.v', 'module main\nfn main() {}\n')
+	assert p.diagnostics.len == 0, p.diagnostics.str()
+	m := build_with_used(p.a, {
+		'main': true
+		'run':  true
+	}, unsafe { nil })
+	assert m.funcs.any(it.name == 'main' && it.blocks.len > 0)
+	assert !m.funcs.any(it.name == 'library.run')
 }

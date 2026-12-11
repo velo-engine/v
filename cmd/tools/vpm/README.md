@@ -6,8 +6,59 @@ Install a package from VPM with:
 v install ui2
 ```
 
+`v install -v` reports each candidate module's dependency count and list when it has
+dependencies. The resolver can report a module more than once while backtracking.
+
 Git packages include their file contents in the initial clone, so checkout can complete
 without a second network request for missing file blobs. Submodules are installed recursively.
+
+Git installs use shallow clones. Branch updates follow their configured upstream using a
+fast-forward pull; detached tag or lockfile checkouts outside constrained projects follow the
+origin's default branch. Updates refuse uncommitted changes or unpublished local commits.
+Exact project refs stay pinned along with their lockfile entries.
+
+## Precompiled native assets
+
+A module can declare host-specific native libraries in `vpm-binaries.json`:
+
+```json
+{
+  "version": 1,
+  "targets": {
+    "macos-arm64": [{
+      "path": "libexample.a",
+      "url": "https://github.com/owner/example/releases/download/v1.0.0/libexample-arm64.a",
+      "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }]
+  }
+}
+```
+
+Targets use V OS and architecture names, such as `macos-arm64`, `macos-amd64`,
+`linux-amd64` and `windows-amd64`. VPM selects the host running the installer;
+this does not select assets for a cross-compilation target. Hosts without an entry
+retain the module's ordinary source/system-library behavior.
+
+`v install` verifies every selected file's SHA256 before replacing an installed
+module. `v update` refreshes assets with the source revision. Repeated installs
+verify and reuse intact local assets, and repair missing or corrupt files.
+Git updates restore the previous source revision if native asset preparation fails.
+Removing the manifest or the host's target removes the previous managed payload,
+including when restoring an older locked revision. Cached files are copied through
+fresh staging directories, without following symlinks in the checkout or copying
+unlisted cache entries.
+Downloads require HTTPS, with loopback HTTP permitted for local development.
+Paths must be relative and are confined to the module's `.vpm-binaries/` directory;
+VPM does not extract archives or execute package scripts. Use link flags such as
+`#flag @VMODROOT/.vpm-binaries/libexample.a` and keep public headers in the source
+repository. Include required license notices and use immutable release URLs.
+
+The pinned manifest participates in project lockfile content hashes. Its derived,
+host-specific `.vpm-binaries/` directory is reserved for VPM and excluded from those
+hashes and local Git status. Asset bytes are checked against the manifest separately.
+This supports native libraries and other binary inputs, not precompiled V compiler
+objects: V bindings still compile against the application's V version and GC mode.
+
 
 ## Semantic version ranges
 
@@ -70,6 +121,9 @@ v update --latest
 
 `--precise` selects one package version or commit and fails if it violates any requirement.
 Numeric versions can match a tag with the optional `v` prefix.
+Targeted updates accept any direct repository alias, including one listed only in
+`dev_dependencies`. Aliases of the same repository share the targeted selection, and
+`--precise` must still satisfy every regular and development requirement on that repository.
 `--latest` widens selected direct dependencies to the newest resolvable stable release, writes
 caret constraints back to every selected direct requirement in `v.mod`, including URL aliases,
 and records them in the lockfile. Transitive requirements still
@@ -108,8 +162,18 @@ retain their previous behavior.
 
 ## Root metadata, release policy and vendoring
 
-Only the root manifest supplies `dependency_overrides`. Global `package: ref` selectors apply
-throughout the graph; `parent>package: ref` selectors apply on that parent's requiring edge.
+Project commands include the root manifest's `dev_dependencies` alongside `dependencies`.
+Vendoring includes development requirements and their runtime dependencies. Outdated reporting
+checks every regular and development requirement on a package, including exact version pins.
+`v install` resolves and locks both sets together; `v update`, `v outdated`, `v why`,
+`v mod graph`, and `v vendor` use the same requirements. Development requirements declared by
+dependency modules are excluded. `v update --latest` widens a development requirement in
+`dev_dependencies`, keeping it separate from regular requirements in `v.mod`.
+
+The root manifest and every workspace member manifest may supply
+`dependency_overrides`; the root is parsed first and wins on duplicate selectors.
+Global `package: ref` selectors apply throughout the graph; `parent>package: ref`
+selectors apply on that parent's requiring edge.
 A conditional `parent@range>package: version` selector applies when the override version
 satisfies `range`; it does not select by the parent's own version.
 A matching scoped selector takes precedence. Use `-` as the selected ref to remove an edge.
@@ -134,8 +198,40 @@ Manifest `catalog: { package: 'range' }` and `workspaces: ['path/*']` metadata a
 available through `v.vmod.Manifest` and preserved by `vmod.encode`. Catalog keys may
 be quoted. Duplicate keys, malformed values and non-string workspaces are errors.
 These fields store metadata without expanding dependency aliases.
+
+When a root manifest declares `workspaces`, vpm treats the root and every matching
+member directory that contains a `v.mod` as one project:
+
+```text
+Module {
+	name: 'myapp'
+	workspaces: ['packages/*', 'tools']
+	dependencies: ['foo']
+}
+```
+
+Member globs expand relative to the workspace root (absolute patterns are used
+as-is). Only directories holding a `v.mod` become members. Empty patterns, `.`,
+and the root itself are skipped. Matches are de-duplicated and sorted, so
+aggregation order is deterministic. Running `v install`, `v update`, `v outdated`,
+`v why`, `v mod graph`, or `v vendor` from a member directory or any subdirectory
+anchors to the workspace root: dependencies of the root and all members resolve,
+install, and lock together, with `v.mod.lock` (and `vendor/`) written at the root.
+Only manifests whose constraints actually widened are rewritten, so an unaffected
+member keeps its `v.mod` byte-identical. `v update --latest` widens each manifest
+separately: root and member constraints land in the `v.mod` that declares them.
+The compiler resolves workspace siblings by manifest name, so a member imports
+another member (or the root imports a member) without installing it first.
+Declared workspace members take precedence over installed copies in `VMODULES`
+or `~/.vmodules`. The standard library and explicit `-path` choices retain priority.
 Registry-qualified dependency keys remain distinct in lock data.
 
-The internal candidate API named `resolve_with_pubgrub` currently delegates to the consistent
-backtracking search. Dependency constraints are checked in both directions; a complete
-conflict-driven PubGrub algorithm is pending.
+The candidate search behind `resolve_with_pubgrub` is test-only: it delegates to the consistent
+backtracking search, which the test suite exercises. Dependency constraints are checked in both
+directions; a complete conflict-driven PubGrub algorithm is pending.
+
+On Windows, VPM enables Git `core.longpaths` for the Git processes it starts. Existing
+`GIT_CONFIG_PARAMETERS` and indexed `GIT_CONFIG_*` entries are preserved, with the long-path
+setting appended using the assignment syntax supported before Git 2.31. Invalid or unextendable
+indexed counts are left unchanged and reported.
+Local Windows `file:///C:/...` origins compare consistently with ordinary drive paths.

@@ -1,17 +1,16 @@
+// vtest build: network?
 import os
 import time
 import rand
 import v.vmod
 import test_utils { cmd_ok_args }
 
-const v = os.quoted_path(@VEXE)
-const test_path = os.join_path(os.vtmp_dir(), 'vpm_dependency_test_${rand.ulid()}')
+const v = @VEXE
+// Keep recursive dependency Git clones out of the nested VTMP session path on Windows.
+// Deep resolver/submodule paths otherwise make Git fail with `$GIT_DIR` too big.
+const test_path = os.join_path(os.temp_dir(), 'vd_${rand.ulid()}')
 
 fn testsuite_begin() {
-	$if !network ? {
-		eprintln('> skipping ${@FILE}, when `-d network` is missing')
-		exit(0)
-	}
 	dump(test_path)
 	test_utils.set_test_env(test_path)
 	os.mkdir_all(test_path) or {}

@@ -188,9 +188,45 @@ fn test_translated_boolean_indices_and_pointer_offsets() {
 	assert *ptr == 11
 	mut raw := voidptr(ptr)
 	raw += 1
-	assert usize(raw) == usize(ptr) + 1
+	assert uint(raw) == uint(ptr) + 1
 	raw -= 1
 	assert raw == voidptr(ptr)
+}
+
+struct TranslatedVoidptrHolder {
+mut:
+	p voidptr
+}
+
+fn translated_offset_holder(mut holder TranslatedVoidptrHolder) {
+	holder.p += 3
+	holder.p -= u8(1)
+}
+
+fn test_translated_voidptr_offsets_in_fields_and_elements() {
+	bytes := [u8(0), 1, 2, 3, 4, 5, 6, 7]!
+	start := unsafe { voidptr(&bytes[0]) }
+	mut holder := TranslatedVoidptrHolder{
+		p: start
+	}
+	translated_offset_holder(mut holder)
+	assert holder.p == unsafe { voidptr(&bytes[2]) }
+	mut values := [start]
+	values[0] += 4
+	assert values[0] == unsafe { voidptr(&bytes[4]) }
+	mut fixed := [start, start]!
+	fixed[1] += true
+	assert fixed[1] == unsafe { voidptr(&bytes[1]) }
+	mut slots := {
+		'a': start
+	}
+	slots['a'] += 5
+	assert unsafe { slots['a'] } == unsafe { voidptr(&bytes[5]) }
+	slot := unsafe { &fixed[0] }
+	unsafe {
+		slot[0] += 6
+	}
+	assert fixed[0] == unsafe { voidptr(&bytes[6]) }
 }
 
 enum TranslatedPointerOffset {
@@ -213,8 +249,12 @@ fn test_translated_pointer_subtraction_retains_pointer_width() {
 	start := unsafe { &values[0] }
 	end := unsafe { &values[3] }
 	delta := unsafe { end - start }
-	assert typeof(delta).name == 'isize'
+	assert typeof(delta).name == 'int'
 	assert delta == 3
+	assert sizeof(delta) == sizeof(voidptr)
+	reverse := unsafe { start - end }
+	assert typeof(reverse).name == 'int'
+	assert reverse == -3
 }
 
 fn translated_mixed_branch(flag bool) int {
@@ -365,6 +405,31 @@ fn test_translated_large_integer_literal_types() {
 	assert typeof(decimal).name == 'i64'
 	assert hex + int(1) == u32(0)
 	assert decimal + int(1) == i64(4294967296)
+}
+
+const translated_negated_hex = -0xffff_ffff
+const translated_negated_octal = -0o37777777777
+const translated_negated_paren_hex = -(0x8000_0000)
+const translated_negated_decimal = -4294967295
+
+fn test_translated_negated_unsigned_literals_wrap_at_32_bits() {
+	local := -0xffff_ffff
+	assert typeof(local).name == 'u32'
+	assert local == u32(1)
+	assert i64(-0xffff_ffff) == 1
+	assert i64(-(0xffff_ffff)) == 1
+	assert i64(-0o37777777777) == 1
+	assert i64(-0b11111111111111111111111111111111) == 1
+	assert -0x8000_0000 + i64(0) == 2147483648
+	assert i64(~0xffff_ffff) == 0
+	assert typeof(translated_negated_hex).name == 'u32'
+	assert i64(translated_negated_hex) == 1
+	assert i64(translated_negated_octal) == 1
+	assert i64(translated_negated_paren_hex) == 2147483648
+	// Decimal and wider literals have a signed C type, so their negation stays signed.
+	assert translated_negated_decimal.str() == '-4294967295'
+	assert (-4294967295 + int(0)).str() == '-4294967295'
+	assert (-0x1_0000_0000 + int(0)).str() == '-4294967296'
 }
 
 const translated_literal_shift = 1 << 40

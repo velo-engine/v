@@ -18,13 +18,10 @@ fn verify_v_test_works() {
 }
 
 fn test_pure_v_math_module() {
-	exec_args(['v', '-exclude', '@vlib/math/*.c.v', 'test', 'vlib/math/'])
+	exec_args(['v', '-d', 'pure_v_math', '-exclude', '@vlib/math/*.c.v', 'test', 'vlib/math/'])
 }
 
 fn self_tests() {
-	// Never select the V1 compatibility compiler here. It is a separate V 0.5.2
-	// installation, so `test-self vlib` would resolve `vlib` under *its* VROOT and
-	// test the release's own standard library instead of this repository's.
 	if common.is_github_job {
 		exec_args(['v', '-W', '-silent', 'test-self', 'vlib'])
 	} else {
@@ -60,24 +57,22 @@ fn build_v_with_prealloc() {
 
 // TCC job tasks
 fn install_dependencies_for_examples_and_tools_tcc() {
-	if common.is_github_job {
+	if common.is_github_job && os.exists('/etc/apt/apt-mirrors.txt') {
 		exec_args(['.github/workflows/disable_azure_mirror.sh'])
 	}
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'update'])
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'libssl-dev', 'sqlite3',
-		'libsqlite3-dev', 'valgrind'])
+		'libsqlite3-dev', 'valgrind', 'nodejs'])
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'libfreetype6-dev',
 		'libxi-dev', 'libxcursor-dev', 'libgl-dev', 'libxrandr-dev', 'libasound2-dev', 'libegl-dev',
 		'libx11-xcb-dev'])
 	// Wayland development libraries for sokol Wayland support
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'libwayland-dev',
-		'libxkbcommon-dev', 'libwayland-egl1-mesa', 'libxkbcommon-x11-dev'])
-	// The following is needed for examples/wkhtmltopdf.v
+		'libxkbcommon-dev', 'libwayland-egl1', 'libxkbcommon-x11-dev'])
+	// The following is needed for examples/c_interop_wkhtmltopdf.v.
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'xfonts-75dpi',
 		'xfonts-base', 'expect'])
-	exec_args(['v', 'retry', '--', 'wget', '--quiet',
-		'https://github.com/wkhtmltopdf/packaging/releases/download/0.12.6.1-2/wkhtmltox_0.12.6.1-2.jammy_amd64.deb'])
-	exec_args(['v', 'retry', '--', 'sudo', 'dpkg', '-i', 'wkhtmltox_0.12.6.1-2.jammy_amd64.deb'])
+	exec_args(['v', 'retry', '--', 'sh', 'ci/install_wkhtmltox.sh'])
 }
 
 fn test_v_to_c_tcc() {
@@ -106,6 +101,14 @@ fn test_pure_v_math_module_tcc() {
 fn self_tests_tcc() {
 	exec_args(['v', '-keepc', '-cc', 'tcc', '-g', 'self'])
 	self_tests()
+}
+
+fn self_tests_vprod_tcc() {
+	// Keep the optimized test compiler while still checking a TCC debug self-build.
+	exec_args(['v', '-keepc', '-cc', 'tcc', '-g', '-o', 'v_tcc_debug', 'self'])
+	exec_args(['./v_tcc_debug', 'run', 'examples/hello_world.v'])
+	// Emit a separate result line for every file instead of hiding successes.
+	exec_args(['v', '-W', 'test-self', 'vlib'])
 }
 
 fn build_examples_tcc() {
@@ -155,16 +158,16 @@ fn v_self_compilation_usecache_tcc() {
 		return
 	}
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['v', '-usecache', 'examples/hello_world.v'])
+	exec_args(['v', 'examples/hello_world.v'])
 	exec_args(['./examples/hello_world'])
 
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['v', '-o', 'v2', '-usecache', 'cmd/v'])
-	exec_args(['./v2', '-o', 'v3', '-usecache', 'cmd/v'])
+	exec_args(['v', '-o', 'v2', 'cmd/v'])
+	exec_args(['./v2', '-o', 'v3', 'cmd/v'])
 	exec_args(['./v3', 'version'])
 
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['./v3', '-o', 'tetris', '-usecache', 'examples/tetris/tetris.v'])
+	exec_args(['./v3', '-o', 'tetris', 'examples/tetris/tetris.v'])
 	exec_args(['rm', '-f', './examples/hello_world', 'v2', 'v3', 'tetris'])
 }
 
@@ -186,7 +189,7 @@ fn test_leak_detector_tcc() {
 fn test_leak_detector_not_active_tcc() {
 	exec_args(['v', '-o', 'testcase_leak', 'vlib/v/tests/testcase_leak.vv'])
 	exec_args(['sh', '-c', './testcase_leak 2>leaks.txt'])
-	exec_args(['[', '\$(stat -c %s leaks.txt)', '=', '0', ']'])
+	assert os.file_size('leaks.txt') == 0, os.read_file('leaks.txt') or { err.msg() }
 }
 
 // GCC job tasks
@@ -195,18 +198,17 @@ fn all_code_is_formatted_gcc() {
 }
 
 fn install_dependencies_for_examples_and_tools_gcc() {
-	if common.is_github_job {
+	if common.is_github_job && os.exists('/etc/apt/apt-mirrors.txt') {
 		exec_args(['.github/workflows/disable_azure_mirror.sh'])
 	}
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'update'])
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'postgresql', 'libpq-dev',
-		'libssl-dev', 'sqlite3', 'libsqlite3-dev', 'valgrind'])
+		'libssl-dev', 'sqlite3', 'libsqlite3-dev', 'valgrind', 'nodejs'])
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'libfreetype6-dev',
 		'libxi-dev', 'libxcursor-dev', 'libgl-dev', 'libxrandr-dev', 'libasound2-dev'])
 	// Wayland development libraries for sokol Wayland support
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'libwayland-dev',
-		'libxkbcommon-dev', 'libwayland-egl1-mesa', 'libxkbcommon-x11-dev', 'wayland-protocols',
-		'libegl-dev'])
+		'libxkbcommon-dev', 'libwayland-egl1', 'libxkbcommon-x11-dev', 'wayland-protocols', 'libegl-dev'])
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'libx11-dev',
 		'libx11-xcb-dev', 'libgl1-mesa-dri', 'xauth', 'xvfb'])
 }
@@ -240,16 +242,16 @@ fn v_self_compilation_usecache_gcc() {
 		return
 	}
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['v', '-usecache', 'examples/hello_world.v'])
+	exec_args(['v', 'examples/hello_world.v'])
 	exec_args(['examples/hello_world'])
 
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['v', '-o', 'v2', '-usecache', 'cmd/v'])
-	exec_args(['./v2', '-o', 'v3', '-usecache', 'cmd/v'])
+	exec_args(['v', '-o', 'v2', 'cmd/v'])
+	exec_args(['./v2', '-o', 'v3', 'cmd/v'])
 	exec_args(['./v3', 'version'])
 
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['./v3', '-o', 'tetris', '-usecache', 'examples/tetris/tetris.v'])
+	exec_args(['./v3', '-o', 'tetris', 'examples/tetris/tetris.v'])
 	exec_args(['rm', '-f', './examples/hello_world', 'v2', 'v3', 'tetris'])
 }
 
@@ -263,11 +265,6 @@ fn test_pure_v_math_module_gcc() {
 
 fn self_tests_gcc() {
 	self_tests()
-}
-
-fn self_tests_prod_gcc() {
-	exec_args(['v', '-o', 'vprod', '-prod', 'cmd/v'])
-	exec_args(['./vprod', '-silent', 'test-self', 'vlib'])
 }
 
 fn self_tests_cstrict_gcc() {
@@ -319,17 +316,7 @@ fn v_self_compilation_parallel_cc_gcc() {
 }
 
 fn build_modules_gcc() {
-	exec_args(['v', 'build-module', 'vlib/os'])
-	exec_args(['v', 'build-module', 'vlib/builtin'])
-	exec_args(['v', 'build-module', 'vlib/strconv'])
-	exec_args(['v', 'build-module', 'vlib/time'])
-	exec_args(['v', 'build-module', 'vlib/term'])
-	exec_args(['v', 'build-module', 'vlib/math'])
-	exec_args(['v', 'build-module', 'vlib/strings'])
-	exec_args(['v', 'build-module', 'vlib/v/token'])
-	exec_args(['v', 'build-module', 'vlib/v/parser'])
-	exec_args(['v', 'build-module', 'vlib/v/gen/c'])
-	exec_args(['v', 'build-module', 'vlib/os/cmdline'])
+	exec_args(['v', 'run', 'cmd/tools/cache_basic_modules.v'])
 }
 
 fn compile_vdoctor_prod_gcc() {
@@ -346,18 +333,17 @@ fn all_code_is_formatted_clang() {
 }
 
 fn install_dependencies_for_examples_and_tools_clang() {
-	if common.is_github_job {
+	if common.is_github_job && os.exists('/etc/apt/apt-mirrors.txt') {
 		exec_args(['.github/workflows/disable_azure_mirror.sh'])
 	}
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'update'])
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'postgresql', 'libpq-dev',
-		'libssl-dev', 'sqlite3', 'libsqlite3-dev', 'valgrind'])
+		'libssl-dev', 'sqlite3', 'libsqlite3-dev', 'valgrind', 'nodejs'])
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'libfreetype6-dev',
 		'libxi-dev', 'libxcursor-dev', 'libgl-dev', 'libxrandr-dev', 'libasound2-dev'])
 	// Wayland development libraries for sokol Wayland support
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'libwayland-dev',
-		'libxkbcommon-dev', 'libwayland-egl1-mesa', 'libxkbcommon-x11-dev', 'wayland-protocols',
-		'libegl-dev'])
+		'libxkbcommon-dev', 'libwayland-egl1', 'libxkbcommon-x11-dev', 'wayland-protocols', 'libegl-dev'])
 	exec_args(['v', 'retry', '--', 'sudo', 'apt', 'install', '--quiet', '-y', 'clang', 'libx11-xcb-dev'])
 }
 
@@ -387,16 +373,16 @@ fn v_self_compilation_usecache_clang() {
 		return
 	}
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['v', '-usecache', 'examples/hello_world.v'])
+	exec_args(['v', 'examples/hello_world.v'])
 	exec_args(['./examples/hello_world'])
 
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['v', '-o', 'v2', '-usecache', 'cmd/v'])
-	exec_args(['./v2', '-o', 'v3', '-usecache', 'cmd/v'])
+	exec_args(['v', '-o', 'v2', 'cmd/v'])
+	exec_args(['./v2', '-o', 'v3', 'cmd/v'])
 	exec_args(['./v3', 'version'])
 
 	exec_args(['v', 'wipe-cache'])
-	exec_args(['./v3', '-o', 'tetris', '-usecache', 'examples/tetris/tetris.v'])
+	exec_args(['./v3', '-o', 'tetris', 'examples/tetris/tetris.v'])
 	exec_args(['rm', '-f', './examples/hello_world', 'v2', 'v3', 'tetris'])
 }
 
@@ -412,13 +398,8 @@ fn self_tests_clang() {
 	self_tests()
 }
 
-fn self_tests_vprod_clang() {
-	exec_args(['v', '-o', 'vprod', '-prod', 'cmd/v'])
-	exec_args(['./vprod', '-silent', 'test-self', 'vlib'])
-}
-
 fn self_tests_cstrict_clang() {
-	exec_args(['env', 'VTEST_JUST_ESSENTIAL=1', 'V_CI_CSTRICT=1', './vprod', '-cstrict', '-silent',
+	exec_args(['env', 'VTEST_JUST_ESSENTIAL=1', 'V_CI_CSTRICT=1', 'v', '-cstrict', '-silent',
 		'test-self', 'vlib'])
 }
 
@@ -436,28 +417,20 @@ fn build_examples_autofree_clang() {
 }
 
 fn build_modules_clang() {
-	exec_args(['v', 'build-module', 'vlib/os'])
-	exec_args(['v', 'build-module', 'vlib/builtin'])
-	exec_args(['v', 'build-module', 'vlib/strconv'])
-	exec_args(['v', 'build-module', 'vlib/time'])
-	exec_args(['v', 'build-module', 'vlib/term'])
-	exec_args(['v', 'build-module', 'vlib/math'])
-	exec_args(['v', 'build-module', 'vlib/strings'])
-	exec_args(['v', 'build-module', 'vlib/v/token'])
-	exec_args(['v', 'build-module', 'vlib/v/parser'])
-	exec_args(['v', 'build-module', 'vlib/v/gen/c'])
-	exec_args(['v', 'build-module', 'vlib/os/cmdline'])
+	exec_args(['v', 'run', 'cmd/tools/cache_basic_modules.v'])
 }
 
 fn test_inline_assembly() {
 	exec_args(['v', 'test', 'vlib/v/slow_tests/assembly'])
 }
 
-// Keep this list in the same order as the active tasks in
-// .github/workflows/linux_ci.yml. The aggregate runner changes compiler flags at
-// the same boundaries as the three workflow jobs.
+// Keep the same tasks as .github/workflows/linux_ci.yml. GCC/Clang self tests run
+// in separate matrix jobs there; the aggregate runner keeps them serial and
+// changes compiler flags at the same boundaries as the three compiler lanes.
+// Retain task order within each compiler lane for local resume checkpoints.
+// `build_v_with_prealloc` stays last in the TCC lane: it is five compiler builds,
+// so the cheaper checks should report a broken checkout before paying for it.
 const ci_tasks = [
-	'build_v_with_prealloc',
 	'all_code_is_formatted_tcc',
 	'install_dependencies_for_examples_and_tools_tcc',
 	'test_v_to_c_tcc',
@@ -466,7 +439,7 @@ const ci_tasks = [
 	'verify_v_test_works_tcc',
 	'test_pure_v_math_module_tcc',
 	'test_inline_assembly',
-	'self_tests_tcc',
+	'self_tests_vprod_tcc',
 	'build_examples_tcc',
 	'run_submodule_example_tcc',
 	'build_tools_tcc',
@@ -480,6 +453,7 @@ const ci_tasks = [
 	'test_readline_tcc',
 	'test_leak_detector_tcc',
 	'test_leak_detector_not_active_tcc',
+	'build_v_with_prealloc',
 	'all_code_is_formatted_gcc',
 	'install_dependencies_for_examples_and_tools_gcc',
 	'recompile_v_with_cstrict_gcc',
@@ -490,7 +464,6 @@ const ci_tasks = [
 	'verify_v_test_works_gcc',
 	'test_pure_v_math_module_gcc',
 	'self_tests_gcc',
-	'self_tests_prod_gcc',
 	'self_tests_cstrict_gcc',
 	'build_examples_gcc',
 	'build_tetris_autofree_gcc',
@@ -510,7 +483,6 @@ const ci_tasks = [
 	'verify_v_test_works_clang',
 	'test_pure_v_math_module_clang',
 	'self_tests_clang',
-	'self_tests_vprod_clang',
 	'self_tests_cstrict_clang',
 	'build_examples_clang',
 	'build_examples_autofree_clang',
@@ -566,7 +538,7 @@ fn ci_vflags(task_index int) string {
 		return '-cc tcc -no-retry-compilation'
 	}
 	if task_index < ci_tasks.index('all_code_is_formatted_clang') {
-		return ''
+		return '-cc gcc'
 	}
 	return '-cc clang'
 }
@@ -579,7 +551,6 @@ fn run_ci_tasks(reset bool) ! {
 	os.setenv('CI', 'true', true)
 	os.setenv('GITHUB_ACTIONS', 'true', true)
 	os.setenv('RUNNER_OS', 'Linux', true)
-	os.setenv('V_MACOS_V3_NO_FALLBACK', '1', true)
 	// Stop test/build sessions promptly while retaining Linux CI's normal worker count.
 	os.setenv('VTEST_FAIL_FAST', '1', true)
 	os.setenv('VTEST_SHOW_LONGEST_BY_RUNTIME', '3', true)
@@ -637,6 +608,7 @@ const all_tasks = {
 	'verify_v_test_works_tcc':                           Task{verify_v_test_works_tcc, 'Verify `v test` works (tcc)'}
 	'test_pure_v_math_module_tcc':                       Task{test_pure_v_math_module_tcc, 'Test pure V math module (tcc)'}
 	'self_tests_tcc':                                    Task{self_tests_tcc, 'Self tests (tcc)'}
+	'self_tests_vprod_tcc':                              Task{self_tests_vprod_tcc, 'Self tests using the optimized compiler (tcc)'}
 	'build_examples_tcc':                                Task{build_examples_tcc, 'Build examples (tcc)'}
 	'run_submodule_example_tcc':                         Task{run_submodule_example_tcc, 'Run submodule example (tcc)'}
 	'build_tools_tcc':                                   Task{build_tools_tcc, 'Build V tools (tcc)'}
@@ -645,7 +617,7 @@ const all_tasks = {
 	'run_vsh_script_tcc':                                Task{run_vsh_script_tcc, 'Run a VSH script (tcc)'}
 	'test_v_tutorials_tcc':                              Task{test_v_tutorials_tcc, 'Test V tutorials (tcc)'}
 	'build_fast_tcc':                                    Task{build_fast_tcc, 'Build cmd/tools/fast (tcc)'}
-	'v_self_compilation_usecache_tcc':                   Task{v_self_compilation_usecache_tcc, 'V self compilation with -usecache (tcc)'}
+	'v_self_compilation_usecache_tcc':                   Task{v_self_compilation_usecache_tcc, 'V self compilation with default caching (tcc)'}
 	'test_password_input_tcc':                           Task{test_password_input_tcc, 'Test password input (tcc)'}
 	'test_readline_tcc':                                 Task{test_readline_tcc, 'Test readline (tcc)'}
 	'test_leak_detector_tcc':                            Task{test_leak_detector_tcc, 'Test leak detector (tcc)'}
@@ -657,18 +629,17 @@ const all_tasks = {
 	'valgrind_v_c_gcc':                                  Task{valgrind_v_c_gcc, 'Valgrind v.c (gcc)'}
 	'run_sanitizers_gcc':                                Task{run_sanitizers_gcc, 'Run sanitizers (gcc)'}
 	'v_self_compilation_gcc':                            Task{v_self_compilation_gcc, 'V self compilation (gcc)'}
-	'v_self_compilation_usecache_gcc':                   Task{v_self_compilation_usecache_gcc, 'V self compilation with -usecache (gcc)'}
+	'v_self_compilation_usecache_gcc':                   Task{v_self_compilation_usecache_gcc, 'V self compilation with default caching (gcc)'}
 	'verify_v_test_works_gcc':                           Task{verify_v_test_works_gcc, 'Verify `v test` works (gcc)'}
 	'test_pure_v_math_module_gcc':                       Task{test_pure_v_math_module_gcc, 'Test pure V math module (gcc)'}
 	'self_tests_gcc':                                    Task{self_tests_gcc, 'Self tests (gcc)'}
-	'self_tests_prod_gcc':                               Task{self_tests_prod_gcc, 'Self tests (-prod) (gcc)'}
 	'self_tests_cstrict_gcc':                            Task{self_tests_cstrict_gcc, 'Self tests (-cstrict) (gcc)'}
 	'build_examples_gcc':                                Task{build_examples_gcc, 'Build examples (gcc)'}
 	'build_tetris_autofree_gcc':                         Task{build_tetris_autofree_gcc, 'Build tetris with -autofree (gcc)'}
 	'build_blog_autofree_gcc':                           Task{build_blog_autofree_gcc, 'Build blog tutorial with -autofree (gcc)'}
 	'build_option_test_autofree_gcc':                    Task{build_option_test_autofree_gcc, 'Build option_test.c.v with -autofree (gcc)'}
 	'v_self_compilation_parallel_cc_gcc':                Task{v_self_compilation_parallel_cc_gcc, 'V self compilation with -parallel-cc (gcc)'}
-	'build_modules_gcc':                                 Task{build_modules_gcc, 'Build modules (gcc)'}
+	'build_modules_gcc':                                 Task{build_modules_gcc, 'Warm the standard library module cache (gcc)'}
 	'compile_vdoctor_prod_gcc':                          Task{compile_vdoctor_prod_gcc, 'compile vdoctor with -prod (gcc)'}
 	'compile_vup_prod_gcc':                              Task{compile_vup_prod_gcc, 'compile vup with -prod (gcc)'}
 	// clang tasks
@@ -678,15 +649,14 @@ const all_tasks = {
 	'valgrind_clang':                                    Task{valgrind_clang, 'Valgrind (clang)'}
 	'run_sanitizers_clang':                              Task{run_sanitizers_clang, 'Run sanitizers (clang)'}
 	'v_self_compilation_clang':                          Task{v_self_compilation_clang, 'V self compilation (clang)'}
-	'v_self_compilation_usecache_clang':                 Task{v_self_compilation_usecache_clang, 'V self compilation with -usecache (clang)'}
+	'v_self_compilation_usecache_clang':                 Task{v_self_compilation_usecache_clang, 'V self compilation with default caching (clang)'}
 	'verify_v_test_works_clang':                         Task{verify_v_test_works_clang, 'Verify `v test` works (clang)'}
 	'test_pure_v_math_module_clang':                     Task{test_pure_v_math_module_clang, 'Test pure V math module (clang)'}
 	'self_tests_clang':                                  Task{self_tests_clang, 'Self tests (clang)'}
-	'self_tests_vprod_clang':                            Task{self_tests_vprod_clang, 'Self tests (vprod) (clang)'}
 	'self_tests_cstrict_clang':                          Task{self_tests_cstrict_clang, 'Self tests (-cstrict) (clang)'}
 	'build_examples_clang':                              Task{build_examples_clang, 'Build examples (clang)'}
 	'build_examples_autofree_clang':                     Task{build_examples_autofree_clang, 'Build examples with -autofree (clang)'}
-	'build_modules_clang':                               Task{build_modules_clang, 'Build modules (clang)'}
+	'build_modules_clang':                               Task{build_modules_clang, 'Warm the standard library module cache (clang)'}
 	'test_inline_assembly':                              Task{test_inline_assembly, 'Test inline assembly'}
 }
 

@@ -1,4 +1,5 @@
 // vtest build: tinyc && !self_sandboxed_packaging? && !sanitized_job?
+import math
 import os
 import time
 import term
@@ -34,23 +35,24 @@ fn test_out_files() {
 		return
 	}
 	paths := vtest.filter_vtest_only(tests, basepath: testdata_folder).sorted()
+	// Every program becomes a function of one executable, which runs the one named by its
+	// argument, so the programs share a single compilation.
+	file_options := '-g -check-overflow'
+	pexe := os.join_path(output_path, 'overflow_programs.exe')
+	programs_source := os.join_path(output_path, 'overflow_programs.v')
+	os.write_file(programs_source, overflow_programs_source(paths)!)!
+	alloptions := '-o ${os.quoted_path(pexe)} ${file_options}'
+	compile_cmd := '${os.quoted_path(vexe)} ${alloptions} ${os.quoted_path(programs_source)}'
+	sw_compile := time.new_stopwatch()
+	compilation := os.exec([vexe, ...(os.split_args(alloptions) or { panic(err) }), programs_source])
+	compile_ms := sw_compile.elapsed().milliseconds()
+	ensure_compilation_succeeded(compilation, compile_cmd)
 	mut total_errors := 0
 	for out_path in paths {
-		basename, path, relpath, out_relpath := target2paths(out_path, '.out')
-		pexe := os.join_path(output_path, '${basename}.exe')
-		//
-		file_options := '-g -check-overflow'
-		alloptions := '-o ${os.quoted_path(pexe)} ${file_options}'
+		basename, _, relpath, out_relpath := target2paths(out_path, '.out')
 		label := mj('v', file_options, 'run', relpath) + ' == ${mm(out_relpath)} '
-		//
-		compile_cmd := '${os.quoted_path(vexe)} ${alloptions} ${os.quoted_path(path)}'
-		sw_compile := time.new_stopwatch()
-		compilation := os.exec([vexe, ...(os.split_args(alloptions) or { panic(err) }), path])
-		compile_ms := sw_compile.elapsed().milliseconds()
-		ensure_compilation_succeeded(compilation, compile_cmd)
-		//
 		sw_run := time.new_stopwatch()
-		res := os.exec([pexe])
+		res := os.exec([pexe, basename])
 		run_ms := sw_run.elapsed().milliseconds()
 		//
 		if res.exit_code < 0 {
@@ -97,6 +99,28 @@ fn test_out_files() {
 	assert total_errors == 0
 }
 
+// overflow_programs_source returns one program with a function for each `.vv` program of
+// `out_paths`; its `main` runs the function that its first argument names.
+fn overflow_programs_source(out_paths []string) !string {
+	mut declarations := []string{}
+	mut branches := []string{}
+	for out_path in out_paths {
+		basename, path, _, _ := target2paths(out_path, '.out')
+		program := os.read_file(path)!
+		function := 'case_${basename}'
+		if program.contains('fn main() {') {
+			declarations << program.replace_once('fn main() {', 'fn ${function}() {')
+		} else {
+			// A script: its statements are the body of the function.
+			body := program.trim_right('\n').split_into_lines().map('\t' + it).join('\n')
+			declarations << 'fn ${function}() {\n${body}\n}'
+		}
+		branches << "\t\t'${basename}' { ${function}() }"
+	}
+	dispatch := "fn main() {\n\tmatch os.args[1] {\n${branches.join('\n')}\n\t\telse { panic('unknown program') }\n\t}\n}\n"
+	return 'import os\n\n${declarations.join('\n\n')}\n\n${dispatch}'
+}
+
 fn normalize_panic_message(message string, vroot string) string {
 	mut msg := message.all_before('=========================================')
 	// change windows to nix path
@@ -136,9 +160,9 @@ fn target2paths(target_path string, postfix string) (string, string, string, str
 // (`min / -1`), and shift counts, and the opt-in `-check-casts` checks. Each program
 // is compiled once with and once without its flag, then run once per case.
 
-const signed_int_types = ['i8', 'i16', 'i32', 'i64', 'int', 'isize']!
+const signed_int_types = ['i8', 'i16', 'i32', 'i64', 'int']!
 
-const all_int_types = ['i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'int', 'isize', 'usize']!
+const all_int_types = ['i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64', 'int', 'uint']!
 
 struct OpCase {
 	args   []string
@@ -166,7 +190,7 @@ fn int_type_bits(typ string) int {
 		'i8', 'u8' { 8 }
 		'i16', 'u16' { 16 }
 		'i32', 'u32' { 32 }
-		'int', 'isize', 'usize' { int(sizeof(isize)) * 8 }
+		'int', 'uint' { int(sizeof(int)) * 8 }
 		else { 64 }
 	}
 }
@@ -189,10 +213,10 @@ fn signed_max(bits int) string {
 	return '${(u64(1) << (bits - 1)) - 1}'
 }
 
-// printable prints an `isize` result through `i64`: printing an `isize` goes
+// printable prints an `int` result through `i64`: printing an `int` goes
 // through `strconv.format_int`, which does not handle `min_i64` yet.
 fn printable(typ string, expr string) string {
-	return if typ == 'isize' { 'i64(${expr})' } else { expr }
+	return if typ == 'int' { 'i64(${expr})' } else { expr }
 }
 
 fn overflow_ops_source() string {
@@ -332,9 +356,9 @@ const cast_pairs = [
 	['i16', 'u16']!,
 	['i32', 'i16']!,
 	['u8', 'i8']!,
-	['int', 'usize']!,
-	['usize', 'u32']!,
-	['isize', 'i8']!,
+	['int', 'uint']!,
+	['uint', 'u32']!,
+	['int', 'i8']!,
 	['i8', 'i64']!,
 	['u32', 'i64']!,
 	['u8', 'u16']!,
@@ -349,7 +373,7 @@ fn casts_source() string {
 	}
 	sb << 'fn literal_cast() u8 {\n\treturn u8(-1)\n}\n'
 	sb << 'fn literal_not_cast() u64 {\n\treturn u64(~0)\n}\n'
-	sb << 'fn big_literal_casts() string {\n\treturn "\${u64(0x8000000000000000)} \${u64(18446744073709551615)} \${u64(0xcbf29ce484222325)} \${u64((0xffff_ffff_ffff_ffff))} \${u32(0xffffffff)} \${usize(0xffffffff)} \${i8(0x7f)} \${u16(0b1111111111111111)}"\n}\n'
+	sb << 'fn big_literal_casts() string {\n\treturn "\${u64(0x8000000000000000)} \${u64(18446744073709551615)} \${u64(0xcbf29ce484222325)} \${u64((0xffff_ffff_ffff_ffff))} \${u32(0xffffffff)} \${uint(0xffffffff)} \${i8(0x7f)} \${u16(0b1111111111111111)}"\n}\n'
 	sb << 'fn alias_cast(x i64) Byte {\n\treturn Byte(x)\n}\n'
 	sb << '@[ignore_overflow]\nfn ignored_cast(x i64) u8 {\n\treturn u8(x)\n}\n'
 	sb << 'fn main() {\n\tkind := os.args[1]\n\ta := os.args[2]\n\tmatch kind {'
@@ -386,7 +410,7 @@ fn casts_cases(checked bool) []OpCase {
 		['i16', 'u16', '-1', '65535'],
 		['i32', 'i16', '32768', '-32768'],
 		['u8', 'i8', '128', '-128'],
-		['isize', 'i8', '-200', '56'],
+		['int', 'i8', '-200', '56'],
 	]
 	fitting := [
 		['i64', 'i8', '127'],
@@ -402,7 +426,7 @@ fn casts_cases(checked bool) []OpCase {
 		['i16', 'u16', '32767'],
 		['i32', 'i16', '-32768'],
 		['u8', 'i8', '127'],
-		['int', 'usize', '0'],
+		['int', 'uint', '0'],
 		['i8', 'i64', '-128'],
 		['u32', 'i64', '4294967295'],
 		['u8', 'u16', '255'],
@@ -419,15 +443,15 @@ fn casts_cases(checked bool) []OpCase {
 			cases << ok_case(c[3], '${c[0]}_${c[1]}', c[2])
 		}
 	}
-	if int_type_bits('usize') == 64 {
+	if int_type_bits('uint') == 64 {
 		if checked {
-			cases << panic_case('attempt to cast with overflow(usize(int(-1)))', 'int_usize',
+			cases << panic_case('attempt to cast with overflow(uint(int(-1)))', 'int_uint',
 				'-1')
-			cases << panic_case('attempt to cast with overflow(u32(usize(4294967296)))',
-				'usize_u32', '4294967296')
+			cases << panic_case('attempt to cast with overflow(u32(uint(4294967296)))',
+				'uint_u32', '4294967296')
 		} else {
-			cases << ok_case('18446744073709551615', 'int_usize', '-1')
-			cases << ok_case('0', 'usize_u32', '4294967296')
+			cases << ok_case('18446744073709551615', 'int_uint', '-1')
+			cases << ok_case('0', 'uint_u32', '4294967296')
 		}
 	}
 	if checked {
@@ -502,6 +526,123 @@ fn test_checked_negation_division_shifts_and_casts() {
 			[]
 		})
 		errors += run_cases('casts (${suffix})', casts_exe, casts_cases(checked))
+	}
+	assert errors == 0
+}
+
+// The cases below combine an integer of every type, at zero, seven, minus seven
+// and its limits, with an `f64` and an `f32` on either side of `+ - * /`. The
+// result is a float, which the checked build must compute as the build without
+// the flag does. A float result is printed as its bits, so that the cases do not
+// depend on float formatting.
+
+fn float_operands_source() string {
+	mut sb := []string{}
+	sb << 'import os\nimport math\n\ntype Count = int\ntype Meters = f64\ntype Ratio = Meters\n'
+	sb << 'struct Box {\n\tm Meters\n}\n'
+	sb << 'const static_product = u64(3) * 0.5\n\nconst runtime_product = three() * 0.5\n'
+	sb << 'fn three() u64 {\n\treturn 3\n}\n'
+	sb << 'fn scale[T, U](a T, b U) f64 {\n\treturn f64(a * b)\n}\n'
+	sb << 'fn bits(x f64) u64 {\n\treturn math.f64_bits(x)\n}\n'
+	for typ in all_int_types {
+		parse := if typ.starts_with('u') { 'u64' } else { 'i64' }
+		sb << 'fn parse_${typ}(s string) ${typ} {\n\treturn ${typ}(s.${parse}())\n}\n'
+		sb << 'fn float_ops_${typ}(x ${typ}, h f64) {\n\tg := f32(h)'
+		for expr in ['x + h', 'h + x', 'x - h', 'h - x', 'x * h', 'h * x', 'x / h'] {
+			sb << '\tprintln(bits(${expr}))'
+		}
+		sb << '\tprintln(if x != 0 { bits(h / x).str() } else { "skip" })'
+		for expr in ['x + g', 'g + x', 'x - g', 'g - x', 'x * g', 'g * x', 'x / g'] {
+			sb << '\tprintln(math.f32_bits(${expr}))'
+		}
+		sb << '\tprintln(if x != 0 { math.f32_bits(g / x).str() } else { "skip" })'
+		sb << '\tprintln(bits(x + 0.5))\n\tprintln(bits(x * -0.5))\n}\n'
+	}
+	sb << 'fn main() {\n\tkind := os.args[1]\n\ta := os.args[2]\n\tb := os.args[3]\n\tmatch kind {'
+	for typ in all_int_types {
+		sb << '\t\t"${typ}" { float_ops_${typ}(parse_${typ}(a), f64(b.i64()) / 1000) }'
+	}
+	sb << '\t\t"reported" {\n\t\t\tx := u64(3)\n\t\t\thalf := 0.5\n\t\t\ti := 7'
+	sb << '\t\t\tprintln("\${bits(x * half)} \${bits(half * x)} \${bits(i * half)} \${bits(i + half)} \${bits(i - half)} \${bits(7 * half)} \${bits(7 * 0.5)}")\n\t\t}'
+	sb << '\t\t"aliases" {\n\t\t\tc := Count(7)\n\t\t\tm := Meters(0.5)\n\t\t\tr := Ratio(0.5)\n\t\t\ti := 7'
+	sb << '\t\t\tbox := Box{\n\t\t\t\tm: 0.5\n\t\t\t}\n\t\t\tms := [Meters(0.5)]'
+	sb << '\t\t\tprintln("\${bits(c * m)} \${bits(m * c)} \${bits(c + m)} \${bits(c - 0.5)} \${bits(i + m)}")'
+	sb << '\t\t\tprintln("\${bits(i * r)} \${bits(i * box.m)} \${bits(i * ms[0])} \${bits(scale(i, m))}")\n\t\t}'
+	sb << '\t\t"generic" { println("\${bits(scale(7, 0.5))} \${bits(scale(u64(3), f32(0.5)))} \${bits(scale(i8(-4), 0.5))}") }'
+	sb << '\t\t"chain" {\n\t\t\ti := 7\n\t\t\thalf := 0.5\n\t\t\tprintln(bits(i * half + i - half))\n\t\t}'
+	sb << '\t\t"compound" {\n\t\t\tmut acc := 0.5\n\t\t\tacc += 7\n\t\t\tacc *= u64(3)\n\t\t\tacc -= i8(2)\n\t\t\tacc /= i16(5)'
+	sb << '\t\t\tmut acc32 := f32(0.5)\n\t\t\tacc32 += 7\n\t\t\tacc32 /= u8(2)\n\t\t\tacc32 -= i64(1)'
+	sb << '\t\t\tprintln("\${bits(acc)} \${math.f32_bits(acc32)}")\n\t\t}'
+	sb << '\t\t"consts" { println("\${bits(static_product)} \${bits(runtime_product)}") }'
+	sb << '\t\t"add_i8" { println(parse_i8(a) + parse_i8(b)) }'
+	sb << '\t\t"mul_i64" { println(parse_i64(a) * 2) }'
+	sb << '\t\telse { panic("unknown case") }\n\t}\n}\n'
+	return sb.join('\n')
+}
+
+fn f64_bits_line(values ...f64) string {
+	return values.map(math.f64_bits(it).str()).join(' ')
+}
+
+fn float_operands_cases(checked bool) []OpCase {
+	mut cases := []OpCase{}
+	for typ in all_int_types {
+		unsigned := typ.starts_with('u')
+		bits := int_type_bits(typ)
+		max := if unsigned { '${max_u64 >> (64 - bits)}' } else { signed_max(bits) }
+		mut values := ['0', '7', max]
+		if !unsigned {
+			values << ['-7', signed_min(bits)]
+		}
+		for value in values {
+			x := if unsigned { f64(value.u64()) } else { f64(value.i64()) }
+			x32 := if unsigned { f32(value.u64()) } else { f32(value.i64()) }
+			h32 := f32(0.5)
+			mut lines := [x + 0.5, 0.5 + x, x - 0.5, 0.5 - x, x * 0.5, 0.5 * x, x / 0.5].map(math.f64_bits(it).str())
+			lines << if value == '0' { 'skip' } else { math.f64_bits(0.5 / x).str() }
+			for v in [x32 + h32, h32 + x32, x32 - h32, h32 - x32, x32 * h32, h32 * x32, x32 / h32] {
+				lines << math.f32_bits(v).str()
+			}
+			lines << if value == '0' { 'skip' } else { math.f32_bits(h32 / x32).str() }
+			lines << math.f64_bits(x + 0.5).str()
+			lines << math.f64_bits(x * -0.5).str()
+			cases << ok_case(lines.join('\n'), typ, value, '500')
+		}
+	}
+	cases << ok_case(f64_bits_line(1.5, 1.5, 3.5, 7.5, 6.5, 3.5, 3.5), 'reported', '0', '0')
+	cases << ok_case('${f64_bits_line(3.5, 3.5, 7.5, 6.5, 7.5)}\n${f64_bits_line(3.5, 3.5, 3.5, 3.5)}', 'aliases', '0', '0')
+	cases << ok_case(f64_bits_line(3.5, 1.5, -2.0), 'generic', '0', '0')
+	cases << ok_case(f64_bits_line(10.0), 'chain', '0', '0')
+	cases << ok_case('${math.f64_bits(f64(20.5) / 5)} ${math.f32_bits(2.75)}', 'compound', '0',
+		'0')
+	cases << ok_case(f64_bits_line(1.5, 1.5), 'consts', '0', '0')
+	// Integer operations stay checked, also with an untyped literal.
+	if checked {
+		cases << panic_case('attempt to add with overflow(i8(100) + i8(100))', 'add_i8', '100',
+			'100')
+		cases << panic_case('attempt to mul with overflow(i64(${signed_max(64)}) * i64(2))',
+			'mul_i64', signed_max(64), '0')
+	} else {
+		cases << ok_case('-56', 'add_i8', '100', '100')
+		cases << ok_case('-2', 'mul_i64', signed_max(64), '0')
+	}
+	return cases
+}
+
+fn test_checked_integer_with_float() {
+	work_dir := os.join_path(os.vtmp_dir(), 'overflow_float_${os.getpid()}')
+	os.mkdir_all(work_dir)!
+	defer {
+		os.rmdir_all(work_dir) or {}
+	}
+	source := os.join_path(work_dir, 'float_operands.v')
+	os.write_file(source, float_operands_source())!
+	mut errors := 0
+	for checked in [true, false] {
+		suffix := if checked { 'checked' } else { 'plain' }
+		exe := os.join_path(work_dir, 'float_operands_${suffix}.exe')
+		compile_case_program(source, exe, if checked { ['-check-overflow'] } else { [] })
+		errors += run_cases('integer with float (${suffix})', exe, float_operands_cases(checked))
 	}
 	assert errors == 0
 }

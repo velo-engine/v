@@ -40,6 +40,7 @@ pub fn (mut tc TypeChecker) skip_library_bodies_for_reachability(library_files m
 
 fn (mut tc TypeChecker) prepare_library_body_reachability(library_files map[string]bool, seeded_fns []string, follow_names bool, defer_implicit_methods bool) int {
 	tc.checked_library_body_count = 0
+	tc.library_body_convergence_complete = false
 	tc.library_files = library_files.clone()
 	tc.reachable_library_fns = tc.library_fns_reachable_by_name(seeded_fns, follow_names, defer_implicit_methods)
 	tc.skips_library_bodies = library_files.len > 0
@@ -58,10 +59,11 @@ const library_fn_implicit_names = ['str', 'free', 'next', 'msg', 'code', 'init',
 // ordinary reachability builds, markused selects concrete closure helpers from the
 // reached function literals and method values instead.
 //
+// The closure runtime is selected separately by its resolved module identity.
 // `builtin`, `strings` and `strconv` are in every program, which calls a part of
 // them. Of those, the check takes what the program names, and what markused keeps
 // on its own for the arrays, maps, strings and errors of a program: `seeded_fns`.
-const library_runtime_modules = ['closure', 'sync', 'stdatomic', 'embed_file', 'overflow', 'debug']
+const library_runtime_modules = ['sync', 'stdatomic', 'embed_file', 'overflow', 'debug']
 
 struct LibraryFnBody {
 	fn_idx     int
@@ -94,6 +96,7 @@ fn (mut tc TypeChecker) library_fns_reachable_by_name(seeded_fns []string, follo
 	mut queue := []int{cap: 4096}
 	// The ranges of the nodes that are checked whatever the program reaches.
 	mut root_ranges := []LibraryFnBody{cap: 1024}
+	closure_module := tc.closure_runtime_name('closure')
 	saved_file := tc.cur_file
 	saved_module := tc.cur_module
 	tc.cur_module = ''
@@ -138,7 +141,7 @@ fn (mut tc TypeChecker) library_fns_reachable_by_name(seeded_fns []string, follo
 				// The reachability frontier checks concrete closure helpers before
 				// collecting their body dependencies. Other modes keep all runtime bodies.
 				runtime_root := tc.cur_module in library_runtime_modules
-					&& !(defer_implicit_methods && tc.cur_module == 'closure')
+					|| (!defer_implicit_methods && tc.cur_module == closure_module)
 				is_root := !is_library || runtime_root
 					|| wide_integer_stringifier
 					|| short_name.starts_with('__v_top_level_compile_error_')
@@ -215,7 +218,7 @@ fn (tc &TypeChecker) reach_library_fns_named_in(body LibraryFnBody, by_name map[
 		if node.kind !in [.ident, .selector, .call, .cast_expr] {
 			continue
 		}
-		value := node.value
+		value := node.value_text()
 		if value.len == 0 {
 			continue
 		}
@@ -300,7 +303,7 @@ pub fn (tc &TypeChecker) skips_library_body_in_file(node flat.Node, file string,
 		return false
 	}
 	// A generic body is checked for its type parameters, whoever instantiates it.
-	return tc.infer_decl_generic_param_names(node).len == 0
+	return tc.infer_decl_generic_param_ids(node).len == 0
 }
 
 // library_fn_body_key qualifies late body checks without publishing a raw name hint.
@@ -390,6 +393,17 @@ pub fn (mut tc TypeChecker) check_reached_library_bodies(used map[string]bool, p
 	return tc.check_library_body_items(tc.library_body_items(used, true), parallel)
 }
 
+// reached_library_body_nodes returns still-unchecked declarations named by used,
+// including ambiguous short names retained by the convergence check.
+pub fn (mut tc TypeChecker) reached_library_body_nodes(used map[string]bool) []int {
+	items := tc.library_body_items(used, true)
+	mut nodes := []int{cap: items.len}
+	for item in items {
+		nodes << item.fn_idx
+	}
+	return nodes
+}
+
 // LibraryBodyFrontier holds unchanged declaration ranges for one reachability pass.
 pub struct LibraryBodyFrontier {
 	items          []CheckWorkItem
@@ -445,15 +459,17 @@ fn (mut tc TypeChecker) check_library_body_items(items []CheckWorkItem, parallel
 	if items.len == 0 {
 		return 0
 	}
+	notices_before := tc.notices.len
+	notices_sorted := tc.library_sorted_notice_count == notices_before
 	for item in items {
 		name := tc.a.nodes[item.fn_idx].value
 		tc.reachable_library_fns[library_fn_body_key(item.module, name)] = true
 	}
 	saved_file := tc.cur_file
 	saved_module := tc.cur_module
-	saved_trusted := tc.direct_parent_index_trusted
+	saved_trusted := tc.node_indexes_trusted
 	if !saved_trusted {
-		tc.reuse_direct_parent_index_for_unchanged_ast(tc.a)
+		tc.reuse_node_indexes_for_unchanged_ast(tc.a)
 	}
 	tc.resolution_type_mode = false
 	tc.install_type_cache_overlay()
@@ -474,9 +490,15 @@ fn (mut tc TypeChecker) check_library_body_items(items []CheckWorkItem, parallel
 		tc.filter_pending_ierror_errors()
 		tc.defer_ierror_gating = false
 	}
-	tc.sort_parallel_check_errors()
+	// Repeated successful frontiers do not reorder or remove existing notices.
+	// Sort once, and again only when diagnostics change. Failures always use
+	// the full sorter, including its error deduplication and priority rules.
+	if !notices_sorted || tc.errors.len > 0 || tc.notices.len != notices_before {
+		tc.sort_parallel_check_errors()
+	}
+	tc.library_sorted_notice_count = tc.notices.len
 	tc.restore_type_cache_base()
-	tc.direct_parent_index_trusted = saved_trusted
+	tc.node_indexes_trusted = saved_trusted
 	tc.resolution_type_mode = true
 	tc.cur_file = saved_file
 	tc.cur_module = saved_module

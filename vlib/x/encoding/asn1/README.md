@@ -3,6 +3,14 @@
 `asn1` is a pure V Language module for X.690 Abstract Syntax Notation One (ASN.1)
 Distinguished Encoding Rules (DER) encoding and decoding.
 
+`decode` and `decode_with_options` consume exactly one element and reject trailing bytes.
+`GeneralizedTime` currently accepts the `YYYYMMDDhhmmssZ` form, with `Z` terminating the value.
+Decoding limits nested `SEQUENCE` and `SET` values to 128 levels. Deeper input returns an error.
+These containers are decoded with an explicit stack, including on fixed-size goroutine stacks.
+
+`FieldOptions.install_default` requires `has_default` to be set. It returns success after
+installing a default value; replacing an existing default also requires `force` to be `true`.
+
 This module provides you with the ability to generate and parse ASN.1 encoded data.
 More precisely, it provides you with the ability to generate and parse data encoded 
 with ASN.1’s DER (Distinguished Encoding Rules) encoding. It does not support other than DER.

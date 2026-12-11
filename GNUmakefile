@@ -6,7 +6,6 @@ TMPDIR ?= /tmp
 VROOT  ?= .
 VC     ?= ./vc
 VEXE   ?= ./v
-V1_FALLBACK_EXE = $(dir $(VEXE))v1_fallback$(EXE_EXT)
 # Portable VC snapshots do not embed the default compiler. Keep their v1 executable on the full
 # compatibility compiler path even when the generated C is built on a V3 host.
 VC_BOOTSTRAP_DEFINE := -DCUSTOM_DEFINE_v1_fallback
@@ -104,6 +103,18 @@ TCCOS := windows
 endif
 
 TCCARCH := $(shell uname -m 2>/dev/null || echo unknown)
+# A 32-bit userland can run on a 64-bit kernel (Raspberry Pi OS 32-bit on a Pi 4/5,
+# an armhf or i386 container), where `uname -m` names the kernel's architecture.
+# The C compiler, the TCC bundle and the bootstrap follow the userland, whose word
+# size `getconf LONG_BIT` reports.
+ifeq ($(shell getconf LONG_BIT 2>/dev/null),32)
+ifneq ($(filter aarch64 arm64 armv8%,$(TCCARCH)),)
+	TCCARCH := armv7l
+endif
+ifeq ($(TCCARCH),x86_64)
+	TCCARCH := i686
+endif
+endif
 
 ifeq ($(TCCARCH),x86_64)
 	TCCARCH := amd64
@@ -133,14 +144,35 @@ HAS_GIT := $(shell command -v $(GIT) >/dev/null 2>&1 && echo 1 || echo 0)
 endif
 GITCLEANPULL := $(GIT) clean -xf && $(GIT) pull --rebase --quiet
 GITFASTCLONE := $(GIT) clone --filter=blob:none --quiet
+# Retry transient Git bootstrap failures without treating a failed branch query as empty.
+GIT_BOOTSTRAP_RETRY = git_bootstrap_retry() { \
+	attempt=1; \
+	while :; do \
+		if output="$$("$$@")"; then \
+			printf '%s\n' "$$output"; return 0; \
+		else status=$$?; fi; \
+		if [ -n "$$output" ]; then printf '%s\n' "$$output" >&2; fi; \
+		if [ "$$status" -ne 128 ] || [ "$$attempt" -ge 3 ]; then return "$$status"; fi; \
+		echo "Git bootstrap attempt $$attempt failed (exit $$status); retrying" >&2; \
+		sleep "$$attempt"; attempt=$$((attempt + 1)); \
+	done; \
+};
 
 TCCBUILDSCRIPT = $(VROOT)/thirdparty/build_scripts/thirdparty-$(TCCOS)-$(TCCARCH)_tcc.sh
 
-.PHONY: all v1 clean rebuild check fresh_vc fresh_tcc fresh_legacy latest_tcc_source check_for_working_tcc etags ctags
+.PHONY: all cache-basic-modules clean rebuild check fresh_vc fresh_tcc fresh_legacy latest_tcc_source check_for_working_tcc etags ctags
 
 ifdef prod
 VFLAGS+=-prod
 endif
+
+# The compiler can be optimized with Clang while its users compile ordinary
+# programs and tests with another C compiler, such as TCC in Linux CI.
+CACHE_VFLAGS ?= $(VFLAGS)
+# Optional optimized sidecar compiler; leave the bootstrap executable available
+# for the self-hosting checks, and warm caches with the compiler used by tests.
+VPROD ?=
+CACHE_VEXE = $(if $(strip $(VPROD)),$(VPROD),$(VEXE))
 
 # Keep bootstrap C compiler/linker flags aligned with the initial `v1` build.
 BOOTSTRAP_CC_CFLAGS := $(strip $(CFLAGS))
@@ -165,17 +197,26 @@ ifneq ($(BOOTSTRAP_VC_UNSAFE_OPTFLAGS),)
 endif
 endif
 endif
-# A vc snapshot may use the lean compiler dispatcher when its generated C is built
-# on a Unix-like host. Keep the temporary v1 on the full compatibility path so
-# it can create v2 before either the compiler driver or v1_fallback exists.
-BOOTSTRAP_VC_CC_CFLAGS += -DCUSTOM_DEFINE_v1_fallback
-BOOTSTRAP_VC_SOURCES := $(VC)/$(VCFILE)
+BOOTSTRAP_VC_EXTRA_SOURCES :=
 # Portable vc snapshots generated before the OpenBSD entropy and semaphore guards
 # still reference two libc symbols that OpenBSD does not provide. Supply the small
 # bootstrap-only compatibility implementations until vc is regenerated.
 ifdef OPENBSD
 BOOTSTRAP_VC_CC_CFLAGS += -DSYS_getrandom=0
-BOOTSTRAP_VC_SOURCES += $(VROOT)/cmd/tools/openbsd_vc_compat.c
+BOOTSTRAP_VC_EXTRA_SOURCES += $(VROOT)/cmd/tools/openbsd_vc_compat.c
+endif
+# Portable vc snapshots guard android_print with `defined(__ANDROID__) && !defined(__TERMUX__)`.
+# Termux's compiler does not predefine __TERMUX__, so a native Termux bootstrap must define it;
+# otherwise v1 references android_print, which only the android target links (#30279).
+ifdef ANDROID
+ifneq ($(or $(TERMUX_VERSION),$(findstring com.termux,$(PREFIX))),)
+BOOTSTRAP_VC_CC_CFLAGS += -D__TERMUX__
+# The merged vc snapshot defaults to headerless libc on 64-bit targets, but
+# its unconditional system includes bring in Bionic typedefs on Termux.
+# Their time_t, pthread_t, sigset_t, etc. conflict with the headerless ABI.
+# Select the snapshot's native-header variant only for the initial v1 build.
+BOOTSTRAP_VC_CC_CFLAGS += -D__V_HEADERLESS_LIBC=0
+endif
 endif
 BOOTSTRAP_TCC_REQUESTED := $(or $(findstring -cc tcc,$(strip $(VFLAGS))),$(findstring -cc=tcc,$(strip $(VFLAGS))))
 BOOTSTRAP_CCOMPILER_VFLAG :=
@@ -186,25 +227,14 @@ ifeq ($(filter -gc -gc=%,$(VFLAGS)),)
 	BOOTSTRAP_GC_VFLAG := -gc none
 endif
 ifneq ($(filter $(_SYS),Linux FreeBSD NetBSD OpenBSD DragonFly),)
-ifneq ($(filter $(TCCARCH),arm64 aarch64),)
+ifneq ($(filter $(TCCARCH),arm64 aarch64 arm),)
 ifeq ($(filter -cc,$(VFLAGS)),)
 ifeq ($(findstring -cc=,$(VFLAGS)),)
 	# Bundled TCC can hang, fail, or miscompile V while bootstrapping on ARM64,
 	# so keep both `v1 -> v2` and `v2 -> v` on the same system compiler
-	# unless the user overrode it explicitly.
-	BOOTSTRAP_CCOMPILER_VFLAG := -cc "$(CC)"
-	BOOTSTRAP_VC_CCOMPILER_VFLAG := $(BOOTSTRAP_CCOMPILER_VFLAG)
-endif
-endif
-endif
-endif
-ifdef MAC
-ifeq ($(filter -cc,$(VFLAGS)),)
-ifeq ($(findstring -cc=,$(VFLAGS)),)
-ifeq ($(shell expr $(shell uname -r | cut -d. -f1) \>= 27), 1)
-	# Darwin 27's dyld fills the zero-fill pages of TCC-linked executables with file
-	# bytes, corrupting their globals (see pref.host_rejects_tcc_executables), so keep
-	# both `v1 -> v2` and `v2 -> v` on the system compiler.
+	# unless the user overrode it explicitly. On 32-bit ARM, TCC cannot link V
+	# itself: the Thumb-2 C startup code of armhf distributions calls into libc
+	# with a branch that cannot reach across V's text, and TCC adds no veneer.
 	BOOTSTRAP_CCOMPILER_VFLAG := -cc "$(CC)"
 	BOOTSTRAP_VC_CCOMPILER_VFLAG := $(BOOTSTRAP_CCOMPILER_VFLAG)
 endif
@@ -223,11 +253,14 @@ endif
 ifdef ANDROID
 ifneq ($(BOOTSTRAP_TCC_REQUESTED),)
 ifneq ($(CC),tcc)
+ifneq ($(V_ANDROID_TCC),1)
 	# There is no Android TCC bundle yet. If `-cc tcc` was requested anyway,
-	# keep both bootstrap stages on the system compiler.
+	# keep both bootstrap stages on the system compiler. V_ANDROID_TCC=1 opts out
+	# so the Termux tcc diagnostic (.github/workflows/termux_ci.yml) really runs tcc.
 	BOOTSTRAP_VC_CCOMPILER_VFLAG := -cc "$(CC)"
 	BOOTSTRAP_CCOMPILER_VFLAG := -cc "$(CC)"
 	POST_BOOTSTRAP_CCOMPILER_VFLAG := -cc "$(CC)"
+endif
 endif
 endif
 endif
@@ -236,7 +269,9 @@ BOOTSTRAP_VFLAGS := $(BOOTSTRAP_CCOMPILER_VFLAG) $(if $(strip $(BOOTSTRAP_CFLAGS
 
 all: latest_vc latest_tcc latest_legacy
 ifdef WIN32
-	$(CC) $(CPPFLAGS) $(BOOTSTRAP_VC_CC_CFLAGS) $(VC_BOOTSTRAP_DEFINE) -std=c99 -municode -w -o v1$(EXE_EXT) $(VC)/$(VCFILE) $(LDFLAGS) -lws2_32 -lbcrypt || cmd/tools/cc_compilation_failed_windows.sh
+	powershell -NoProfile -ExecutionPolicy Bypass -File "$(VROOT)/cmd/tools/vc_compat_uint.ps1" -Source "$(VC)/$(VCFILE)" -Destination "$(VC)/v_win_compat.c"
+	$(CC) $(CPPFLAGS) $(BOOTSTRAP_VC_CC_CFLAGS) $(VC_BOOTSTRAP_DEFINE) -std=c99 -municode -w -o v1$(EXE_EXT) "$(VC)/v_win_compat.c" $(LDFLAGS) -lws2_32 -lbcrypt || cmd/tools/cc_compilation_failed_windows.sh
+	$(RM) "$(VC)/v_win_compat.c"
 	./v1$(EXE_EXT) -no-parallel -o v2$(EXE_EXT) $(BOOTSTRAP_GC_VFLAG) $(VFLAGS) $(BOOTSTRAP_VC_VFLAGS) cmd/v
 	./v2$(EXE_EXT) -o $(VEXE)$(EXE_EXT) $(BOOTSTRAP_GC_VFLAG) $(VFLAGS) $(BOOTSTRAP_VFLAGS) cmd/v
 	$(RM) v1$(EXE_EXT)
@@ -248,12 +283,8 @@ ifdef LEGACY
 	rm -rf $(TMPLEGACY)
 	$(eval override LDFLAGS+=-L$(realpath $(LEGACYLIBS))/lib -lMacportsLegacySupport)
 endif
-ifdef MAC
-# Stream guards for stale snapshots directly to the compiler, keeping one v.c.
-	bash "$(VROOT)/cmd/tools/macos_vc_compat.sh" "$(VC)/$(VCFILE)" $(CC) $(CPPFLAGS) $(BOOTSTRAP_VC_CC_CFLAGS) $(VC_BOOTSTRAP_DEFINE) -std=c99 -w -o v1$(EXE_EXT) -lm -lpthread $(BOOTSTRAP_LDFLAGS) || cmd/tools/cc_compilation_failed_non_windows.sh
-else
-	$(CC) $(CPPFLAGS) $(BOOTSTRAP_VC_CC_CFLAGS) $(VC_BOOTSTRAP_DEFINE) -std=c99 -w -o v1$(EXE_EXT) $(BOOTSTRAP_VC_SOURCES) -lm -lpthread $(BOOTSTRAP_LDFLAGS) || cmd/tools/cc_compilation_failed_non_windows.sh
-endif
+# Stream compatibility fixes for stale snapshots to the compiler, keeping one v.c.
+	sh "$(VROOT)/cmd/tools/vc_compat.sh" "$(VC)/$(VCFILE)" $(CC) $(CPPFLAGS) $(BOOTSTRAP_VC_CC_CFLAGS) $(VC_BOOTSTRAP_DEFINE) -std=c99 -w -o v1$(EXE_EXT) -- $(BOOTSTRAP_VC_EXTRA_SOURCES) -lm -lpthread $(BOOTSTRAP_LDFLAGS) || sh cmd/tools/cc_compilation_failed_non_windows.sh
 ifdef NETBSD
 	paxctl +m v1$(EXE_EXT)
 endif
@@ -261,35 +292,53 @@ endif
 ifdef NETBSD
 	paxctl +m v2$(EXE_EXT)
 endif
+# The emulated CI jobs build an optimized compiler with this one right away, and leave out the
+# build of the compiler with itself (`make BOOTSTRAP_STAGES=2`), which takes ten minutes there.
+ifeq ($(BOOTSTRAP_STAGES),2)
+	mv v2$(EXE_EXT) $(VEXE)$(EXE_EXT)
+else
 	./v2$(EXE_EXT) -nocache -o $(VEXE)$(EXE_EXT) $(BOOTSTRAP_GC_VFLAG) $(VFLAGS) $(BOOTSTRAP_VFLAGS) cmd/v
+endif
 ifdef NETBSD
 	paxctl +m $(VEXE)$(EXE_EXT)
 endif
 	rm -rf v1$(EXE_EXT) v2$(EXE_EXT)
 endif
-	@$(VEXE)$(EXE_EXT) $(POST_BOOTSTRAP_CCOMPILER_VFLAG) -new-compiler run cmd/tools/detect_tcc.v
+ifneq ($(V_CI_REPORT_TCC),0)
+	@$(VEXE)$(EXE_EXT) $(POST_BOOTSTRAP_CCOMPILER_VFLAG) -gc none run cmd/tools/detect_tcc.v
+endif
 	@echo "V has been successfully built"
 	@$(VEXE)$(EXE_EXT) -version
-	@$(VEXE)$(EXE_EXT) $(POST_BOOTSTRAP_CCOMPILER_VFLAG) -new-compiler run .github/problem-matchers/register_all.vsh
-
-v1:
-ifdef LEGACY
-	@set -e; \
-	if [ ! -f "$(LEGACYLIBS)/lib/libMacportsLegacySupport.a" ]; then \
-		'$(MAKE)' latest_legacy; \
-		'$(MAKE)' -C "$(TMPLEGACY)" CPPFLAGS='$(CPPFLAGS)' CFLAGS='$(CFLAGS)' LDFLAGS='$(LDFLAGS)'; \
-		'$(MAKE)' -C "$(TMPLEGACY)" PREFIX="$(abspath $(LEGACYLIBS))" CPPFLAGS='$(CPPFLAGS)' CFLAGS='$(CFLAGS)' LDFLAGS='$(LDFLAGS)' install; \
-		rm -rf "$(TMPLEGACY)"; \
+ifdef LINUX
+	@if [ -n "$${GITHUB_JOB:-}" ]; then \
+		matchers="$$(cd "$$(dirname "$(VEXE)$(EXE_EXT)")" && pwd -P)/.github/problem-matchers"; \
+		if [ -d "$$matchers" ]; then \
+			find "$$matchers" -type f -name '*.json' -print | LC_ALL=C sort | \
+				while IFS= read -r matcher; do printf '::add-matcher::%s\n' "$$matcher"; done; \
+		fi; \
 	fi
+else
+	@$(VEXE)$(EXE_EXT) $(POST_BOOTSTRAP_CCOMPILER_VFLAG) -gc none run .github/problem-matchers/register_all.vsh
 endif
+ifneq ($(strip $(VPROD)),)
+	# A failed self-build may bootstrap through make; that fallback must not
+	# inherit this optional production build and recursively start another one.
+	@VPROD= MAKEFLAGS= MFLAGS= VFLAGS= sh "$(VROOT)/cmd/tools/build_vprod.sh" "$(VEXE)$(EXE_EXT)" "$(VPROD)$(EXE_EXT)" "$(CC)"
+	@"$(VPROD)$(EXE_EXT)" -version
+endif
+# A CI producer that immediately replaces the bootstrap compiler warms the cache after that build.
+ifneq ($(BOOTSTRAP_CACHE_WARMUP),0)
+	@$(MAKE) --no-print-directory cache-basic-modules
+endif
+
+cache-basic-modules:
 	@set -e; \
-	CC='$(CC)' OLDV_CCOPTIONS='$(CPPFLAGS) $(BOOTSTRAP_VC_CC_CFLAGS)' \
-		OLDV_LDFLAGS='$(BOOTSTRAP_LDFLAGS)' \
-		cmd/tools/install_v1_fallback.sh '$(VEXE)$(EXE_EXT)' '$(V1_FALLBACK_EXE)'
-ifdef NETBSD
-	paxctl +m "$${V1_FALLBACK_OUTPUT:-$(V1_FALLBACK_EXE)}"
-endif
-	@echo "Built V1 compatibility compiler: $(V1_FALLBACK_EXE)"
+	cache_gcflags=; \
+	if [ ! -f "$(TMPTCC)/lib/libgc.a" ] && [ ! -f "$(TMPTCC)/lib/libgc.dylib" ]; then \
+		cache_gcflags='-gc none'; \
+	fi; \
+	VFLAGS= $(CACHE_VEXE)$(EXE_EXT) $$cache_gcflags $(CACHE_VFLAGS) $(POST_BOOTSTRAP_CCOMPILER_VFLAG) run cmd/tools/cache_basic_modules.v; \
+	VFLAGS= $(CACHE_VEXE)$(EXE_EXT) $$cache_gcflags $(CACHE_VFLAGS) $(POST_BOOTSTRAP_CCOMPILER_VFLAG) cmd/tools/cache_basic_modules_test.v
 
 clean:
 	rm -rf $(TMPTCC)
@@ -330,7 +379,7 @@ ifeq ($(TCCOS),linux)
 else
 	rm -rf $(VC)
 ifeq ($(HAS_GIT),1)
-	$(GITFASTCLONE) $(VCREPO) $(VC)
+	@$(GIT_BOOTSTRAP_RETRY) git_bootstrap_retry $(GITFASTCLONE) "$(VCREPO)" "$(VC)"
 else
 	@echo "git is required to clone $(VCREPO) into $(VC)"
 	@exit 1
@@ -353,7 +402,27 @@ ifdef WIN32
 		cd "$(TMPTCC)" && $(GIT) checkout -- lib/advapi32.def > /dev/null 2> /dev/null || true; \
 	fi
 endif
-	cd $(TMPTCC) && $(GITCLEANPULL)
+# A pull fetches every platform branch, so skip it while the upstream that the pull would
+# follow has not moved. `clean` keeps changed tracked files; leave those to the pull to report,
+# as well as a missing or local upstream.
+	@set -e; cd $(TMPTCC); $(GIT) clean -xf; \
+	tcc_branch="$$($(GIT) symbolic-ref --quiet --short HEAD || true)"; \
+	tcc_upstream_remote=; \
+	tcc_upstream_ref=; \
+	if [ -n "$$tcc_branch" ]; then \
+		tcc_upstream_remote="$$($(GIT) config --get "branch.$$tcc_branch.remote" || true)"; \
+		tcc_upstream_ref="$$($(GIT) config --get "branch.$$tcc_branch.merge" || true)"; \
+	fi; \
+	tcc_remote_sha=; \
+	if [ -n "$$tcc_upstream_remote" ] && [ "$$tcc_upstream_remote" != . ] && [ -n "$$tcc_upstream_ref" ] \
+		&& [ -z "$$($(GIT) status --porcelain --untracked-files=no)" ]; then \
+		tcc_remote_sha="$$($(GIT) ls-remote "$$tcc_upstream_remote" "$$tcc_upstream_ref" 2> /dev/null | cut -f1)"; \
+	fi; \
+	if [ -n "$$tcc_remote_sha" ] && [ "$$tcc_remote_sha" = "$$($(GIT) rev-parse HEAD)" ]; then \
+		echo "TCC $$tcc_branch is already up to date."; \
+	else \
+		$(GIT) pull --rebase --quiet; \
+	fi
 ifdef WIN32
 	@if [ -f "$(TMPTCC)/lib/advapi32.def" ]; then \
 		for sym in RegEnumKeyExW RegEnumValueW RegQueryInfoKeyW; do \
@@ -407,8 +476,9 @@ ifeq ($(TCCOS),linux)
 		bash '$(LINUX_TCC_SELECTOR)' fresh '$(TMPTCC)' '$(TCCREPO)' '$(TCCARCH)' '$(VROOT)'
 else
 ifeq ($(HAS_GIT),1)
-	@set -e; \
-	branches="$$( $(GIT) ls-remote --heads $(TCCREPO) 2> /dev/null | awk '{sub("refs/heads/","",$$2); print $$2}' || true )"; \
+	@set -e; $(GIT_BOOTSTRAP_RETRY) \
+	refs="$$(git_bootstrap_retry $(GIT) ls-remote --heads "$(TCCREPO)")"; \
+	branches="$$(printf '%s\n' "$$refs" | awk '{sub("refs/heads/","",$$2); print $$2}')"; \
 	preferred_branch='thirdparty-$(TCCOS)-$(TCCARCH)'; \
 	fallback_branch=''; \
 	if [ "$(LINUX)" = "1" ]; then \
@@ -423,9 +493,9 @@ ifeq ($(HAS_GIT),1)
 	fi; \
 	if [ "$$selected_branch" = '' ]; then \
 		echo "Pre-built TCC not available for $$preferred_branch at $(TCCREPO), will use the system compiler: $(CC)"; \
-		$(GITFASTCLONE) --branch thirdparty-unknown-unknown $(TCCREPO) "$(TMPTCC)"; \
+		git_bootstrap_retry $(GITFASTCLONE) --branch thirdparty-unknown-unknown "$(TCCREPO)" "$(TMPTCC)"; \
 	else \
-		$(GITFASTCLONE) --branch "$$selected_branch" $(TCCREPO) "$(TMPTCC)"; \
+		git_bootstrap_retry $(GITFASTCLONE) --branch "$$selected_branch" "$(TCCREPO)" "$(TMPTCC)"; \
 		if [ -f "$(TMPTCC)/lib/advapi32.def" ]; then \
 			for sym in RegEnumKeyExW RegEnumValueW RegQueryInfoKeyW; do \
 				grep -qx "$$sym" "$(TMPTCC)/lib/advapi32.def" || printf '%s\n' "$$sym" >> "$(TMPTCC)/lib/advapi32.def"; \

@@ -2,6 +2,8 @@ module json2
 
 import strconv
 import time
+import math
+import sync.stdatomic
 
 const null_in_string = 'null'
 
@@ -46,12 +48,13 @@ fn struct_field_info(field_name string, attrs []string) StructFieldInfo {
 	mut json_name_str := field_name.str
 	mut json_name_len := field_name.len
 	mut is_json_skip := false
-	for attr in attrs {
+	for i in 0 .. attrs.len {
+		attr := &attrs[i]
 		if start, end := json_attr_value_range(attr) {
 			if end <= start {
 				continue
 			}
-			if end == start + 1 && attr[start] == `-` {
+			if end == start + 1 && (*attr)[start] == `-` {
 				is_json_skip = true
 				break
 			}
@@ -76,10 +79,13 @@ struct StructKeyDecodeResult[T] {
 }
 
 // DecoderOptions provides options for JSON decoding.
-// By default, decoding is lenient. Use `strict: true` for strict JSON spec compliance.
+// By default, decoding is lenient. Use `strict: true` for strict type conversion
+// and `json5: true` to accept JSON5 syntax.
 @[markused; params]
 pub struct DecoderOptions {
 pub:
+	// json5 accepts JSON5 comments, keys, strings, trailing commas and numbers.
+	json5 bool
 	// In strict mode, quoted strings are not accepted as numbers.
 	// For example, '"123"' will fail to decode as int in strict mode,
 	// but will succeed in default mode.
@@ -106,8 +112,11 @@ mut:
 // Decoder is the internal decoding state.
 @[markused]
 struct Decoder {
-	json   string // json is the JSON data to be decoded.
-	strict bool   // strict mode rejects quoted strings as numbers, fixed arrays of another length, and null values
+	json               string // json is the JSON data to be decoded.
+	json5              bool
+	source_json        string // Original JSON5 input, used only for decoding diagnostics.
+	source_values_info []Json5SourceSpan
+	strict             bool // strict mode rejects quoted strings as numbers, fixed arrays of another length, and null values
 mut:
 	// Scratch result of check_string, copied to the corresponding ValueInfo.
 	string_has_escape bool
@@ -116,9 +125,13 @@ mut:
 	// values. It is one flat array, so nothing is allocated per value, and moving to
 	// the next value is an index increment.
 	values_info []ValueInfo
-	values_len  int // values_len is the number of values that the checker has put in values_info.
 	checker_idx int // checker_idx is the current index of the decoder.
 	current_idx int // current_idx is the index in values_info of the value that is decoded next.
+	// checker_depth is the nesting depth reached by the current check_array/
+	// check_object call chain; see max_nesting_depth in check.v.
+	checker_depth int
+	// any_container_depth is the nesting depth of dynamic Any containers being built.
+	any_container_depth int
 }
 
 // no_value_idx is the index of a value that is not there, such as the `_type` of an
@@ -202,7 +215,7 @@ fn json_string_end(json string, start int) int {
 }
 
 // word_has_byte reports whether one of the 8 bytes of `word` is `b`.
-@[inline]
+@[ignore_overflow; inline]
 fn word_has_byte(word u64, b u8) bool {
 	// A byte of `diff` is zero where `word` has `b`. The subtraction sets the high bit
 	// of a zero byte, that `~diff` keeps, and without a zero byte no high bit is left.
@@ -214,15 +227,19 @@ fn word_has_byte(word u64, b u8) bool {
 // values_info. Its length is set once its end is known.
 @[direct_array_access; inline; markused]
 fn (mut checker Decoder) add_value(value_kind ValueKind) {
-	if checker.values_len >= checker.values_info.len {
-		// value_count_bound() leaves room for every value of a valid JSON string. In
-		// an invalid one the checker can see more values, before it reports the error.
-		checker.values_info << ValueInfo{}
+	if checker.values_info.len == checker.values_info.cap
+		&& !checker.values_info.flags.has(.managed) {
+		capacity := value_count_bound(checker.json)
+		unsafe { checker.values_info.grow_cap(capacity - checker.values_info.len) }
 	}
-	checker.values_info[checker.values_len].position = checker.checker_idx
-	checker.values_info[checker.values_len].value_kind = value_kind
-	checker.values_info[checker.values_len].has_escape = false
-	checker.values_len++
+	checker.values_info << ValueInfo{
+		position:   checker.checker_idx
+		value_kind: value_kind
+		has_escape: false
+	}
+	if checker.values_info.flags.has(.managed) {
+		unsafe { checker.values_info.flags |= .noslices }
+	}
 }
 
 const max_context_length = 50
@@ -314,30 +331,46 @@ fn (mut checker Decoder) checker_error(message string) ! {
 @[markused]
 fn (mut decoder Decoder) decode_error(message string) ! {
 	mut error_info := ValueInfo{}
+	mut error_idx := -1
 	if decoder.current_idx < decoder.values_info.len {
+		error_idx = decoder.current_idx
 		error_info = decoder.current_value()
 	} else if decoder.values_info.len > 0 {
+		error_idx = decoder.values_info.len - 1
 		error_info = decoder.values_info.last()
+	}
+	json := if decoder.json5 { decoder.source_json } else { decoder.json }
+	if decoder.json5 && error_idx >= 0 {
+		source_info := decoder.source_values_info[error_idx]
+		error_info.position = source_info.position
+		error_info.length = source_info.length
 	}
 
 	start := error_info.position
+	if decoder.json5 {
+		line, column, line_start := json5_source_location(json, start)
+		return JsonDecodeError{
+			context:   json5_decode_context(json, start, error_info.length, line_start, column)
+			message:   'Data: ${message}'
+			line:      line + 1
+			character: column + 1
+		}
+	}
 	end := start + int_min(error_info.length, max_context_length)
-
 	mut line_number := 0
 	mut character_number := 0
 	mut last_newline := 0
-
 	for i := start - 1; i >= 0; i-- {
 		if last_newline == 0 {
-			if decoder.json[i] == `\n` {
+			if json[i] == `\n` {
 				last_newline = i + 1
-			} else if decoder.json[i] == `\t` {
+			} else if json[i] == `\t` {
 				character_number += tab_width
 			} else {
 				character_number++
 			}
 		}
-		if decoder.json[i] == `\n` {
+		if json[i] == `\n` {
 			line_number++
 		}
 	}
@@ -353,9 +386,8 @@ fn (mut decoder Decoder) decode_error(message string) ! {
 	}
 
 	// print some extra characters
-	mut context_end := int_min(decoder.json.len, end + max_extra_characters)
-	context_end_newline := decoder.json[end..context_end].index_u8(`\n`)
-
+	mut context_end := int_min(json.len, end + max_extra_characters)
+	context_end_newline := json[end..context_end].index_u8(`\n`)
 	if context_end_newline != -1 {
 		context_end = end + context_end_newline
 	}
@@ -365,9 +397,9 @@ fn (mut decoder Decoder) decode_error(message string) ! {
 	if cutoff {
 		context += '...'
 	}
-	context += decoder.json[context_start..start]
-	context += '\\e[31m${decoder.json[start..end]}\\e[0m'
-	context += decoder.json[end..context_end]
+	context += json[context_start..start]
+	context += '\\e[31m${json[start..end]}\\e[0m'
+	context += json[end..context_end]
 	context += '\n'
 
 	if cutoff {
@@ -385,10 +417,10 @@ fn (mut decoder Decoder) decode_error(message string) ! {
 	}
 }
 
-// decode decodes a JSON string into a specified type.
-// By default, decoding is lenient. Use `strict: true` for strict JSON spec compliance.
+// decoder_for_text performs input validation and token allocation once in shared
+// code rather than specializing the same setup for every target type.
 @[manualfree]
-pub fn decode[T](val string, params DecoderOptions) !T {
+fn decoder_for_text(val string, params DecoderOptions) !Decoder {
 	if val == '' {
 		return JsonDecodeError{
 			message:   'empty string'
@@ -399,15 +431,48 @@ pub fn decode[T](val string, params DecoderOptions) !T {
 	mut decoder := Decoder{
 		json:        val
 		strict:      params.strict
-		values_info: []ValueInfo{len: value_count_bound(val)}
+		values_info: []ValueInfo{cap: value_count_bound(val)}
 	}
+	decoder.check_json_format() or {
+		unsafe { decoder.values_info.free() }
+		return err
+	}
+	return decoder
+}
+
+// decode decodes a JSON string into a specified type.
+// By default, decoding is lenient. Use `strict: true` for strict type conversion
+// and `json5: true` to accept JSON5 syntax.
+// Use decode_standard to avoid generating JSON5 decoding code for the target type.
+// Input nested deeper than 512 array/object levels errors. Recursive Any values are
+// additionally limited to 256 containers.
+@[inline; manualfree]
+pub fn decode[T](val string, params DecoderOptions) !T {
+	if params.json5 {
+		mut buffer := DecodeBuffer{}
+		defer {
+			unsafe { buffer.values_info.free() }
+		}
+		return decode_json5[T](val, mut buffer, params)
+	}
+	return decode_standard[T](val, params)
+}
+
+// decode_standard decodes standard JSON into a specified type without generating
+// JSON5 decoding code. It is lenient by default; use `strict: true` for strict
+// type conversion. The `json5` option is ignored; JSON5 syntax is always rejected.
+// Input nested deeper than 512 array/object levels errors. Recursive Any values are
+// additionally limited to 256 containers.
+@[manualfree]
+pub fn decode_standard[T](val string, params DecoderOptions) !T {
+	mut decoder := decoder_for_text(val, params)!
 	// Nothing that is decoded refers to values_info, so it is released right away.
 	defer {
-		unsafe { decoder.values_info.free() }
+		unsafe {
+			decoder.values_info.free()
+			decoder.source_values_info.free()
+		}
 	}
-
-	decoder.check_json_format()!
-	decoder.values_info.trim(decoder.values_len)
 	return decoder.decode_root[T]()
 }
 
@@ -415,8 +480,13 @@ pub fn decode[T](val string, params DecoderOptions) !T {
 // buffer's token allocation and growing it during validation instead of counting
 // values in a separate pass. Returned values remain valid when buffer is reused,
 // including after an error. The caller must provide exclusive access to buffer.
+// Input nested deeper than 512 array/object levels errors. Recursive Any values are
+// additionally limited to 256 containers.
 @[manualfree]
 pub fn decode_reuse[T](val string, mut buffer DecodeBuffer, params DecoderOptions) !T {
+	if params.json5 {
+		return decode_json5[T](val, mut buffer, params)
+	}
 	if val == '' {
 		return JsonDecodeError{
 			message:   'empty string'
@@ -432,12 +502,14 @@ pub fn decode_reuse[T](val string, mut buffer DecodeBuffer, params DecoderOption
 	}
 	defer {
 		buffer.values_info = unsafe { decoder.values_info }
+		unsafe { decoder.source_values_info.free() }
 	}
+	decoder.values_info.clear()
 	decoder.check_json_format()!
-	decoder.values_info.trim(decoder.values_len)
 	return decoder.decode_root[T]()
 }
 
+@[inline]
 fn (mut decoder Decoder) decode_root[T]() !T {
 	mut result := T{}
 	$if T.unaliased_typ is $array_dynamic {
@@ -447,7 +519,7 @@ fn (mut decoder Decoder) decode_root[T]() !T {
 		decoder.decode_map(mut result)!
 	} $else $if T is $pointer {
 		// `&T`, `&&T` and `&&&T` point to a newly decoded value; `null` keeps `result`.
-		result = decoder.decode_array_element(result)!
+		decoder.decode_element[T](mut result)!
 	} $else {
 		decoder.decode_value(mut result)!
 	}
@@ -469,7 +541,7 @@ fn (mut decoder Decoder) decode_new_pointer[P](_ P) !P {
 // new_pointer_to returns a new heap pointer to `value`: one more level of
 // indirection, for decoding `&&T`, `&&&T`, ... values.
 fn new_pointer_to[T](value T) &T {
-	mut ptr := unsafe { &T(vcalloc(sizeof(T))) }
+	mut ptr := unsafe { &T(vcalloc(int(sizeof(T)))) }
 	unsafe {
 		*ptr = value
 	}
@@ -501,11 +573,9 @@ fn create_decoded_ptr[T](_ &T) &T {
 		return unsafe { nil }
 	} $else $if T.unaliased_typ is voidptr {
 		return unsafe { nil }
-	} $else $if T is $sumtype {
-		// `&T(ptr)` would wrap the pointer in the sum type instead of casting it.
-		return $new(T)
 	} $else {
-		return unsafe { &T(vcalloc(sizeof(T))) }
+		// Typed initialization retains struct defaults and container element metadata.
+		return $new(T)
 	}
 }
 
@@ -519,7 +589,7 @@ fn decoder_field_infos[T]() []DecoderFieldInfo {
 				if end <= start {
 					continue
 				}
-				if end == start + 1 && attr[start] == `-` {
+				if end == start + 1 && (*attr)[start] == `-` {
 					is_json_skip = true
 					break
 				}
@@ -544,11 +614,21 @@ mut:
 
 @[manualfree; unsafe]
 fn (mut decoder Decoder) cached_struct_field_infos[T]() &StructFieldInfoCache {
-	static cache := &StructFieldInfoCache(nil)
-	if cache == nil {
-		cache = &StructFieldInfoCache{}
-		$for field in T.fields {
-			cache.field_infos << struct_field_info(field.name, field.attrs)
+	mut static cache := &StructFieldInfoCache(nil)
+	mut static initializing := u64(0)
+	mut static initialized := u64(0)
+	// Publish immutable field metadata only after its initialization completes.
+	if stdatomic.load_u64(&initialized) == 0 {
+		if stdatomic.fetch_add_u64(&initializing, 1) == 0 {
+			cache = &StructFieldInfoCache{}
+			$for field in T.fields {
+				cache.field_infos << struct_field_info(field.name, field.attrs)
+			}
+			stdatomic.store_u64(&initialized, 1)
+		} else {
+			for stdatomic.load_u64(&initialized) == 0 {
+				time.sleep(time.microsecond)
+			}
 		}
 	}
 	return cache
@@ -576,7 +656,8 @@ fn mark_struct_field_decoded(decoded_mask u64, mut decoded_fields []bool, field_
 // length, and memory-comparison checks once for every struct field.
 @[noinline]
 fn (decoder &Decoder) find_struct_field(field_infos []StructFieldInfo, key_ptr voidptr, key_len int) int {
-	for field_idx, field_info in field_infos {
+	for field_idx in 0 .. field_infos.len {
+		field_info := &field_infos[field_idx]
 		// `@[omitempty]` only affects encoding: an explicit empty value (`0`, `""`) is
 		// decoded like any other, as in the removed `json` module.
 		field_can_match := !field_info.is_skip || field_info.is_required
@@ -618,17 +699,46 @@ fn (mut decoder Decoder) json_key_matches(key_info ValueInfo, key_name string) !
 // skip_current_value moves past the current value, and past the values nested in it:
 // those follow it in values_info, and start before its end.
 @[direct_array_access; markused]
+fn (decoder &Decoder) next_value(index int) int {
+	if index >= decoder.values_info.len {
+		return decoder.values_info.len
+	}
+	value := decoder.values_info[index]
+	end := value.position + value.length
+	mut next := index + 1
+	mut limit := decoder.values_info.len
+	if next == limit || decoder.values_info[next].position >= end {
+		return next
+	}
+	for next < limit {
+		middle := next + (limit - next) / 2
+		if decoder.values_info[middle].position < end {
+			next = middle + 1
+		} else {
+			limit = middle
+		}
+	}
+	return next
+}
+
+fn (decoder &Decoder) container_len(index int) int {
+	value := decoder.values_info[index]
+	end := value.position + value.length
+	mut next := index + 1
+	mut count := 0
+	for next < decoder.values_info.len {
+		if decoder.values_info[next].position >= end {
+			break
+		}
+		count++
+		next = decoder.next_value(next)
+	}
+	return if value.value_kind == .object { count / 2 } else { count }
+}
+
+@[markused]
 fn (mut decoder Decoder) skip_current_value() {
-	if decoder.current_idx >= decoder.values_info.len {
-		return
-	}
-	value_info := decoder.values_info[decoder.current_idx]
-	value_end := value_info.position + value_info.length
-	mut next_idx := decoder.current_idx + 1
-	for next_idx < decoder.values_info.len && decoder.values_info[next_idx].position < value_end {
-		next_idx++
-	}
-	decoder.current_idx = next_idx
+	decoder.current_idx = decoder.next_value(decoder.current_idx)
 }
 
 @[manualfree]
@@ -773,31 +883,17 @@ fn (mut decoder Decoder) decode_struct_with_embeds[T](mut val T, struct_info Val
 // by all structs. That keeps the code generated for each struct small.
 @[manualfree]
 fn (mut decoder Decoder) decode_struct_fields[T](mut val T, struct_info ValueInfo) ! {
-	struct_end := struct_info.position + struct_info.length
 	field_info_cache := unsafe { decoder.cached_struct_field_infos[T]() }
-	mut decoded_mask := u64(0)
-	mut decoded_fields := []bool{}
-	if field_info_cache.field_infos.len > 64 {
-		decoded_fields = []bool{len: field_info_cache.field_infos.len}
-	}
+	mut state := struct_decode_state(field_info_cache.field_infos, struct_info.position + struct_info.length)
 	decoder.current_idx++
 
 	// json object loop
 	for {
-		field_idx := decoder.next_struct_field_idx(field_info_cache.field_infos, struct_end)!
+		field_idx := decoder.next_decoded_struct_field(mut state)!
 		if field_idx == struct_key_object_end {
 			break
 		}
-		if field_idx == struct_key_no_field {
-			continue
-		}
-		decoded_mask = mark_struct_field_decoded(decoded_mask, mut decoded_fields, field_idx)
 		field_info := field_info_cache.field_infos[field_idx]
-		if field_info.is_skip {
-			// Preserve the existing decode behavior for `skip`+`required`.
-			decoder.current_idx++
-			continue
-		}
 		mut i := 0
 		$for field in T.fields {
 			if field.attrs.contains('skip') {
@@ -817,8 +913,48 @@ fn (mut decoder Decoder) decode_struct_fields[T](mut val T, struct_info ValueInf
 		}
 	}
 
-	decoder.check_required_struct_fields_decoded(field_info_cache.field_infos, decoded_mask,
-		decoded_fields)!
+	decoder.check_required_struct_fields_decoded(field_info_cache.field_infos, state.decoded_mask,
+		state.decoded_fields)!
+}
+
+struct StructDecodeState {
+	field_infos []StructFieldInfo // Borrowed from the immutable per-type cache.
+	struct_end  int
+mut:
+	decoded_mask   u64
+	decoded_fields []bool
+}
+
+@[manualfree]
+fn struct_decode_state(field_infos []StructFieldInfo, struct_end int) StructDecodeState {
+	mut state := StructDecodeState{ field_infos: field_infos, struct_end: struct_end }
+	if field_infos.len > 64 {
+		state.decoded_fields = []bool{len: field_infos.len}
+	}
+	return state
+}
+
+// next_decoded_struct_field shares key skipping and required-field tracking among
+// all struct types. It returns only fields that need a typed value decoder.
+@[manualfree]
+fn (mut decoder Decoder) next_decoded_struct_field(mut state StructDecodeState) !int {
+	for {
+		field_idx := decoder.next_struct_field_idx(state.field_infos, state.struct_end)!
+		if field_idx == struct_key_object_end {
+			return field_idx
+		}
+		if field_idx == struct_key_no_field {
+			continue
+		}
+		state.decoded_mask = mark_struct_field_decoded(state.decoded_mask, mut state.decoded_fields, field_idx)
+		if state.field_infos[field_idx].is_skip {
+			// Preserve the existing decode behavior for `skip`+`required`.
+			decoder.current_idx++
+			continue
+		}
+		return field_idx
+	}
+	return struct_key_object_end
 }
 
 const struct_key_no_field = -1
@@ -863,7 +999,8 @@ fn (mut decoder Decoder) next_struct_field_idx(field_infos []StructFieldInfo, st
 
 // check_required_struct_fields_decoded reports a required field that got no value.
 fn (mut decoder Decoder) check_required_struct_fields_decoded(field_infos []StructFieldInfo, decoded_mask u64, decoded_fields []bool) ! {
-	for field_idx, field_info in field_infos {
+	for field_idx in 0 .. field_infos.len {
+		field_info := &field_infos[field_idx]
 		if field_info.is_required
 			&& !struct_field_is_decoded(decoded_mask, decoded_fields, field_idx) {
 			decoder.decode_error('missing required field `${field_info.name}`')!
@@ -936,8 +1073,9 @@ fn (mut decoder Decoder) decode_struct_field[F](field &F, is_raw bool, is_requir
 				*field = decoder.decode_new_pointer(*field)!
 			}
 		} $else {
-			mut target := unsafe { field }
-			decoder.decode_value(mut target)!
+			unsafe {
+				decoder.decode_value(mut *field)!
+			}
 		}
 	}
 }
@@ -978,9 +1116,15 @@ fn (mut decoder Decoder) reject_shared_struct_field(is_raw bool, is_required boo
 // moves past it.
 fn (mut decoder Decoder) decode_raw_value() string {
 	value_info := decoder.current_value()
-	raw := decoder.json[value_info.position..value_info.position + value_info.length]
+	raw := decoder.retained_text(value_info.position, value_info.position + value_info.length)
 	decoder.skip_current_value()
 	return raw
+}
+
+// retained_text copies text that may outlive the decoder's input buffer.
+@[manualfree]
+fn (decoder &Decoder) retained_text(start int, end int) string {
+	return decoder.json.substr(start, end)
 }
 
 // decode_value decodes a value from the JSON nodes.
@@ -1006,12 +1150,18 @@ fn (mut decoder Decoder) decode_value[T](mut val T) ! {
 		return
 	} $else {
 		// Custom Decoders
+		$if val is ValueDecoder {
+			mut value := Any(null)
+			decoder.decode_sumtype(mut value)!
+			val.from_json(value)
+			return
+		}
 		$if val is StringDecoder {
 			struct_info := decoder.current_value()
 
 			if struct_info.value_kind == .string {
-				val.from_json_string(decoder.json[struct_info.position + 1..struct_info.position +
-					struct_info.length - 1]) or {
+				val.from_json_string(decoder.retained_text(struct_info.position + 1, struct_info.position +
+					struct_info.length - 1)) or {
 					decoder.decode_error('${typeof(val).name}: ${err.msg()}')!
 				}
 				decoder.current_idx++
@@ -1023,8 +1173,8 @@ fn (mut decoder Decoder) decode_value[T](mut val T) ! {
 			struct_info := decoder.current_value()
 
 			if struct_info.value_kind == .number {
-				val.from_json_number(decoder.json[struct_info.position..struct_info.position +
-					struct_info.length]) or {
+				val.from_json_number(decoder.retained_text(struct_info.position, struct_info.position +
+					struct_info.length)) or {
 					decoder.decode_error('${typeof(val).name}: ${err.msg()}')!
 				}
 				decoder.current_idx++
@@ -1072,7 +1222,7 @@ fn (mut decoder Decoder) decode_value[T](mut val T) ! {
 				// Like a string field (and the removed `json` module), an object or array
 				// decodes into a string as its JSON text, also as an element or map value.
 				// The removed module had no string root, which stays an error.
-				val = T(decoder.json[value_info.position..value_info.position + value_info.length])
+				val = T(decoder.retained_text(value_info.position, value_info.position + value_info.length))
 				decoder.skip_current_value()
 				return
 			}
@@ -1204,16 +1354,31 @@ fn (mut decoder Decoder) decode_string[T](mut val T) ! {
 	}
 }
 
+// append_surrogate_wtf8 appends the WTF-8 3-byte encoding of the lone UTF-16
+// surrogate unit `unit` (0xD800..0xDFFF) to `buf`. A lone surrogate is not a
+// Unicode scalar value, so it has no UTF-8 encoding; WTF-8 preserves it as the
+// 3-byte sequence its value would have as CESU-8 (e.g. U+D800 as ED A0 80),
+// like JavaScript engines do. JSON written by JavaScript `JSON.stringify` can
+// contain such escapes, so decoding keeps them instead of erroring.
+fn append_surrogate_wtf8(mut buf []u8, unit u32) {
+	buf << u8(0xE0 | (unit >> 12))
+	buf << u8(0x80 | ((unit >> 6) & 0x3F))
+	buf << u8(0x80 | (unit & 0x3F))
+}
+
 // decode_string_value returns the unescaped content of the JSON string described by `string_info`.
+@[manualfree]
 fn (mut decoder Decoder) decode_string_value(string_info ValueInfo) !string {
 	string_start := string_info.position + 1
 	string_end := string_info.position + string_info.length - 1
-	string_body := decoder.json[string_start..string_end]
 	if !string_info.has_escape {
-		return string_body
+		return decoder.retained_text(string_start, string_end)
 	}
 
 	mut string_buffer := []u8{cap: string_info.length} // might be too long but most json strings don't contain many escape characters anyways
+	defer {
+		unsafe { string_buffer.free() }
+	}
 
 	mut buffer_index := 1
 	mut string_index := 1
@@ -1261,31 +1426,36 @@ fn (mut decoder Decoder) decode_string_value(string_info ValueInfo) !string {
 
 					if unicode_point < 0xD800 || unicode_point > 0xDFFF { // normal utf-8
 						string_buffer << unicode_point.bytes()
-					} else if unicode_point >= 0xDC00 { // trail surrogate -> invalid
-						decoder.decode_error('Got trail surrogate: ${u32(unicode_point):04X} before head surrogate.')!
-					} else { // head surrogate -> treat as utf-16
-						if string_index > string_info.length - 6 {
-							decoder.decode_error('Expected a trail surrogate after a head surrogate, but got no valid escape sequence.')!
+					} else if unicode_point >= 0xDC00 {
+						// A trail surrogate without a head surrogate before it is kept
+						// in its WTF-8 3-byte form, like JavaScript engines do.
+						append_surrogate_wtf8(mut string_buffer, u32(unicode_point))
+					} else {
+						// A head surrogate directly followed by a trail surrogate
+						// escape is the UTF-16 form of one code point above U+FFFF
+						// (RFC 8259, section 7), so the two are joined. Without such
+						// a follower (at the end of the string, before other content,
+						// or before a non-trail escape) the head is kept in its
+						// WTF-8 3-byte form, and the follower is decoded on its own:
+						// it may itself start a pair (e.g. `"\ud83d\ud83d\ude00"` is
+						// a lone surrogate followed by 😀).
+						mut combined := false
+						if string_index + 6 <= string_info.length - 1
+							&& decoder.json[string_info.position + string_index..string_info.position +
+								string_index + 2] == '\\u' {
+							second := rune(strconv.parse_uint(decoder.json[string_info.position + string_index + 2..string_info.position +
+								string_index + 6], 16, 32)!)
+							if second >= 0xDC00 && second <= 0xDFFF {
+								string_index += 6
+								final_unicode_point := (second & 0x3FF) +
+									((unicode_point & 0x3FF) << 10) + 0x10000
+								string_buffer << final_unicode_point.bytes()
+								combined = true
+							}
 						}
-						if decoder.json[string_info.position + string_index..string_info.position +
-							string_index + 2] != '\\u' {
-							decoder.decode_error('Expected a trail surrogate after a head surrogate, but got no valid escape sequence.')!
+						if !combined {
+							append_surrogate_wtf8(mut string_buffer, u32(unicode_point))
 						}
-
-						string_index += 2
-
-						unicode_point2 := rune(strconv.parse_uint(decoder.json[string_info.position + string_index..string_info.position +
-							string_index + 4], 16, 32)!)
-
-						string_index += 4
-
-						if unicode_point2 < 0xDC00 {
-							decoder.decode_error('Expected a trail surrogate after a head surrogate, but got ${u32(unicode_point):04X}.')!
-						}
-
-						final_unicode_point := (unicode_point2 & 0x3FF) +
-							((unicode_point & 0x3FF) << 10) + 0x10000
-						string_buffer << final_unicode_point.bytes()
 					}
 				}
 				else {}
@@ -1309,46 +1479,70 @@ fn (mut decoder Decoder) decode_string_value(string_info ValueInfo) !string {
 }
 
 fn (mut decoder Decoder) decode_array[T](mut val []T) ! {
-	$if T is $interface {
+	$if T is $interface || T.unaliased_typ is voidptr {
 		decoder.skip_current_value()
 		return
-	} $else $if T.unaliased_typ is voidptr {
-		decoder.skip_current_value()
+	}
+	array_info := decoder.values_info[decoder.current_idx]
+	if array_info.value_kind == .null && !decoder.strict {
+		decoder.current_idx++
 		return
-	} $else {
-		array_info := decoder.current_value()
+	}
+	if array_info.value_kind != .array {
+		return decoder.decode_error('Expected array, but got ${array_info.value_kind}')
+	}
+	capacity := decoder.container_len(decoder.current_idx)
+	mut decoded := []T{cap: capacity}
+	decoder.current_idx++
 
-		if array_info.value_kind == .array {
-			decoder.current_idx++
+	array_end := array_info.position + array_info.length
 
-			array_position := array_info.position
-			array_end := array_position + array_info.length
+	for {
+		if decoder.current_idx >= decoder.values_info.len
+			|| decoder.values_info[decoder.current_idx].position >= array_end {
+			break
+		}
 
-			for {
-				if decoder.current_idx >= decoder.values_info.len
-					|| decoder.current_value().position >= array_end {
-					break
-				}
-
-				$if T is $option {
-					// An option element (`[]?int`): `null` is `none`. Decoded directly,
-					// since v3 cannot return `!?T` from the element helper.
-					if decoder.option_element_is_none(T(none)) {
-						val << T(none)
-						decoder.skip_current_value()
-					} else {
-						val << decoder.decode_option_payload(T(none))!
-					}
-				} $else {
-					val << decoder.decode_array_element(T{})!
-				}
+		$if T is $option {
+			// An option element (`[]?int`): `null` is `none`. Decoded directly,
+			// since v3 cannot return `!?T` from the element helper.
+			if decoder.option_element_is_none(T(none)) {
+				decoded << T(none)
+				decoder.skip_current_value()
+			} else {
+				decoded << decoder.decode_option_payload(T(none))!
 			}
-		} else if array_info.value_kind == .null && !decoder.strict {
-			// Outside of strict mode `null` is an empty array, like in the removed module.
+		} $else {
+			mut element := T{}
+			decoder.decode_element[T](mut element)!
+			decoded << element
+		}
+	}
+	val = decoded
+}
+
+fn (mut decoder Decoder) decode_element[E](mut element E) ! {
+	$if E is $interface {
+		decoder.skip_current_value()
+	} $else $if E.unaliased_typ is voidptr {
+		decoder.skip_current_value()
+	} $else $if E.indirections == 1 {
+		if decoder.values_info[decoder.current_idx].value_kind == .null {
 			decoder.current_idx++
 		} else {
-			decoder.decode_error('Expected array, but got ${array_info.value_kind}')!
+			mut decoded_ptr := create_decoded_ptr(element)
+			decoder.decode_value(mut decoded_ptr)!
+			element = decoded_ptr
 		}
+	} $else $if E.indirections > 1 {
+		// `&&T`, `&&&T`, ... elements point to a newly decoded value, like fields.
+		if decoder.values_info[decoder.current_idx].value_kind == .null {
+			decoder.current_idx++
+		} else {
+			element = decoder.decode_new_pointer(element)!
+		}
+	} $else {
+		decoder.decode_value(mut element)!
 	}
 }
 
@@ -1404,8 +1598,9 @@ fn (mut decoder Decoder) decode_fixed_array_element[E](element &E) ! {
 			*element = decoder.decode_array_element(*element)!
 		}
 	} $else {
-		mut target := unsafe { element }
-		decoder.decode_value(mut target)!
+		unsafe {
+			decoder.decode_value(mut *element)!
+		}
 	}
 }
 
@@ -1483,95 +1678,70 @@ fn (mut decoder Decoder) decode_enum_map_key[K](key_str string) !K {
 	return zero
 }
 
-fn (mut decoder Decoder) decode_map[K, V](mut val map[K]V) ! {
-	$if V is $interface {
-		decoder.skip_current_value()
-		return
-	} $else $if V.unaliased_typ is voidptr {
-		decoder.skip_current_value()
-		return
+fn (mut decoder Decoder) decode_map_key[K](info ValueInfo) !K {
+	text := if decoder.key_has_escape(info) {
+		decoder.decode_string_value(info)!
+	} else {
+		decoder.json.substr_unsafe(info.position + 1, info.position + info.length - 1)
+	}
+	$if K.unaliased_typ is string {
+		return K(text)
+	} $else $if K.unaliased_typ is $enum {
+		return decoder.decode_enum_map_key[K](text)!
+	} $else $if K.unaliased_typ is rune {
+		mut runes := text.runes_iterator()
+		first := runes.next() or { return error('expected one rune for JSON key') }
+		if _ := runes.next() {
+			return error('expected one rune for JSON key')
+		}
+		return K(first)
+	} $else $if K.unaliased_typ is $int {
+		return parse_integer_number[K](text)!
 	} $else {
-		map_info := decoder.current_value()
+		return error('unsupported JSON map key type ${K.name}')
+	}
+}
 
-		if map_info.value_kind == .object {
-			map_position := map_info.position
-			map_end := map_position + map_info.length
-
-			decoder.current_idx++
-			for {
-				if decoder.current_idx >= decoder.values_info.len
-					|| decoder.current_value().position >= map_end {
-					break
-				}
-
-				key_info := decoder.current_value()
-
-				if key_info.position >= map_end {
-					break
-				}
-
-				key_str := if decoder.key_has_escape(key_info) {
-					decoder.decode_string_value(key_info)!
-				} else {
-					decoder.json[key_info.position + 1..key_info.position + key_info.length - 1]
-				}
-
-				mut key := K{}
-				$if K is string {
-					key = K(key_str)
-				} $else $if K.unaliased_typ is $enum {
-					key = decoder.decode_enum_map_key[K](key_str)!
-				} $else $if K is rune {
-					key = K(key_str.int())
-				} $else $if K is u8 || K is u16 || K is u32 || K is u64 || K is usize {
-					key = K(key_str.u64())
-				} $else $if K is i64 || K is isize {
-					key = K(key_str.i64())
-				} $else $if K is $int {
-					key = K(key_str.int())
-				} $else {
-					key = K(key_str)
-				}
-
+fn (mut decoder Decoder) decode_map[K, V](mut val map[K]V) ! {
+	$if V is $interface || V.unaliased_typ is voidptr {
+		decoder.skip_current_value()
+		return
+	}
+	map_info := decoder.values_info[decoder.current_idx]
+	if map_info.value_kind == .null && !decoder.strict {
+		val.clear()
+		decoder.current_idx++
+		return
+	}
+	if map_info.value_kind != .object {
+		return decoder.decode_error('Expected object, but got ${map_info.value_kind}')
+	}
+	map_end := map_info.position + map_info.length
+	capacity := val.len + decoder.container_len(decoder.current_idx)
+	val.reserve(u32(capacity))
+	decoder.current_idx++
+	for decoder.current_idx < decoder.values_info.len {
+		key_info := decoder.values_info[decoder.current_idx]
+		if key_info.position >= map_end {
+			break
+		}
+		key := decoder.decode_map_key[K](key_info)!
+		decoder.current_idx++
+		$if V is $option {
+			if decoder.values_info[decoder.current_idx].value_kind == .null {
+				val[key] = V(none)
 				decoder.current_idx++
-
-				value_info := decoder.current_value()
-
-				if value_info.position + value_info.length > map_end {
-					break
-				}
-
-				$if V is $option {
-					// An option map value: `null` is `none`.
-					if decoder.current_value().value_kind == .null {
-						val[key] = V(none)
-						decoder.current_idx++
-					} else {
-						val[key] = decoder.decode_option_payload(V(none))!
-					}
-					continue
-				}
-				mut map_value := V{}
-
-				$if V is $pointer {
-					map_value = decoder.decode_array_element(map_value)!
-				} $else {
-					decoder.decode_value(mut map_value)!
-				}
-
-				// Map alias values (`type Props = map[string]int`) also need to move.
-				$if V is $map || (V is $alias && V.unaliased_typ is $map) {
-					val[key] = map_value.move()
-				} $else {
-					val[key] = map_value
-				}
+			} else {
+				val[key] = decoder.decode_option_payload(V(none))!
 			}
-		} else if map_info.value_kind == .null && !decoder.strict {
-			// Outside of strict mode `null` is an empty map, like in the removed module.
-			val.clear()
-			decoder.current_idx++
-		} else {
-			decoder.decode_error('Expected object, but got ${map_info.value_kind}')!
+			continue
+		}
+		mut map_value := V{}
+		decoder.decode_element[V](mut map_value)!
+		$if V.unaliased_typ is $map {
+			val[key] = map_value.move()
+		} $else {
+			val[key] = map_value
 		}
 	}
 }
@@ -1791,12 +1961,10 @@ fn parse_integer_number[T](str string) !T {
 		return T(strconv.atou64(int_str)!)
 	} $else $if T is int {
 		return int(strconv.atoi64(int_str)!)
-	} $else $if T.unaliased_typ is int {
+	} $else $if T.unaliased_typ is int || T.unaliased_typ is isize {
 		return T(int(strconv.atoi64(int_str)!))
-	} $else $if T.unaliased_typ is isize {
-		return T(isize(strconv.atoi64(int_str)!))
-	} $else $if T.unaliased_typ is usize {
-		return T(usize(strconv.atou64(int_str)!))
+	} $else $if T.unaliased_typ is uint {
+		return T(uint(strconv.atou64(int_str)!))
 	} $else {
 		return error('`parse_integer_number` cannot decode ${T.name} type')
 	}
@@ -1809,31 +1977,46 @@ fn parse_int_number(str string) !int {
 }
 
 fn parse_float_number[T](str string) !T {
-	$if js {
-		$if T.unaliased_typ is f32 {
-			return T(f32(strconv.atof64(str)!))
-		} $else $if T.unaliased_typ is f64 {
-			return T(strconv.atof64(str)!)
-		} $else {
-			return error('`parse_float_number` cannot decode ${T.name} type')
-		}
+	value := $if js {
+		strconv.atof64(str)!
 	} $else {
-		$if T.unaliased_typ is f32 {
-			return T(f32(strconv.atof64(str, allow_extra_chars: false)!))
-		} $else $if T.unaliased_typ is f64 {
-			return T(strconv.atof64(str, allow_extra_chars: false)!)
-		} $else {
-			return error('`parse_float_number` cannot decode ${T.name} type')
+		strconv.atof64(str, allow_extra_chars: false)!
+	}
+	$if T.unaliased_typ is f32 {
+		narrowed := f32(value)
+		// Test the representation so finite-math optimizations cannot erase the guard.
+		if math.f32_bits(narrowed) & u32(0x7fffffff) == u32(0x7f800000) {
+			return error('number `${str}` exceeds ${T.name} range')
 		}
+		return T(narrowed)
+	} $else $if T.unaliased_typ is f64 {
+		if math.f64_bits(value) & u64(0x7fffffffffffffff) == u64(0x7ff0000000000000) {
+			return error('number `${str}` exceeds ${T.name} range')
+		}
+		return T(value)
+	} $else {
+		return error('`parse_float_number` cannot decode ${T.name} type')
 	}
 }
 
 // use pointer instead of mut so enum cast works
-@[unsafe]
+@[manualfree; unsafe]
 fn (mut decoder Decoder) decode_number[T](val &T) ! {
 	_ = val
 	number_info := decoder.current_value()
-	str := decoder.json[number_info.position..number_info.position + number_info.length]
+	raw := decoder.json.substr_unsafe(number_info.position, number_info.position + number_info.length)
+	$if T.unaliased_typ is $float {
+		if decoder.json5 {
+			*val = T(parse_json5_float(raw)!)
+			return
+		}
+	}
+	str := if decoder.json5 { normalize_json5_number(raw)! } else { raw }
+	defer {
+		if decoder.json5 {
+			unsafe { str.free() }
+		}
+	}
 	$match T.unaliased_typ {
 		i8 { *val = parse_integer_number[T](str)! }
 		i16 { *val = parse_integer_number[T](str)! }
@@ -1845,7 +2028,7 @@ fn (mut decoder Decoder) decode_number[T](val &T) ! {
 		u64 { *val = parse_integer_number[T](str)! }
 		int { *val = parse_int_number(str)! }
 		isize { *val = parse_integer_number[T](str)! }
-		usize { *val = parse_integer_number[T](str)! }
+		uint { *val = parse_integer_number[T](str)! }
 		f32 { *val = parse_float_number[T](str)! }
 		f64 { *val = parse_float_number[T](str)! }
 		$else { return error('`decode_number` can not decode ${T.name} type') }
@@ -1854,13 +2037,14 @@ fn (mut decoder Decoder) decode_number[T](val &T) ! {
 
 // decode_number_from_string parses a number from a JSON string value (default mode).
 // This extracts the content between quotes and parses it as a number.
+@[manualfree]
 fn (mut decoder Decoder) decode_number_from_string[T]() !T {
 	string_info := decoder.current_value()
 	// Extract string content without quotes (position+1 to skip opening quote, length-2 to exclude both quotes)
 	if string_info.length < 2 {
 		return error('invalid string for number conversion')
 	}
-	str := decoder.json[string_info.position + 1..string_info.position + string_info.length - 1]
+	str := decoder.json.substr_unsafe(string_info.position + 1, string_info.position + string_info.length - 1)
 	$if T.unaliased_typ is i8 {
 		return parse_integer_number[T](str)!
 	} $else $if T.unaliased_typ is i16 {
@@ -1879,11 +2063,9 @@ fn (mut decoder Decoder) decode_number_from_string[T]() !T {
 		return parse_integer_number[T](str)!
 	} $else $if T is int {
 		return parse_int_number(str)!
-	} $else $if T.unaliased_typ is int {
+	} $else $if T.unaliased_typ is int || T.unaliased_typ is isize {
 		return parse_integer_number[T](str)!
-	} $else $if T.unaliased_typ is isize {
-		return parse_integer_number[T](str)!
-	} $else $if T.unaliased_typ is usize {
+	} $else $if T.unaliased_typ is uint {
 		return parse_integer_number[T](str)!
 	} $else $if T.unaliased_typ is f32 {
 		return parse_float_number[T](str)!

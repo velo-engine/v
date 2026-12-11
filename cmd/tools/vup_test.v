@@ -3,6 +3,62 @@ import v.skills
 
 const vexe = @VEXE
 const vroot = os.dir(vexe)
+const vup_test_tools_dir = os.join_path(os.abs_path(os.vtmp_dir()), 'vup_test_tools_${os.getpid()}')
+
+fn testsuite_begin() {
+	os.rmdir_all(vup_test_tools_dir) or {}
+}
+
+fn testsuite_end() {
+	os.rmdir_all(vup_test_tools_dir) or {}
+}
+
+fn vup_test_tool(name string) !string {
+	tool := os.join_path(vup_test_tools_dir, name)
+	if !os.is_executable(tool) {
+		os.mkdir_all(vup_test_tools_dir)!
+		build := os.exec([vexe, '-o', tool, os.join_path(vroot, 'cmd', 'tools', name + '.v')])
+		if build.exit_code != 0 {
+			os.rm(tool) or {}
+			return error('could not build ${name}: ${build.output}')
+		}
+	}
+	return tool
+}
+
+fn vup_host_fixture() !string {
+	tool := os.join_path(vup_test_tools_dir, 'vup_host_fixture')
+	if os.is_executable(tool) {
+		return tool
+	}
+	os.mkdir_all(vup_test_tools_dir)!
+	source := os.read_file(os.join_path(vroot, 'cmd', 'tools', 'vup.v'))!
+	deferred := 'defer_cleanup := $if windows {'
+	arm64 := '$if windows && arm64 {'
+	assert source.count(deferred) == 1
+	assert source.count(arm64) == 3
+	assert source.count('@VCURRENTHASH') == 1
+	// Simulate the platforms per invocation and match the fallback fixture's revision.
+	file := '${tool}.v'
+	os.write_file(file, source.replace_each([
+		deferred,
+		'defer_cleanup := if os.getenv("VUP_TEST_HOST") == "windows" {',
+		'$else {\n\t\tfalse',
+		'else {\n\t\tfalse',
+		arm64,
+		'if os.getenv("VUP_TEST_HOST") == "windows-arm64" {',
+		'$else {\n\t\tcommand = if',
+		'else {\n\t\tcommand = if',
+		'@VCURRENTHASH',
+		"'abcdef0'",
+	]))!
+	build := os.exec([vexe, '-o', tool, file])
+	if build.exit_code != 0 {
+		os.rm(tool) or {}
+		return error('could not build the vup host fixture: ${build.output}')
+	}
+	return tool
+}
 
 // held_back_line and held_back_hint are what `v up` says about the skills it
 // leaves alone, whether they were edited or have no install record.
@@ -55,9 +111,11 @@ fn rebundle(fake_vroot string, name string) ! {
 // It returns the checkout, the home directory, the built tool, and a PATH
 // holding only the stand-ins.
 fn vup_report_fixture() !(string, string, string, string) {
-	root := os.join_path(os.vtmp_dir(), 'vup_report_${os.getpid()}')
+	mut root := os.join_path(os.vtmp_dir(), 'vup_report_${os.getpid()}')
 	os.rmdir_all(root) or {}
 	os.mkdir_all(root) or { panic(err) }
+	// Match the checkout's physical path when macOS exposes /tmp through /private/tmp.
+	root = os.real_path(root)
 	home := os.join_path(root, 'home')
 	os.mkdir_all(os.join_path(home, '.agents', 'skills')) or { panic(err) }
 	for name in ['alpha', 'beta', 'gamma'] {
@@ -76,15 +134,20 @@ fn vup_report_fixture() !(string, string, string, string) {
 	os.write_file(os.join_path(root, '.git', 'HEAD'), 'ref: refs/heads/master\n')!
 	os.write_file(os.join_path(git_refs, 'master'),
 		'abcdef0123456789abcdef0123456789abcdef01\n')!
+	os.mkdir_all(os.join_path(root, 'thirdparty', 'tcc', '.git'))!
 
 	bin_dir := os.join_path(root, 'bin')
 	os.mkdir_all(bin_dir)!
+	// OpenBSD's POSIX shell has no printf builtin; expose it to the isolated PATH.
+	printf := os.find_abs_path_of_executable('printf')!
+	os.symlink(printf, os.join_path(bin_dir, 'printf'))!
 	// Every stand-in records its call in `calls.log`, so a test can tell that an
 	// update never started.
 	log_call := 'printf "%s %s\\n" "\${0##*/}" "\$*" >> ' +
 		os.quoted_path(os.join_path(root, 'calls.log')) + '\n'
 	write_executable(os.join_path(bin_dir, 'git'), '#!/bin/sh\n' + log_call +
-		'if [ "\$1" = "pull" ]; then\n  echo "Already up to date."\nfi\nexit 0\n')!
+		'if [ "\$1" = "-C" ]; then\n  echo "1111111111111111111111111111111111111111"\n' +
+		'elif [ "\$1" = "pull" ]; then\n  echo "Already up to date."\nfi\nexit 0\n')!
 	write_executable(os.join_path(bin_dir, 'make'), '#!/bin/sh\n' + log_call + 'exit 0\n')!
 	// The BSDs and Solaris refresh TCC with `gmake`, which has to be found on PATH.
 	write_executable(os.join_path(bin_dir, 'gmake'), '#!/bin/sh\n' + log_call + 'exit 0\n')!
@@ -98,10 +161,7 @@ fn vup_report_fixture() !(string, string, string, string) {
 		'\n  echo "alpha: updated 2 file(s)"\n  echo "beta was edited" >&2\n  exit 1\nfi\n' +
 		'echo "V 0.5.2 abcdef0"\nexit 0\n')!
 
-	tool := os.join_path(root, 'vup')
-	build := os.exec([vexe, '-o', '${tool}', os.join_path(vroot, 'cmd', 'tools', 'vup.v')])
-	assert build.exit_code == 0, build.output
-	return root, home, tool, bin_dir
+	return root, home, vup_test_tool('vup')!, bin_dir
 }
 
 // run_vup runs the built tool with only the stand-ins on PATH and `home` as the
@@ -110,6 +170,328 @@ fn run_vup(root string, home string, tool string, bin_dir string, extra ...strin
 	mut args := ['env', 'PATH=${bin_dir}', 'HOME=${home}', 'VEXE=' + os.join_path(root, 'v'), tool]
 	args << extra
 	return os.exec(args)
+}
+
+fn test_vup_preserves_caches_without_updates_and_wipes_after_rebuilds() ! {
+	$if windows {
+		return
+	}
+	root, home, tool, bin_dir := vup_report_fixture()!
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	write_executable(os.join_path(bin_dir, 'cc'), '#!/bin/sh\nexit 0\n')!
+	wipe_tool := vup_test_tool('vwipe-cache')!
+	log := os.join_path(root, 'compiler_calls.log')
+	write_executable(os.join_path(root, 'v'), '#!/bin/sh\n' +
+		'printf "%s\\n" "\$*" >> ' + os.quoted_path(log) + '\n' +
+		'if [ "\$1" = "wipe-cache" ]; then exec ' + os.quoted_path(wipe_tool) + '; fi\n' +
+		'echo "V 0.5.2 abcdef0"\nexit 0\n')!
+	cache := os.join_path(root, 'module cache')
+	tmp := os.join_path(root, 'tmp cache')
+	v3cache := os.join_path(root, 'v3 cache')
+	tools := os.join_path(root, 'tool cache')
+	xdg_cache := os.join_path(home, '.cache')
+	targets := [cache, tmp, v3cache, tools, tools + '.untrusted-old',
+		os.join_path(xdg_cache, 'v', 'tools'), os.join_path(home, '.vtools'),
+		os.join_path(home, '.v', 'tools')]
+	// Repeat the already-current path, and exercise forced rebuilds and verbose updates too.
+	for options in [[]string{}, []string{}, ['-skip_current'], ['-prod'], ['-skip_v_self'], ['-v']] {
+		should_wipe := options.any(it in ['-skip_current', '-prod', '-skip_v_self'])
+		for target in targets {
+			os.mkdir_all(target)!
+			os.write_file(os.join_path(target, 'stale'), 'old cache data')!
+		}
+		// Historical configurations, including test selectors, must never be replayed.
+		for i in 0 .. 128 {
+			dir := os.join_path(v3cache, 'v3_module_cache_deadbeef', 'configuration_${i}')
+			os.mkdir_all(dir)!
+			os.write_file(os.join_path(dir, 'stale'), '-gc none -run-only test_selected')!
+		}
+		os.write_file(log, '')!
+		result := os.exec(['env', 'PATH=${bin_dir}', 'HOME=${home}', 'XDG_CACHE_HOME=${xdg_cache}',
+			'VCACHE=${cache}', 'VTMP=${tmp}', 'V3CACHE=${v3cache}', 'VTOOLS_CACHE_DIR=${tools}',
+			'VEXE=' + os.join_path(root, 'v'), tool, ...options])
+		assert result.exit_code == 0, result.output
+		for target in targets {
+			assert os.exists(os.join_path(target, 'stale')) == !should_wipe, target
+		}
+		if should_wipe {
+			assert os.ls(cache)!.len == 0
+			assert os.ls(tmp)!.len == 0
+			assert os.ls(v3cache)!.len == 0
+		} else {
+			for i in 0 .. 128 {
+				assert os.read_file(os.join_path(v3cache, 'v3_module_cache_deadbeef',
+					'configuration_${i}', 'stale'))! == '-gc none -run-only test_selected'
+			}
+		}
+		calls := os.read_file(log)!.split_into_lines()
+		assert calls.filter(it == 'wipe-cache').len == if should_wipe { 1 } else { 0 }, calls.str()
+		assert !calls.any(it.contains('vup_cache_refresh_') || it.contains('-run-only')), calls.str()
+		assert !result.output.contains('Refreshing module cache'), result.output
+		assert !result.output.contains('build configurations checked'), result.output
+		assert result.output.contains('was wiped.') == should_wipe, result.output
+	}
+}
+
+fn test_vup_resolves_relative_cache_paths_before_entering_checkout() ! {
+	$if windows {
+		return
+	}
+	root, home, tool, bin_dir := vup_report_fixture()!
+	previous_dir := os.getwd()
+	defer {
+		os.chdir(previous_dir) or {}
+		os.rmdir_all(root) or {}
+	}
+	project := os.join_path(root, 'project with spaces')
+	os.mkdir_all(project)!
+	log := os.join_path(root, 'cache_paths.log')
+	write_executable(os.join_path(root, 'v'), '#!/bin/sh\n' +
+		'if [ "\$1" = "wipe-cache" ]; then\n' +
+		'  printf "%s\\n" "\$VCACHE" "\$VTMP" "\$V3CACHE" "\$VTOOLS_CACHE_DIR" > ' +
+		os.quoted_path(log) + '\n  exit 0\nfi\necho "V 0.5.2 abcdef0"\nexit 0\n')!
+	os.chdir(project)!
+	for options in [['-prod'], ['-skip_current']] {
+		result := os.exec(['env', 'PATH=${bin_dir}', 'HOME=${home}', 'VEXE=' + os.join_path(root, 'v'),
+			'VCACHE=.module cache', 'VTMP=.tmp cache', 'V3CACHE=.v3 cache',
+			'VTOOLS_CACHE_DIR=.tool cache', tool, ...options])
+		assert result.exit_code == 0, result.output
+		assert os.read_file(log)!.split_into_lines() == ['.module cache', '.tmp cache', '.v3 cache',
+			'.tool cache'].map(os.join_path(project, it))
+	}
+}
+
+// A relative cache setting is joined to the folder `v up` was started from as it is written, so a
+// `..` after a link in it is taken as the system takes it, by the update's own builds and by the
+// cache wipe alike. A `v up` started from a folder that was removed stops at a relative setting,
+// before it calls the compiler.
+fn test_vup_takes_relative_cache_paths_as_the_system_does() ! {
+	$if windows {
+		return
+	}
+	root, home, tool, bin_dir := vup_report_fixture()!
+	previous_dir := os.getwd()
+	defer {
+		os.chdir(previous_dir) or {}
+		os.rmdir_all(root) or {}
+	}
+	project := os.join_path(root, 'project')
+	elsewhere := os.join_path(root, 'elsewhere')
+	os.mkdir_all(project)!
+	os.mkdir_all(os.join_path(elsewhere, 'deep'))!
+	os.symlink(os.join_path(elsewhere, 'deep'), os.join_path(project, 'link'))!
+	log := os.join_path(root, 'cache_paths.log')
+	write_executable(os.join_path(root, 'v'), '#!/bin/sh\n' +
+		'printf "%s|%s|%s|%s|%s\\n" "\$1" "\$VCACHE" "\$VTMP" "\$V3CACHE" "\$VTOOLS_CACHE_DIR" >> ' +
+		os.quoted_path(log) + '\necho "V 0.5.2 abcdef0"\nexit 0\n')!
+	settings := ['link/../module cache', 'link/../tmp cache', 'link/../v3 cache', 'link/../tool cache']
+	os.chdir(project)!
+	os.write_file(log, '')!
+	result := os.exec(['env', 'PATH=${bin_dir}', 'HOME=${home}', 'VEXE=' + os.join_path(root, 'v'),
+		'VCACHE=${settings[0]}', 'VTMP=${settings[1]}', 'V3CACHE=${settings[2]}',
+		'VTOOLS_CACHE_DIR=${settings[3]}', tool, '-skip_current'])
+	assert result.exit_code == 0, result.output
+	calls := os.read_file(log)!.split_into_lines()
+	expected := settings.map(project + os.path_separator + it).join('|')
+	assert calls.len >= 2 && calls.any(it.starts_with('wipe-cache|')), calls.str()
+	for call in calls {
+		assert call.all_after('|') == expected, calls.str()
+	}
+	// The system takes `link/..` to be `elsewhere`, where `v up` made the VTMP folder.
+	assert os.is_dir(os.join_path(elsewhere, 'tmp cache')), result.output
+	assert !os.exists(os.join_path(project, 'tmp cache')), result.output
+	gone := os.join_path(root, 'gone')
+	os.mkdir_all(gone)!
+	os.chdir(gone)!
+	os.rmdir(gone)!
+	for name in ['VCACHE', 'VTMP', 'V3CACHE', 'VTOOLS_CACHE_DIR'] {
+		os.write_file(log, '')!
+		mut env := ['PATH=${bin_dir}', 'HOME=${home}', 'VEXE=' + os.join_path(root, 'v')]
+		for other in ['VCACHE', 'VTMP', 'V3CACHE', 'VTOOLS_CACHE_DIR'] {
+			env << if other == name {
+				'${other}=relative'
+			} else {
+				'${other}=' + os.join_path(root, 'absolute ${other}')
+			}
+		}
+		stopped := os.exec(['env', ...env, tool])
+		assert stopped.exit_code == 1, '${name}: ${stopped.output}'
+		assert stopped.output.contains('v up: ${name} holds the relative path `relative`'), stopped.output
+		assert os.read_file(log)! == '', '${name}: ${stopped.output}'
+	}
+}
+
+fn test_vup_wipes_caches_when_the_checkout_changes_without_rebuilding() ! {
+	$if windows {
+		return
+	}
+	root, home, tool, bin_dir := vup_report_fixture()!
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	// Simulate a documentation-only pull: the checkout moves, but the compiler
+	// implementation still matches the existing executable.
+	ref := os.join_path(root, '.git', 'refs', 'heads', 'master')
+	write_executable(os.join_path(bin_dir, 'git'), '#!/bin/sh\n' +
+		'if [ "\$1" = "-C" ]; then\n  echo "1111111111111111111111111111111111111111"\n' +
+		'elif [ "\$1" = "pull" ]; then\n' +
+		'  echo "fedcba9876543210fedcba9876543210fedcba98" > ' + os.quoted_path(ref) +
+		'\nfi\nexit 0\n')!
+	updated := run_vup(root, home, tool, bin_dir)!
+	assert updated.exit_code == 0, updated.output
+	assert updated.output.contains('not recompiling V.'), updated.output
+	log := os.join_path(root, 'calls.log')
+	assert os.read_file(log)!.contains('v wipe-cache\n')
+	// On the next run neither checkout changes. The compiler's older recorded
+	// revision must not cause another cache wipe.
+	os.write_file(log, '')!
+	unchanged := run_vup(root, home, tool, bin_dir)!
+	assert unchanged.exit_code == 0, unchanged.output
+	assert !os.read_file(log)!.contains('v wipe-cache\n')
+}
+
+fn test_vup_wipes_default_cache_from_relative_vmodules() ! {
+	$if windows {
+		return
+	}
+	root, home, tool, bin_dir := vup_report_fixture()!
+	previous_dir := os.getwd()
+	defer {
+		os.chdir(previous_dir) or {}
+		os.rmdir_all(root) or {}
+	}
+	write_executable(os.join_path(root, 'v'), '#!/bin/sh\n' +
+		'if [ "\$1" = "wipe-cache" ]; then exec ' + os.quoted_path(vexe) + ' wipe-cache; fi\n' +
+		'echo "V 0.5.2 abcdef0"\nexit 0\n')!
+	project := os.join_path(root, 'project')
+	os.mkdir_all(project)!
+	os.chdir(project)!
+	caller_cache := os.join_path(project, '.vmodules with spaces', '.cache')
+	checkout_cache := os.join_path(root, '.vmodules with spaces', '.cache')
+	for options in [['-prod'], ['-skip_current']] {
+		for cache in [caller_cache, checkout_cache] {
+			os.mkdir_all(cache)!
+			os.write_file(os.join_path(cache, 'stale'), 'cached object')!
+		}
+		result := os.exec(['env', '-u', 'VCACHE', 'PATH=${bin_dir}', 'HOME=${home}',
+			'XDG_CACHE_HOME=' + os.join_path(home, '.cache'), 'VEXE=' + os.join_path(root, 'v'),
+			'VMODULES=.vmodules with spaces${os.path_delimiter}.other modules',
+			'VTMP=' + os.join_path(root, 'tmp'), 'V3CACHE=' + os.join_path(root, 'v3cache'),
+			'VTOOLS_CACHE_DIR=' + os.join_path(root, 'tools'), tool, ...options])
+		assert result.exit_code == 0, result.output
+		assert !os.exists(os.join_path(caller_cache, 'stale')), result.output
+		assert os.read_file(os.join_path(checkout_cache, 'stale'))! == 'cached object'
+		assert result.output.contains('V cache folder ${caller_cache} was wiped.'), result.output
+	}
+}
+
+fn test_vup_reports_real_cache_filesystem_failures() ! {
+	$if windows {
+		return
+	}
+	root, home, tool, bin_dir := vup_report_fixture()!
+	locked := os.join_path(root, 'cache', 'locked')
+	defer {
+		os.chmod(locked, 0o700) or {}
+		os.rmdir_all(root) or {}
+	}
+	wipe_tool := vup_test_tool('vwipe-cache')!
+	// Exercise both the compiler's built-in command and the standalone tool.
+	for cleanup in [vexe, wipe_tool] {
+		write_executable(os.join_path(root, 'v'), '#!/bin/sh\n' +
+			'if [ "\$1" = "wipe-cache" ]; then exec ' + os.quoted_path(cleanup) + ' wipe-cache; fi\n' +
+			'echo "V 0.5.2 abcdef0"\nexit 0\n')!
+		for operation in ['remove', 'create'] {
+			if operation == 'remove' && os.getuid() == 0 { continue }
+			cache := if operation == 'remove' {
+				os.mkdir_all(locked)!
+				os.write_file(os.join_path(locked, 'object.o'), 'cached object')!
+				os.chmod(locked, 0o500)!
+				os.dir(locked)
+			} else {
+				blocker := os.join_path(root, 'not_a_directory')
+				os.write_file(blocker, 'a file cannot contain a cache directory')!
+				os.join_path(blocker, 'cache')
+			}
+			for options in [['-prod'], ['-skip_current']] {
+				result := os.exec(['env', 'PATH=${bin_dir}', 'HOME=${home}',
+					'XDG_CACHE_HOME=' + os.join_path(home, '.cache'),
+					'VEXE=' + os.join_path(root, 'v'), 'VCACHE=${cache}',
+					'VTMP=' + os.join_path(root, 'tmp'), 'V3CACHE=' + os.join_path(root, 'v3cache'),
+					'VTOOLS_CACHE_DIR=' + os.join_path(root, 'tools'), tool, ...options])
+				assert result.exit_code != 0, result.output
+				assert result.output.contains('could not ${operation} V cache folder ${cache}:'), result.output
+				assert result.output.contains('v up: wiping caches failed'), result.output
+				assert !result.output.contains('V cache folder ${cache} was wiped.'), result.output
+			}
+			if operation == 'remove' {
+				assert os.read_file(os.join_path(locked, 'object.o'))! == 'cached object'
+				os.chmod(locked, 0o700)!
+			}
+		}
+	}
+}
+
+fn test_vup_requests_deferred_windows_cleanup_only_after_success() ! {
+	$if windows {
+		return
+	}
+	root, home, _, bin_dir := vup_report_fixture()!
+	defer { os.rmdir_all(root) or {} }
+	tool := vup_host_fixture()!
+	command := ['env', 'PATH=${bin_dir}', 'HOME=${home}', 'VEXE=' + os.join_path(root, 'v'),
+		'VUP_TEST_HOST=windows', 'VUP_DEFER_CACHE_WIPE=1', tool]
+	install(root, os.join_path(home, '.agents', 'skills'), 'alpha')!
+	rebundle(root, 'alpha')!
+	log := os.join_path(root, 'calls.log')
+	for options in [[]string{}, ['-skip_current'], ['-prod'], ['-h'], ['--unknown']] {
+		os.write_file(log, '')!
+		result := os.exec([...command, ...options])
+		expected := if options.len == 0 || '-h' in options {
+			0
+		} else if '--unknown' in options {
+			1
+		} else {
+			80
+		}
+		assert result.exit_code == expected, result.output
+		calls := os.read_file(log)!
+		assert !calls.contains('wipe-cache'), calls
+		if options.len == 0 || expected == 80 {
+			assert result.output.contains('Current V version:'), result.output
+			assert result.output.contains('skills: can be refreshed: alpha'), result.output
+		} else {
+			assert calls == '', calls
+		}
+	}
+	// TCC refresh uses gmake on the BSDs and Solaris, and make on other Unix hosts.
+	for make_name in ['make', 'gmake'] {
+		write_executable(os.join_path(bin_dir, make_name), '#!/bin/sh\nexit 9\n')!
+	}
+	failed := os.exec(command)
+	assert failed.exit_code == 1, failed.output
+	assert !failed.output.contains('Current V version:') || failed.output.contains('Updating TCC *failed*.'), failed.output
+}
+
+fn test_vup_reports_cache_wipe_failures() ! {
+	$if windows {
+		return
+	}
+	root, home, tool, bin_dir := vup_report_fixture()!
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	write_executable(os.join_path(root, 'v'), '#!/bin/sh\n' +
+		'if [ "\$1" = "wipe-cache" ]; then echo "cache cleanup failed" >&2; exit 9; fi\n' +
+		'echo "V 0.5.2 abcdef0"\nexit 0\n')!
+	for options in [['-prod'], ['-skip_current']] {
+		result := run_vup(root, home, tool, bin_dir, ...options)!
+		assert result.exit_code != 0, result.output
+		assert result.output.contains('cache cleanup failed'), result.output
+		assert result.output.contains('v up: wiping caches failed'), result.output
+	}
 }
 
 fn test_vup_rebuilds_for_transitive_dependencies_and_honors_rebuild_options() ! {
@@ -121,7 +503,9 @@ fn test_vup_rebuilds_for_transitive_dependencies_and_honors_rebuild_options() ! 
 		os.rmdir_all(root) or {}
 	}
 	git := os.find_abs_path_of_executable('git')!
-	write_executable(os.join_path(bin_dir, 'cc'), '#!/bin/sh\nexit 0\n')!
+	for name in ['cc', 'clang', 'gcc', 'tcc'] {
+		write_executable(os.join_path(bin_dir, name), '#!/bin/sh\nexit 0\n')!
+	}
 	sources := os.join_path(root, 'source comparison')
 	os.mkdir_all(sources)!
 	paths := ['cmd/v/v.v', 'vlib/crypto/sha256/sha256.v', 'vlib/runtime/runtime.v', 'vlib/sync/sync.v',
@@ -150,6 +534,7 @@ fn test_vup_rebuilds_for_transitive_dependencies_and_honors_rebuild_options() ! 
 		'printf "v %s\\n" "\$*" >> ' + os.quoted_path(log) + '\n' +
 		'echo "V 0.5.2 ${hash[..7]}"\nexit 0\n')!
 	write_executable(os.join_path(bin_dir, 'git'), '#!/bin/sh\n' +
+		'if [ "\$1" = "-C" ]; then\n  echo "1111111111111111111111111111111111111111"\nfi\n' +
 		'if [ "\$1" = "diff" ]; then\n  exec ' + os.quoted_path(git) + ' -C ' +
 		os.quoted_path(sources) + ' "\$@"\nfi\nexit 0\n')!
 	for path in paths {
@@ -160,6 +545,7 @@ fn test_vup_rebuilds_for_transitive_dependencies_and_honors_rebuild_options() ! 
 		calls := os.read_file(log)!
 		should_rebuild := !path.ends_with('_test.v') && !path.ends_with('.md')
 		assert calls.contains('v self\n') == should_rebuild, '${path}: ${calls}'
+		assert calls.contains('v wipe-cache\n') == should_rebuild, '${path}: ${calls}'
 		assert result.output.contains('not recompiling V.') == !should_rebuild, result.output
 		os.write_file(os.join_path(sources, path), 'original\n')!
 	}
@@ -194,6 +580,33 @@ fn test_vup_rebuilds_for_transitive_dependencies_and_honors_rebuild_options() ! 
 	assert unknown_checkout.exit_code == 0, unknown_checkout.output
 	assert !unknown_checkout.output.contains('V is already updated.'), unknown_checkout.output
 	assert os.read_file(log)!.contains('v self\n')
+}
+
+fn test_vup_preserves_native_windows_arm64_on_bootstrap_rebuild() ! {
+	$if windows {
+		return
+	}
+	root, home, _, bin_dir := vup_report_fixture()!
+	defer { os.rmdir_all(root) or {} }
+	tool := vup_host_fixture()!
+	command := ['env', 'PATH=${bin_dir}', 'HOME=${home}', 'VEXE=' + os.join_path(root, 'v'),
+		'VUP_TEST_HOST=windows-arm64', tool, '-skip_v_self']
+	bootstrap_log := os.join_path(root, 'bootstrap.log')
+	bootstrap := os.join_path(root, 'cmd', 'tools', 'builders', 'windows_arm64_release.ps1')
+	write_executable(os.join_path(bin_dir, 'pwsh'), '#!/bin/sh\n' +
+		'printf "%s\\n" "\$@" > ' + os.quoted_path(bootstrap_log) + '\nexit 0\n')!
+	result := os.exec(command)
+	assert result.exit_code == 0, result.output
+	assert os.read_file(bootstrap_log)!.split_into_lines() == ['-NoProfile', '-ExecutionPolicy',
+		'Bypass', '-File', bootstrap]
+	calls := os.read_file(os.join_path(root, 'calls.log'))!
+	assert !calls.contains('make'), calls
+	assert !calls.contains('latest_tcc'), calls
+	write_executable(os.join_path(bin_dir, 'pwsh'), '#!/bin/sh\necho "ARM64 bootstrap failed"\nexit 9\n')!
+	failed := os.exec(command)
+	assert failed.exit_code != 0, failed.output
+	assert failed.output.contains('ARM64 bootstrap failed'), failed.output
+	assert failed.output.contains('Recompiling V *failed*.'), failed.output
 }
 
 fn test_vup_reports_both_groups_and_names_the_scope_to_use() ! {
@@ -272,6 +685,87 @@ fn test_vup_with_skills_still_names_held_back_skills_when_there_is_nothing_to_re
 	assert !os.exists(os.join_path(root, 'skills.log')), os.read_file(os.join_path(root, 'skills.log')) or { '' }
 }
 
+// On Windows `v up` takes a setting that is no whole path as Windows and the wipe take it: from the
+// folder that is current on the drive it names (`C:cache`), from the root of the current drive
+// (`\cache`), or from the working folder, with `..` as text, also when that folder is a link, which
+// is not followed. `v up` builds and runs tools there that a test cannot stand in for, so its
+// `caller_path` is built from vup.v's own source into a small program, which this test runs. The
+// paths it must give are spelled out from the folders the test makes, not asked of V.
+fn test_vup_takes_settings_as_windows_and_the_wipe_take_them() ! {
+	$if !windows {
+		return
+	}
+	// A checkout can have Windows line ends.
+	source := os.read_file(os.join_path(vroot, 'cmd', 'tools', 'vup.v'))!.replace('\r\n', '\n')
+	imports := source.split_into_lines().filter(it.starts_with('import ') && it != 'import os')
+	start := source.index('\nfn caller_path(') or { return error('vup.v has no caller_path') }
+	length := source[start + 1..].index('\n}\n') or { return error('caller_path has no end') }
+	function := source[start..start + 1 + length + 3]
+	root := os.join_path(os.abs_path(os.vtmp_dir()), 'vup_caller_path_${os.getpid()}')
+	project := os.join_path(root, 'project')
+	plain := os.join_path(project, 'plain')
+	link := os.join_path(project, 'link')
+	deep := os.join_path(root, 'elsewhere', 'deep')
+	previous_dir := os.getwd()
+	previous_vtmp := os.getenv_opt('VTMP')
+	os.mkdir_all(plain)!
+	os.mkdir_all(deep)!
+	defer {
+		os.chdir(previous_dir) or {}
+		if value := previous_vtmp {
+			os.setenv('VTMP', value, true)
+		} else {
+			os.unsetenv('VTMP')
+		}
+		// The junction itself, before what is around it.
+		os.rmdir(link) or {}
+		os.rmdir_all(root) or {}
+	}
+	junction := os.exec(['cmd', '/c', 'mklink', '/J', link, deep])
+	assert junction.exit_code == 0, junction.output
+	file := os.join_path(root, 'caller_path.v')
+	os.write_file(file, 'import os\n' +
+		imports.filter(function.contains('${it.all_after_last('.')}.')).join('\n') +
+		'\n' + function +
+		'\nfn main() {\n\tprintln(caller_path(os.args[1], os.args[2], os.getwd()))\n}\n')!
+	tool := os.join_path(root, 'caller_path.exe')
+	build := os.exec([vexe, '-o', tool, file])
+	assert build.exit_code == 0, build.output
+	drive := root[..2]
+	assert drive[1] == `:`, root
+	for wd in [link, plain] {
+		os.chdir(wd)!
+		for written, expected in {
+			'${drive}cache':                  os.join_path_single(wd, 'cache')
+			'${drive}..\\cache':              os.join_path_single(project, 'cache')
+			'${drive}../cache':               os.join_path_single(project, 'cache')
+			'${drive}':                       wd
+			'${drive}.':                      wd
+			'\\v_rooted_setting':             '${drive}\\v_rooted_setting'
+			'/v_rooted_setting':              '${drive}\\v_rooted_setting'
+			'cache':                          os.join_path_single(wd, 'cache')
+			'cache.':                         os.join_path_single(wd, 'cache')
+			'..\\cache':                      os.join_path_single(project, 'cache')
+			'../cache':                       os.join_path_single(project, 'cache')
+			'${root}\\whole\\cache':          '${root}\\whole\\cache'
+			// Windows reads such a path as it stands, and would make another folder's of it.
+			'\\\\?\\${root}\\whole\\dotted.': '\\\\?\\${root}\\whole\\dotted.'
+		} {
+			os.setenv('VTMP', root, true)
+			result := os.exec([tool, 'VTMP', written])
+			assert result.exit_code == 0, result.output
+			assert result.output.trim_space() == expected, '${wd}: ${written}: ${result.output}'
+			if written.ends_with('cache') || written.ends_with('cache.') {
+				// What `v up` makes of a setting is the folder that a wipe started here takes it for.
+				os.setenv('VTMP', written, true)
+				wipe := os.exec([vexe, 'wipe-cache', '--vtmp', '--dry-run'])
+				assert wipe.exit_code == 0, wipe.output
+				assert wipe.output.contains(' folder ${expected}'), '${wd}: ${written}: ${wipe.output}'
+			}
+		}
+	}
+}
+
 fn test_refresh_candidates_splits_refreshable_from_held_back() ! {
 	fake_vroot, dir, root := skills_fixture(['alpha', 'beta', 'gamma'])!
 	defer {
@@ -333,115 +827,26 @@ fn test_vup_generates_windows_c_without_handle_type_errors() ! {
 	defer {
 		os.rmdir_all(test_root) or {}
 	}
-	// A test compiled by the compatibility compiler must still exercise the
-	// default compiler, which checks C macros as integers.
-	compiler := if os.base(vexe) == 'v1_fallback.exe' {
-		os.join_path(vroot, 'v.exe')
-	} else if os.base(vexe) == 'v1_fallback' {
-		os.join_path(vroot, 'v')
-	} else {
-		vexe
-	}
+	compiler := vexe
 	source := os.join_path(vroot, 'cmd', 'tools', 'vup.v')
 	for cc in ['msvc', 'gcc', 'tcc'] {
 		c_file := os.join_path(test_root, 'vup_${cc}.c')
 		// Generating C exercises the Windows checker without needing a Windows SDK.
-		result := os.exec([compiler, '-new-compiler', '-g', '-gc', 'none', '-nocache', '-os', 'windows',
-			'-arch', 'amd64', '-cc', cc, '-o', c_file, source])
+		result := os.exec([compiler, '-g', '-gc', 'none', '-nocache', '-os', 'windows', '-arch',
+			'amd64', '-cc', cc, '-o', c_file, source])
 		assert result.exit_code == 0, result.output
 		assert os.is_file(c_file)
 	}
+	arm64 := os.join_path(test_root, 'vup_arm64.c')
+	arm64_result := os.exec([compiler, '-g', '-gc', 'none', '-nocache', '-os', 'windows', '-arch',
+		'arm64', '-cc', 'msvc', '-o', arm64, source])
+	assert arm64_result.exit_code == 0, arm64_result.output
+	assert os.is_file(arm64)
 }
 
 fn write_executable(path string, content string) ! {
 	os.write_file(path, content)!
 	os.chmod(path, 0o755)!
-}
-
-fn test_vup_checks_primary_compiler_when_built_by_v1_fallback() ! {
-	$if windows {
-		return
-	}
-	test_root := os.join_path(os.vtmp_dir(), 'vup_primary_compiler_${os.getpid()}')
-	os.rmdir_all(test_root) or {}
-	os.mkdir_all(test_root)!
-	defer {
-		os.rmdir_all(test_root) or {}
-	}
-
-	tool := os.join_path(test_root, 'vup')
-	build := os.exec([vexe, '-o', '${tool}', os.join_path(vroot, 'cmd', 'tools', 'vup.v')])
-	assert build.exit_code == 0, build.output
-
-	git_refs := os.join_path(test_root, '.git', 'refs', 'heads')
-	os.mkdir_all(git_refs)!
-	os.write_file(os.join_path(test_root, '.git', 'HEAD'), 'ref: refs/heads/master\n')!
-	os.write_file(os.join_path(git_refs, 'master'), 'abcdef0123456789abcdef0123456789abcdef01\n')!
-
-	bin_dir := os.join_path(test_root, 'bin')
-	os.mkdir_all(bin_dir)!
-	log_file := os.join_path(test_root, 'compiler.log')
-	write_executable(os.join_path(test_root, 'v'), '#!/bin/sh\n' + 'printf "%s\\n" "\$*" >> ${os.quoted_path(log_file)}\n' + 'if [ "\$1" = "version" ]; then\n' + '  echo "V 0.5.2 abcdef0"\n' + '  exit 0\n' + 'fi\n' + 'exit 1\n')!
-	write_executable(os.join_path(test_root, 'v1_fallback'), '#!/bin/sh\n' + 'printf "fallback %s\\n" "\$*" >> ${os.quoted_path(log_file)}\n' + 'exit 1\n')!
-	write_executable(os.join_path(bin_dir, 'git'), '#!/bin/sh\n' + 'if [ "\$1" = "pull" ]; then\n' + '  echo "Already up to date."\n' + 'fi\n' + 'exit 0\n')!
-	write_executable(os.join_path(bin_dir, 'make'), '#!/bin/sh\nexit 0\n')!
-	write_executable(os.join_path(bin_dir, 'gmake'), '#!/bin/sh\nexit 0\n')!
-
-	path := '${bin_dir}:${os.getenv('PATH')}'
-	result := os.exec(['env', 'PATH=' + '${path}',
-		'VEXE=' + '${os.join_path(test_root, 'v1_fallback')}', '${tool}'])
-	assert result.exit_code == 0, result.output
-	assert result.output.contains('V is already updated.'), result.output
-	compiler_calls := os.read_file(log_file)!
-	assert !compiler_calls.contains('fallback'), compiler_calls
-	assert compiler_calls.trim_space().split_into_lines() == ['version', 'version'], compiler_calls
-}
-
-fn test_vup_restores_missing_primary_compiler_when_built_by_v1_fallback() ! {
-	$if windows {
-		return
-	}
-	test_root := os.join_path(os.vtmp_dir(), 'vup_missing_primary_compiler_${os.getpid()}')
-	os.rmdir_all(test_root) or {}
-	os.mkdir_all(test_root)!
-	defer {
-		os.rmdir_all(test_root) or {}
-	}
-
-	// Give the test tool a known embedded hash so the fallback and checkout can
-	// appear current while the primary compiler is missing.
-	vup_source := os.read_file(os.join_path(vroot, 'cmd', 'tools', 'vup.v'))!
-	assert vup_source.count('@VCURRENTHASH') == 1
-	test_source := os.join_path(test_root, 'vup.v')
-	os.write_file(test_source, vup_source.replace('@VCURRENTHASH', "'abcdef0'"))!
-	tool := os.join_path(test_root, 'vup')
-	build := os.exec([vexe, '-o', '${tool}', test_source])
-	assert build.exit_code == 0, build.output
-
-	git_refs := os.join_path(test_root, '.git', 'refs', 'heads')
-	os.mkdir_all(git_refs)!
-	os.write_file(os.join_path(test_root, '.git', 'HEAD'), 'ref: refs/heads/master\n')!
-	os.write_file(os.join_path(git_refs, 'master'), 'abcdef0123456789abcdef0123456789abcdef01\n')!
-
-	bin_dir := os.join_path(test_root, 'bin')
-	os.mkdir_all(bin_dir)!
-	make_log := os.join_path(test_root, 'make.log')
-	fallback_log := os.join_path(test_root, 'fallback.log')
-	write_executable(os.join_path(test_root, 'v1_fallback'), '#!/bin/sh\n' + 'printf "%s\\n" "\$*" >> ${os.quoted_path(fallback_log)}\n' + 'if [ "\$1" = "version" ]; then\n' + '  echo "V 0.5.2 abcdef0"\n' + '  exit 0\n' + 'fi\n' + 'exit 1\n')!
-	write_executable(os.join_path(bin_dir, 'git'), '#!/bin/sh\n' + 'if [ "\$1" = "pull" ]; then\n' + '  echo "Already up to date."\n' + 'fi\n' + 'exit 0\n')!
-	write_executable(os.join_path(bin_dir, 'make'), '#!/bin/sh\n' + 'printf "make:%s\\n" "\$*" >> ${os.quoted_path(make_log)}\n' + 'exit 0\n')!
-	write_executable(os.join_path(bin_dir, 'gmake'), '#!/bin/sh\n' + 'printf "gmake:%s\\n" "\$*" >> ${os.quoted_path(make_log)}\n' + 'exit 0\n')!
-
-	path := '${bin_dir}:${os.getenv('PATH')}'
-	primary_vexe := os.join_path(os.real_path(test_root), 'v')
-	result := os.exec(['env', 'PATH=' + '${path}',
-		'VEXE=' + '${os.join_path(test_root, 'v1_fallback')}', '${tool}'])
-	assert result.exit_code == 0, result.output
-	assert result.output.contains('`${primary_vexe}` is missing, trying `make` to restore it...'), result.output
-	make_calls := os.read_file(make_log)!
-	tcc_make_call := $if freebsd || openbsd || netbsd || dragonfly || solaris { 'gmake:latest_tcc' } $else { 'make:latest_tcc' }
-	assert make_calls.trim_space().split_into_lines() == [tcc_make_call, 'make:'], make_calls
-	assert !os.exists(fallback_log), os.read_file(fallback_log) or { '' }
 }
 
 fn test_vup_help_lists_the_flags_without_touching_anything() ! {
@@ -509,4 +914,58 @@ fn test_vup_rejects_unknown_options_before_updating() ! {
 	assert result.exit_code == 0, result.output
 	assert result.output.contains('V is already updated.'), result.output
 	assert os.read_file(calls_log)!.contains('git pull'), result.output
+}
+
+fn test_vup_says_whether_tcc_changed() ! {
+	$if windows {
+		return
+	}
+	root, home, tool, bin_dir := vup_report_fixture()!
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	// The git stand-in reports the TCC checkout at the revision in `tcc_head`, and
+	// the TCC refresh moves it to the one in `tcc_next`, when there is one. Only
+	// the stand-ins are on PATH, so they use shell builtins. The BSDs and Solaris
+	// refresh TCC with `gmake`, so both names get the refresh.
+	os.mkdir_all(os.join_path(root, 'thirdparty', 'tcc', '.git'))!
+	tcc_head := os.join_path(root, 'tcc_head')
+	tcc_next := os.join_path(root, 'tcc_next')
+	os.write_file(tcc_head, '1111111111111111111111111111111111111111\n')!
+	write_executable(os.join_path(bin_dir, 'git'), '#!/bin/sh\n' +
+		'if [ "\$1" = "-C" ] && [ "\$3" = "rev-parse" ]; then\n' +
+		'  read -r rev < ${os.quoted_path(tcc_head)}\n  echo "\$rev"\nfi\nexit 0\n')!
+	for make_name in ['make', 'gmake'] {
+		write_executable(os.join_path(bin_dir, make_name), '#!/bin/sh\n' +
+			'if [ -f ${os.quoted_path(tcc_next)} ]; then\n' +
+			'  read -r rev < ${os.quoted_path(tcc_next)}\n  echo "\$rev" > ${os.quoted_path(tcc_head)}\n' +
+			'fi\nexit 0\n')!
+	}
+
+	unchanged := run_vup(root, home, tool, bin_dir)!
+	assert unchanged.exit_code == 0, unchanged.output
+	assert unchanged.output.contains('> checking for TCC updates ...'), unchanged.output
+	assert unchanged.output.contains('> TCC is already up to date.'), unchanged.output
+	assert !unchanged.output.contains('> updated TCC'), unchanged.output
+	log := os.join_path(root, 'calls.log')
+	assert !os.read_file(log)!.contains('v wipe-cache\n')
+
+	os.write_file(tcc_next, '2222222222222222222222222222222222222222\n')!
+	updated := run_vup(root, home, tool, bin_dir)!
+	assert updated.exit_code == 0, updated.output
+	assert updated.output.contains('> updated TCC to 2222222.'), updated.output
+	assert !updated.output.contains('already up to date'), updated.output
+	assert os.read_file(log)!.contains('v wipe-cache\n')
+	os.write_file(log, '')!
+	current := run_vup(root, home, tool, bin_dir)!
+	assert current.exit_code == 0, current.output
+	assert !os.read_file(log)!.contains('v wipe-cache\n')
+	// An unreadable TCC revision cannot establish that the native inputs stayed
+	// the same, so keep clearing caches conservatively in that case.
+	write_executable(os.join_path(bin_dir, 'git'), '#!/bin/sh\n' +
+		'if [ "\$1" = "-C" ]; then exit 1; fi\nexit 0\n')!
+	os.write_file(log, '')!
+	unknown := run_vup(root, home, tool, bin_dir)!
+	assert unknown.exit_code == 0, unknown.output
+	assert os.read_file(log)!.contains('v wipe-cache\n')
 }

@@ -169,6 +169,18 @@ fn asm_lsrv(rd Reg, rn Reg, rm Reg) u32 {
 	return 0x9AC02400 | (u32(rm) << 16) | (u32(rn) << 5) | u32(rd)
 }
 
+// lsl xd, xn, #shift (alias for UBFM)
+fn asm_lsl_imm(rd Reg, rn Reg, shift u32) u32 {
+	immr := (64 - shift) & 0x3f
+	imms := 63 - shift
+	return 0xD3400000 | (immr << 16) | (imms << 10) | (u32(rn) << 5) | u32(rd)
+}
+
+// asr xd, xn, #shift (alias for SBFM)
+fn asm_asr_imm(rd Reg, rn Reg, shift u32) u32 {
+	return 0x9340FC00 | (shift << 16) | (u32(rn) << 5) | u32(rd)
+}
+
 // lsr xd, xn, #shift (logical shift right immediate, 64-bit)
 // Alias for UBFM Xd, Xn, #shift, #63
 fn asm_lsr_imm(rd Reg, rn Reg, shift u32) u32 {
@@ -266,6 +278,11 @@ fn asm_cset_lo(rd Reg) u32 {
 	return 0x9A9F27E0 | u32(rd)
 }
 
+// csel rd, rn, xzr, lo selects zero when the unsigned comparison is out of range.
+fn asm_csel_lo_or_zero(rd Reg, rn Reg) u32 {
+	return 0x9A9F3000 | (u32(rn) << 5) | u32(rd)
+}
+
 // cset rd, ls (unsigned less or equal)
 fn asm_cset_ls(rd Reg) u32 {
 	return 0x9A9F87E0 | u32(rd)
@@ -276,6 +293,11 @@ fn asm_cset_ls(rd Reg) u32 {
 // fcmp dn, dm (compare two double-precision floats, sets NZCV)
 fn asm_fcmp_d(dn Reg, dm Reg) u32 {
 	return 0x1E602000 | (u32(dm) << 16) | (u32(dn) << 5)
+}
+
+// fcmp sn, sm (compare two single-precision floats, sets NZCV)
+fn asm_fcmp_s(dn Reg, dm Reg) u32 {
+	return 0x1E202000 | (u32(dm) << 16) | (u32(dn) << 5)
 }
 
 // === Memory ===
@@ -322,6 +344,21 @@ fn asm_str_imm_h(rt Reg, rn Reg, imm12 u32) u32 {
 // imm12 is the byte offset; range 0..4095
 fn asm_str_imm_b(rt Reg, rn Reg, imm12 u32) u32 {
 	return 0x39000000 | (imm12 << 10) | (u32(rn) << 5) | u32(rt)
+}
+
+// fmov dd, dn
+fn asm_fmov_d_d(dd int, dn int) u32 {
+	return 0x1E604000 | (u32(dn) << 5) | u32(dd)
+}
+
+// stp dt, dt2, [rn, #simm7] (signed offset scaled by 8)
+fn asm_stp_d_offset(dt int, dt2 int, rn Reg, simm7 i32) u32 {
+	return 0x6D000000 | (u32(simm7 & 0x7F) << 15) | (u32(dt2) << 10) | (u32(rn) << 5) | u32(dt)
+}
+
+// ldp dt, dt2, [rn, #simm7] (signed offset scaled by 8)
+fn asm_ldp_d_offset(dt int, dt2 int, rn Reg, simm7 i32) u32 {
+	return 0x6D400000 | (u32(simm7 & 0x7F) << 15) | (u32(dt2) << 10) | (u32(rn) << 5) | u32(dt)
 }
 
 // stp rt, rt2, [rn, #simm7] (store pair, signed offset scaled by 8)
@@ -453,6 +490,32 @@ fn asm_blr(rn Reg) u32 {
 	return 0xD63F0000 | (u32(rn) << 5)
 }
 
+// ldar: load-acquire of 1 << size bytes, zero-extended.
+fn asm_ldar(rt Reg, rn Reg, size u32) u32 {
+	return (size << 30) | 0x08DFFC00 | (u32(rn) << 5) | u32(rt)
+}
+
+// stlr: store-release of the low 1 << size bytes of rt.
+fn asm_stlr(rt Reg, rn Reg, size u32) u32 {
+	return (size << 30) | 0x089FFC00 | (u32(rn) << 5) | u32(rt)
+}
+
+// ldaxr: load-acquire exclusive of 1 << size bytes, zero-extended.
+fn asm_ldaxr(rt Reg, rn Reg, size u32) u32 {
+	return (size << 30) | 0x085FFC00 | (u32(rn) << 5) | u32(rt)
+}
+
+// stlxr: store-release exclusive; rs is 0 when the store happened. It must differ
+// from rt and rn.
+fn asm_stlxr(rs Reg, rt Reg, rn Reg, size u32) u32 {
+	return (size << 30) | 0x0800FC00 | (u32(rs) << 16) | (u32(rn) << 5) | u32(rt)
+}
+
+// dmb ish
+fn asm_dmb_ish() u32 {
+	return 0xD5033BBF
+}
+
 // cbnz rt, #imm19
 fn asm_cbnz(rt Reg, rel19 i32) u32 {
 	return 0xB5000000 | ((u32(rel19) & 0x7FFFF) << 5) | u32(rt)
@@ -470,6 +533,7 @@ fn asm_b_cond(cond u32, rel19 i32) u32 {
 
 // Condition codes for b.cond
 const cond_eq = u32(0x0) // equal
+const cond_lo = u32(0x3) // lower (unsigned)
 
 const cond_ne = u32(0x1) // not equal
 
@@ -539,39 +603,77 @@ fn asm_fadd_d(dd int, dn int, dm int) u32 {
 	return 0x1E602800 | (u32(dm) << 16) | (u32(dn) << 5) | u32(dd)
 }
 
+// fsub dd, dn, dm
+fn asm_fsub_d(dd int, dn int, dm int) u32 {
+	return 0x1E603800 | (u32(dm) << 16) | (u32(dn) << 5) | u32(dd)
+}
+
+// fmul dd, dn, dm
+fn asm_fmul_d(dd int, dn int, dm int) u32 {
+	return 0x1E600800 | (u32(dm) << 16) | (u32(dn) << 5) | u32(dd)
+}
+
+// fdiv dd, dn, dm
+fn asm_fdiv_d(dd int, dn int, dm int) u32 {
+	return 0x1E601800 | (u32(dm) << 16) | (u32(dn) << 5) | u32(dd)
+}
+
+// fsqrt dd, dn
+fn asm_fsqrt_d(dd int, dn int) u32 {
+	return 0x1E61C000 | (u32(dn) << 5) | u32(dd)
+}
+
+// fadd sd, sn, sm
+fn asm_fadd_s(dd int, dn int, dm int) u32 {
+	return 0x1E202800 | (u32(dm) << 16) | (u32(dn) << 5) | u32(dd)
+}
+
+// fsub sd, sn, sm
+fn asm_fsub_s(dd int, dn int, dm int) u32 {
+	return 0x1E203800 | (u32(dm) << 16) | (u32(dn) << 5) | u32(dd)
+}
+
+// fmul sd, sn, sm
+fn asm_fmul_s(dd int, dn int, dm int) u32 {
+	return 0x1E200800 | (u32(dm) << 16) | (u32(dn) << 5) | u32(dd)
+}
+
+// fdiv sd, sn, sm
+fn asm_fdiv_s(dd int, dn int, dm int) u32 {
+	return 0x1E201800 | (u32(dm) << 16) | (u32(dn) << 5) | u32(dd)
+}
+
+// fsqrt sd, sn
+fn asm_fsqrt_s(dd int, dn int) u32 {
+	return 0x1E21C000 | (u32(dn) << 5) | u32(dd)
+}
+
+// frintz sd, sn (truncate toward zero)
+fn asm_frintz_s(dd int, dn int) u32 {
+	return 0x1E25C000 | (u32(dn) << 5) | u32(dd)
+}
+
+// frintz dd, dn (truncate toward zero)
+fn asm_frintz_d(dd int, dn int) u32 {
+	return 0x1E65C000 | (u32(dn) << 5) | u32(dd)
+}
+
 // fadd d0, d0, d1 (common case)
+// Kept because gen_test.v asserts on this word; the general encoder above
+// emits the same one for the same registers.
 fn asm_fadd_d0_d0_d1() u32 {
 	return 0x1E612800
 }
 
-// fsub d0, d0, d1
-fn asm_fsub_d0_d0_d1() u32 {
-	return 0x1E613800
+// fmsub dd, dn, dm, da (dd = da - dn * dm) — the double-precision frem
+// sequence: d - trunc(d/n)*m.
+fn asm_fmsub_d(sd int, sn int, sm int, sa int) u32 {
+	return 0x1F408000 | (u32(sm) << 16) | (u32(sa) << 10) | (u32(sn) << 5) | u32(sd)
 }
 
-// fmul d0, d0, d1
-fn asm_fmul_d0_d0_d1() u32 {
-	return 0x1E610800
-}
-
-// fdiv d0, d0, d1
-fn asm_fdiv_d0_d0_d1() u32 {
-	return 0x1E611800
-}
-
-// fdiv d2, d0, d1
-fn asm_fdiv_d2_d0_d1() u32 {
-	return 0x1E611802
-}
-
-// frintz d2, d2 (truncate to integer)
-fn asm_frintz_d2() u32 {
-	return 0x1E65C042
-}
-
-// fmsub d0, d2, d1, d0 (d0 = d0 - d2*d1) — used for fmod: a - trunc(a/b)*b
-fn asm_fmsub_d0_d2_d1_d0() u32 {
-	return 0x1F418040
+// fmsub sd, sn, sm, sa (sd = sa - sn * sm) — the single-precision frem sequence
+fn asm_fmsub_s(sd int, sn int, sm int, sa int) u32 {
+	return 0x1F008000 | (u32(sm) << 16) | (u32(sa) << 10) | (u32(sn) << 5) | u32(sd)
 }
 
 // === Float Conversions ===
@@ -626,9 +728,128 @@ fn asm_fcvt_s_d(sd int, dn int) u32 {
 	return 0x1E624000 | (u32(dn) << 5) | u32(sd)
 }
 
+// === Vector (Advanced SIMD) ===
+//
+// A `v` register holds four f32 lanes; the same register number names the low
+// 64 bits as `d` and the low 32 bits as `s`. These encoders cover the
+// four-lane f32 operations the `simd` module needs, and the 16-byte load/store
+// pair that moves a whole vector between memory and a `v` register.
+
+// fadd vd.4s, vn.4s, vm.4s
+fn asm_fadd_v4s(vd int, vn int, vm int) u32 {
+	return 0x4E20D400 | (u32(vm) << 16) | (u32(vn) << 5) | u32(vd)
+}
+
+// fsub vd.4s, vn.4s, vm.4s
+fn asm_fsub_v4s(vd int, vn int, vm int) u32 {
+	return 0x4EA0D400 | (u32(vm) << 16) | (u32(vn) << 5) | u32(vd)
+}
+
+// fmul vd.4s, vn.4s, vm.4s
+fn asm_fmul_v4s(vd int, vn int, vm int) u32 {
+	return 0x6E20DC00 | (u32(vm) << 16) | (u32(vn) << 5) | u32(vd)
+}
+
+// fdiv vd.4s, vn.4s, vm.4s
+fn asm_fdiv_v4s(vd int, vn int, vm int) u32 {
+	return 0x6E20FC00 | (u32(vm) << 16) | (u32(vn) << 5) | u32(vd)
+}
+
+// fsqrt vd.4s, vn.4s
+fn asm_fsqrt_v4s(vd int, vn int) u32 {
+	return 0x6EA1F800 | (u32(vn) << 5) | u32(vd)
+}
+
+// ldr qd, [xn, #imm12] (load 128-bit, unsigned offset scaled by 16)
+// imm12 is the byte offset divided by 16; range 0..65520 step 16.
+// ARMv8-A permits an unaligned base register here, so a vector that lives in
+// two consecutive 8-byte stack slots is reachable without re-aligning the frame.
+fn asm_ldr_q_imm(vd int, xn Reg, imm12 u32) u32 {
+	return 0x3DC00000 | ((imm12 & 0xFFF) << 10) | (u32(xn) << 5) | u32(vd)
+}
+
+// ldr sd, [xn, #imm12] (load one f32 lane, unsigned offset scaled by 4)
+// imm12 is the byte offset divided by 4; range 0..16380 step 4. Four of these
+// fill four consecutive FP registers, which is how a four-lane f32 aggregate is
+// passed to a C function under the AAPCS64 HFA rules: one `ldr q` fills one
+// register's lanes, not the four registers the callee reads.
+fn asm_ldr_s_imm(vd int, xn Reg, imm12 u32) u32 {
+	return 0xBD400000 | ((imm12 & 0xFFF) << 10) | (u32(xn) << 5) | u32(vd)
+}
+
+// str qd, [xn, #imm12] (store 128-bit, unsigned offset scaled by 16)
+// imm12 is the byte offset divided by 16; range 0..65520 step 16
+fn asm_str_q_imm(vd int, xn Reg, imm12 u32) u32 {
+	return 0x3D800000 | ((imm12 & 0xFFF) << 10) | (u32(xn) << 5) | u32(vd)
+}
+
+// The scalar f64 forms of the loads and stores above. They are the integer
+// 64-bit forms with the SIMD flag (V) set, which is the same step that turns
+// `ldr w` into `ldr s`, so a value in a stack slot moves into the register the
+// instruction names in one word instead of an integer load plus an `fmov`.
+// imm12 is the byte offset divided by 8; range 0..32760 step 8
+fn asm_ldr_d_imm(vd int, xn Reg, imm12 u32) u32 {
+	return 0xFD400000 | ((imm12 & 0xFFF) << 10) | (u32(xn) << 5) | u32(vd)
+}
+
+fn asm_str_d_imm(vd int, xn Reg, imm12 u32) u32 {
+	return 0xFD000000 | ((imm12 & 0xFFF) << 10) | (u32(xn) << 5) | u32(vd)
+}
+
+// ldur dd, [xn, #simm9] / stur dd, [xn, #simm9] (unscaled f64 load/store).
+// The unscaled immediate reaches negative offsets the scaled form cannot, so
+// the frames too small for an sp-relative slot still take one instruction.
+fn asm_ldur_d(vd int, xn Reg, simm9 i32) u32 {
+	return 0xFC400000 | (u32(simm9 & 0x1FF) << 12) | (u32(xn) << 5) | u32(vd)
+}
+
+fn asm_stur_d(vd int, xn Reg, simm9 i32) u32 {
+	return 0xFC000000 | (u32(simm9 & 0x1FF) << 12) | (u32(xn) << 5) | u32(vd)
+}
+
+// ldur sd, [xn, #simm9] (unscaled f32 load), for the same frames.
+fn asm_ldur_s(vd int, xn Reg, simm9 i32) u32 {
+	return 0xBC400000 | (u32(simm9 & 0x1FF) << 12) | (u32(xn) << 5) | u32(vd)
+}
+
 // === Special ===
 
 // udf #0 (undefined - trap)
 fn asm_udf() u32 {
 	return 0x00000000
+}
+
+// adds rd, rn, rm (flags set)
+fn asm_adds_reg(rd Reg, rn Reg, rm Reg) u32 {
+	return 0xAB000000 | (u32(rm) << 16) | (u32(rn) << 5) | u32(rd)
+}
+
+// subs rd, rn, rm (flags set)
+fn asm_subs_reg(rd Reg, rn Reg, rm Reg) u32 {
+	return 0xEB000000 | (u32(rm) << 16) | (u32(rn) << 5) | u32(rd)
+}
+
+// adc rd, rn, rm (add with carry)
+fn asm_adc(rd Reg, rn Reg, rm Reg) u32 {
+	return 0x9A000000 | (u32(rm) << 16) | (u32(rn) << 5) | u32(rd)
+}
+
+// sbc rd, rn, rm (subtract with carry)
+fn asm_sbc(rd Reg, rn Reg, rm Reg) u32 {
+	return 0xDA000000 | (u32(rm) << 16) | (u32(rn) << 5) | u32(rd)
+}
+
+// umulh rd, rn, rm (high 64 bits of the unsigned 128-bit product)
+fn asm_umulh(rd Reg, rn Reg, rm Reg) u32 {
+	return 0x9BC07C00 | (u32(rm) << 16) | (u32(rn) << 5) | u32(rd)
+}
+
+// svc #imm (supervisor call; the kernel answers in x0)
+fn asm_svc(imm u32) u32 {
+	return 0xD4000001 | ((imm & 0xFFFF) << 5)
+}
+
+// nop
+fn asm_nop() u32 {
+	return 0xD503201F
 }

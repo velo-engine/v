@@ -28,6 +28,9 @@ mut:
 	tags        map[string][]string
 	retractions map[string][]string
 	candidates  map[string]Module
+	// checkouts holds the clones made to read a release's retractions, by candidate key,
+	// so that choosing that release as a candidate does not clone it again.
+	checkouts   map[string]string
 	exact_refs  map[string][]string
 	paths       []string
 	prefer_lock bool
@@ -37,16 +40,31 @@ mut:
 	namespace   string
 }
 
+// resolver_tmp_namespace keeps only random ULID characters in the short namespace.
+fn resolver_tmp_namespace(id string) string {
+	return os.join_path('resolver', id[id.len - tmp_name_length..])
+}
+
 fn resolve_module_query(query []string, mut selector VpmInstallServerSelector, mut scope LockScope, prefer_lock bool, precise map[string]string) ![]Module {
-	namespace := os.join_path('resolver', rand.ulid())
+	// The namespace separates this resolver's temp clones from any other vpm
+	// process's, so it only has to be unique among the ones running now. A
+	// full ULID is 26 characters, and that length sits directly in the temp
+	// path a clone is checked out into; on Windows, with `.git/objects` and a
+	// long module name underneath, it is enough to push past `MAX_PATH`. The
+	// same length is used for the other short components below.
+	namespace := resolver_tmp_namespace(rand.ulid())
 	mut overrides := []Override{}
 	project := vmod.get_cache().get_by_folder(os.getwd())
 	root_file := if scope.active { os.join_path(scope.dir, 'v.mod') } else { project.vmod_file }
 	mut root_name := 'command line'
+	mut root_dir := ''
+	mut root_manifest := vmod.Manifest{}
 	if root_file != '' {
 		manifest := vmod.from_file(root_file)!
 		root_name = manifest.name
-		overrides = parse_overrides(manifest.unknown['dependency_overrides'] or { []string{} })!
+		root_dir = os.dir(root_file)
+		root_manifest = manifest
+		overrides = workspace_overrides(root_dir, manifest)!
 	}
 
 	mut r := Resolver{
@@ -58,8 +76,13 @@ fn resolve_module_query(query []string, mut selector VpmInstallServerSelector, m
 	}
 	mut pending := []Requirement{}
 	root := if scope.active { os.file_name(scope.dir) } else { 'command line' }
-	for raw in query {
-		pending << Requirement{ raw: raw, chain: [root], root: true, requiring: root_name }
+	if root_file != '' && root_manifest.workspaces.len > 0 {
+		pending = workspace_pending_requirements(query, root_dir, root_manifest, root,
+			root_name)!
+	} else {
+		for raw in query {
+			pending << Requirement{ raw: raw, chain: [root], root: true, requiring: root_name }
+		}
 	}
 	selected := r.solve(pending, map[string]Module{}, map[string][]Requirement{}, mut selector, mut scope) or {
 		r.cleanup([]Module{})
@@ -81,6 +104,67 @@ fn (mut r Resolver) cleanup(keep []Module) {
 			rmdir_all(path) or {}
 		}
 	}
+}
+
+// workspace_pending_requirements expands an aggregated workspace query into one
+// initial requirement per declaring manifest. The flattened dependency list
+// loses which member asked for what, so a member-scoped override like
+// `svc>review_dep: v2.0.0` would never match when every edge claims to require
+// the root. Matching by exact normalized string first (and by lock key when
+// `--latest` widened the constraint) restores the declaring member as the
+// requiring module for each edge.
+fn workspace_pending_requirements(query []string, root_dir string, root_manifest vmod.Manifest, root_label string, root_name string) ![]Requirement {
+	manifests := workspace_manifests(root_dir, root_manifest)!
+	mut per_manifest := [][]string{cap: manifests.len}
+	for wm in manifests {
+		mut lst := []string{}
+		for dep in project_dependencies(wm.manifest) {
+			lst << workspace_normalize_dep(dep, wm.dir)
+		}
+		per_manifest << lst
+	}
+	mut pending := []Requirement{}
+	for raw in query {
+		mut matched := []int{}
+		for mi, lst in per_manifest {
+			if raw in lst {
+				matched << mi
+			}
+		}
+		if matched.len == 0 {
+			key := lockfile_module_key(raw)
+			for mi, lst in per_manifest {
+				for dep in lst {
+					if lockfile_module_key(dep) == key {
+						matched << mi
+						break
+					}
+				}
+			}
+		}
+		if matched.len == 0 {
+			pending << Requirement{ raw: raw, chain: [root_label], root: true, requiring: root_name }
+			continue
+		}
+		for mi in matched {
+			mut requiring := manifests[mi].manifest.name
+			if requiring == '' {
+				requiring = root_name
+			}
+			// Avoid duplicate edges with the same raw and requiring module.
+			mut dupe := false
+			for existing in pending {
+				if existing.raw == raw && existing.requiring == requiring {
+					dupe = true
+					break
+				}
+			}
+			if !dupe {
+				pending << Requirement{ raw: raw, chain: [root_label], root: true, requiring: requiring }
+			}
+		}
+	}
+	return pending
 }
 
 // source discovers repository identity without following the current HEAD's
@@ -143,9 +227,40 @@ fn (mut r Resolver) version_retractions(id string) ![]string {
 	if ranges := r.retractions[id] {
 		return ranges
 	}
-	ranges := latest_version_retractions(r.sources[id].url, r.version_tags(id)!)!
+	m := r.sources[id]
+	url := m.url
+	latest := select_version_tag(r.version_tags(id)!, '*') or {
+		r.retractions[id] = []string{}
+		return []string{}
+	}
+	// Clone the latest release where `candidate` would, since it is usually the
+	// release chosen next.
+	key := id + '\0' + latest + '\0'
+	if key in r.candidates {
+		// Its checkout already exists and belongs to that candidate.
+		ranges := latest_version_retractions(url, r.version_tags(id)!)!
+		r.retractions[id] = ranges
+		return ranges
+	}
+	path := r.candidate_path(key)!
+	r.paths << path
+	VCS.git.clone(url, latest, path) or {
+		rmdir_all(path) or {}
+		return err
+	}
+	r.checkouts[key] = path
+	ranges := checkout_retractions(path, url, latest)!
 	r.retractions[id] = ranges
 	return ranges
+}
+
+// candidate_path is the temporary checkout folder of one candidate key.
+fn (r &Resolver) candidate_path(key string) !string {
+	// The component is a digest of the candidate key, cut to a short prefix for
+	// the same reason as `version_tmp_name`: a full SHA-256 as one path
+	// component pushes the temp path over `MAX_PATH` on Windows. The 48 bits
+	// that remain separate the candidates of one resolution comfortably.
+	return get_tmp_path(settings.tmp_path, os.join_path(r.namespace, sha256.hexhash(key)[0..tmp_name_length]))
 }
 
 fn remote_version_tags(url string) ![]string {
@@ -199,15 +314,22 @@ fn (mut r Resolver) candidate(id string, version string, revision string) !Modul
 		return m
 	}
 	mut m := r.sources[id]
-	path := get_tmp_path(settings.tmp_path, os.join_path(r.namespace, sha256.hexhash(key)))!
-	r.paths << path
 	vcs := m.vcs or { settings.vcs }
 	clone_ref := if !is_git_commit_hash(version) && (revision == '' || (version != '' && version == r.sources[id].version)) {
 		version
 	} else {
 		''
 	}
-	vcs.clone(m.url, clone_ref, path)!
+	mut path := ''
+	if checkout := r.checkouts[key] {
+		// `version_retractions` already cloned this release (git, at the tag).
+		path = checkout
+		r.checkouts.delete(key)
+	} else {
+		path = r.candidate_path(key)!
+		r.paths << path
+		vcs.clone(m.url, clone_ref, path)!
+	}
 	if revision != '' || is_git_commit_hash(version) {
 		vcs.checkout(path, if revision == '' { version } else { revision })!
 	}
@@ -459,6 +581,9 @@ fn (mut r Resolver) solve(pending []Requirement, selected map[string]Module, req
 		mut next := pending[1..].clone()
 		mut chain := req.chain.clone()
 		chain << m.name + at_version(m.version)
+		if m.manifest.dependencies.len > 0 {
+			verbose_println('Found ${m.manifest.dependencies.len} dependencies for `${m.name}`: ${m.manifest.dependencies}.')
+		}
 		for dep in m.manifest.dependencies {
 			next << Requirement{ raw: dep, chain: chain, requiring: m.name }
 		}

@@ -23,15 +23,10 @@ pub fn socks5_dial(proxy_url string, host string, username string, password stri
 	return &socks_conn
 }
 
-// socks5_ssl_dial create new instance of &ssl.SSLConn
-pub fn socks5_ssl_dial(proxy_url string, host string, username string, password string) !&ssl.SSLConn {
-	mut ssl_conn := ssl.new_ssl_conn(
-		verify:                 ''
-		cert:                   ''
-		cert_key:               ''
-		validate:               false
-		in_memory_verification: false
-	)!
+// socks5_ssl_dial dials `host` through the SOCKS5 proxy and wraps the socket in TLS.
+// Omitting `config` accepts any server certificate; pass the caller's TLS fields to check it.
+pub fn socks5_ssl_dial(proxy_url string, host string, username string, password string, config ssl.SSLConnectConfig) !&ssl.SSLConn {
+	mut ssl_conn := ssl.new_ssl_conn(config)!
 	mut con := socks5_dial(proxy_url, host, username, password)!
 	ssl_conn.connect(mut con, host.all_before_last(':')) or {
 		con.close() or {}
@@ -123,10 +118,10 @@ fn handshake(mut con net.Connection, host string, username string, password stri
 	if address.contains_only('.1234567890') { // ipv4
 		v << addr_type_ipv4
 		v << parse_ipv4(address)!
-	} else if address.contains_only(':1234567890abcdf') {
-		// v << addr_type_ipv6
-		// v << parse_ipv4(address)!
-		// TODO: support ipv6
+	} else if address.contains(':') {
+		// TODO: support ipv6, by emitting addr_type_ipv6 and the 16 address bytes
+		con.close() or {}
+		return error('IPv6 SOCKS5 destinations are not supported')
 	} else { // domain
 		if address.len > 255 {
 			return error('${address} is too long')

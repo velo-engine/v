@@ -1,10 +1,16 @@
+// vtest build: macos && arm64
+
 module arm64
 
 import os
-import v.parser
-import v.pref
-import v.ssa
-import v.types
+import v.util.vtest.native_fixture
+
+$if macos && arm64 {
+	import v.parser
+	import v.pref
+	import v.ssa
+	import v.types
+}
 
 fn test_native_process_exec_preserves_split_and_quoted_argv() ! {
 	$if !macos || !arm64 {
@@ -54,15 +60,8 @@ fn main() {
 		child, child_source])
 	assert child_build.exit_code == 0, child_build.output
 	assert os.exists(child), child_build.output
-	mut parent_build := os.exec([compiler, '-gc', 'none', '-nocache', '-b', 'arm64', '-o', parent,
-		parent_source])
-	if parent_build.output.contains('ARM64 support is not compiled into this executable') {
-		bootstrap := os.exec([compiler, '-gc', 'none', '-d', 'skip_fastc', '-compile-backend',
-			'arm64', '-o', test_compiler, os.join_path(@VEXEROOT, 'vlib', 'v', 'v.v')])
-		assert bootstrap.exit_code == 0, bootstrap.output
-		parent_build = os.exec([test_compiler, '-gc', 'none', '-nocache', '-b', 'arm64', '-o',
-			parent, parent_source])
-	}
+	parent_args := [compiler, '-gc', 'none', '-nocache', '-b', 'arm64', '-o', parent, parent_source]
+	parent_build := native_fixture.run('arm64', compiler, test_compiler, parent_args)
 	assert parent_build.exit_code == 0, parent_build.output
 	assert os.exists(parent), parent_build.output
 	result := os.exec([parent])
@@ -82,21 +81,21 @@ fn C.exit(int)
 fn C.alarm(u32) u32
 fn C.v_os_execute_capture_start(voidptr, &int, &int) int
 fn C.v_os_exec_capture_start(voidptr, &int, &int) int
-fn C.read(i32, voidptr, usize) isize
+fn C.read(i32, voidptr, uint) C.ptrdiff_t
 fn C.close(i32) i32
 fn C.waitpid(i32, &i32, i32) i32
-fn C.memcmp(voidptr, voidptr, usize) i32
+fn C.memcmp(voidptr, voidptr, uint) i32
 fn check_capture(pid int, fd int, expected string, code int) {
     mut buffer := [128]u8{}
     mut total := 0
     for {
-        n := C.read(i32(fd), &buffer[total], usize(128 - total))
+        n := C.read(i32(fd), &buffer[total], uint(128 - total))
         if n < 0 { C.exit(1) }
         if n == 0 { break }
         total += int(n)
     }
     C.close(i32(fd))
-    if total != expected.len || C.memcmp(&buffer[0], expected.str, usize(total)) != 0 {
+    if total != expected.len || C.memcmp(&buffer[0], expected.str, uint(total)) != 0 {
         C.exit(2)
     }
     mut status := i32(0)

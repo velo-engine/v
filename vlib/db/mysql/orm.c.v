@@ -42,7 +42,7 @@ pub fn (db DB) select(config orm.SelectConfig, data orm.QueryData, where orm.Que
 				data_pointers << unsafe { malloc(8) }
 			}
 			.type_time, .type_date, .type_datetime, .type_time2, .type_datetime2, .type_timestamp {
-				data_pointers << unsafe { malloc(sizeof(C.MYSQL_TIME)) }
+				data_pointers << unsafe { malloc(int(sizeof(C.MYSQL_TIME))) }
 			}
 			.type_decimal, .type_newdecimal, .type_string, .type_var_string, .type_blob,
 			.type_tiny_blob, .type_medium_blob, .type_long_blob {
@@ -88,7 +88,7 @@ pub fn (db DB) select(config orm.SelectConfig, data orm.QueryData, where orm.Que
 			.type_time, .type_date, .type_datetime, .type_timestamp {
 				// FIXME: Allocate memory for blobs dynamically.
 				mysql_bind.buffer_type = C.MYSQL_TYPE_BLOB
-				mysql_bind.buffer_length = usize(FieldType.type_blob.get_len())
+				mysql_bind.buffer_length = uint(FieldType.type_blob.get_len())
 			}
 			else {}
 		}
@@ -541,8 +541,11 @@ fn mysql_type_from_v(typ int) !string {
 				'INT'
 			}
 		}
-		orm.type_idx['u32'], orm.time_ {
+		orm.type_idx['u32'] {
 			'INT'
+		}
+		orm.time_ {
+			'DATETIME'
 		}
 		orm.type_idx['i64'], orm.type_idx['u64'], orm.enum_ {
 			'BIGINT'
@@ -581,9 +584,9 @@ fn (db DB) convert_query_data_to_primitives(table string, data orm.QueryData) ![
 
 	for i, primitive in data.data {
 		field := data.fields[i % data.fields.len]
-		if primitive.type_name() == 'time.Time' {
-			if column_type_map[field] in ['datetime', 'timestamp'] {
-				converted_data << orm.Primitive((primitive as time.Time).str())
+		if primitive is time.Time {
+			if column_type_map[field.to_lower()] in ['datetime', 'timestamp'] {
+				converted_data << orm.Primitive(primitive.str())
 			} else {
 				converted_data << primitive
 			}
@@ -597,13 +600,17 @@ fn (db DB) convert_query_data_to_primitives(table string, data orm.QueryData) ![
 
 // get_table_column_type_map returns a map where the key represents the column name,
 // and the value represents its data type.
+// Column names and data types are normalized to lowercase so temporal detection
+// does not depend on server casing. The table name itself is matched exactly:
+// on case-sensitive installations (lower_case_table_names=0) `Events` and
+// `events` can coexist, and LOWER(TABLE_NAME) would collapse both into one entry.
 fn (db DB) get_table_column_type_map(table string) !map[string]string {
 	data_type_query := "SELECT COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = '${table}'"
 	mut column_type_map := map[string]string{}
 	results := db.query(data_type_query)!
 
 	for row in results.rows() {
-		column_type_map[row.vals[0]] = row.vals[1]
+		column_type_map[row.vals[0].to_lower()] = row.vals[1].to_lower()
 	}
 
 	unsafe { results.free() }

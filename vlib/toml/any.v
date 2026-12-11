@@ -3,6 +3,36 @@
 // that can be found in the LICENSE file.
 module toml
 
+import strings
+
+// escape_basic_string escapes a string for use in a TOML basic string:
+// quotation marks, backslashes and control characters are emitted with
+// their escape sequences, everything else passes through unchanged.
+fn escape_basic_string(s string) string {
+	mut sb := strings.new_builder(s.len)
+	for c in s.bytes() {
+		match c {
+			`"` { sb.write_string('\\"') }
+			`\\` { sb.write_string('\\\\') }
+			`\b` { sb.write_string('\\b') }
+			`\t` { sb.write_string('\\t') }
+			`\n` { sb.write_string('\\n') }
+			`\f` { sb.write_string('\\f') }
+			`\r` { sb.write_string('\\r') }
+			else {
+				if c < 0x20 || c == 0x7f {
+					sb.write_string('\\u00')
+					sb.write_u8('0123456789ABCDEF'[c >> 4])
+					sb.write_u8('0123456789ABCDEF'[c & 0xf])
+				} else {
+					sb.write_u8(c)
+				}
+			}
+		}
+	}
+	return sb.str()
+}
+
 // Pretty much all the same builtin types as the `json2.Any` type plus `DateTime`,`Date`,`Time`
 pub type Any = Date
 	| DateTime
@@ -26,6 +56,7 @@ pub fn (a Any) string() string {
 		// ... certain call-patterns to this function will cause a memory corruption.
 		// See `tests/toml_memory_corruption_test.v` for a matching regression test.
 		string { return (a as string).clone() }
+		f64 { return a.str() }
 		DateTime { return a.str().clone() }
 		Date { return a.str().clone() }
 		Time { return a.str().clone() }
@@ -51,7 +82,7 @@ pub fn (a Any) to_toml() string {
 		// ... certain call-patterns to this function will cause a memory corruption.
 		// See `tests/toml_memory_corruption_test.v` for a matching regression test.
 		string {
-			return '"' + (a as string).clone() + '"'
+			return '"' + escape_basic_string(a as string) + '"'
 		}
 		DateTime {
 			return a.str().clone()
@@ -68,31 +99,41 @@ pub fn (a Any) to_toml() string {
 	}
 }
 
-// int returns `Any` as an 32-bit integer.
+// int returns `Any` as an integer, or zero for an integer outside its range.
 pub fn (a Any) int() int {
 	match a {
 		int { return a }
-		i64, f32, f64, bool { return int(a) }
+		u64 {
+			limit := if sizeof(int) == 4 { u64(2147483647) } else { u64(9223372036854775807) }
+			return if a <= limit { int(a) } else { 0 }
+		}
+		i64 {
+			if sizeof(int) == 4 && (a < -2147483648 || a > 2147483647) { return 0 }
+			return int(a)
+		}
+		f32, f64, bool { return int(a) }
 		// time.Time { return int(0) } // TODO
 		else { return 0 }
 	}
 }
 
-// i64 returns `Any` as a 64-bit integer.
+// i64 returns `Any` as a 64-bit integer, or zero for an unsigned value outside its range.
 pub fn (a Any) i64() i64 {
 	match a {
 		i64 { return a }
+		u64 { return if a <= u64(9223372036854775807) { i64(a) } else { i64(0) } }
 		int, f32, f64, bool { return i64(a) }
 		// time.Time { return i64(0) } // TODO
 		else { return 0 }
 	}
 }
 
-// u64 returns `Any` as a 64-bit unsigned integer.
+// u64 returns `Any` as a 64-bit unsigned integer, or zero for a negative integer.
 pub fn (a Any) u64() u64 {
 	match a {
 		u64 { return a }
-		int, i64, f32, f64, bool { return u64(a) }
+		int, i64 { return if a >= 0 { u64(a) } else { u64(0) } }
+		f32, f64, bool { return u64(a) }
 		// time.Time { return u64(0) } // TODO
 		else { return 0 }
 	}
@@ -102,7 +143,7 @@ pub fn (a Any) u64() u64 {
 pub fn (a Any) f32() f32 {
 	match a {
 		f32 { return a }
-		int, i64, f64 { return f32(a) }
+		int, i64, u64, f64 { return f32(a) }
 		// time.Time { return f32(0) } // TODO
 		else { return 0.0 }
 	}
@@ -112,7 +153,7 @@ pub fn (a Any) f32() f32 {
 pub fn (a Any) f64() f64 {
 	match a {
 		f64 { return a }
-		int, i64, f32 { return f64(a) }
+		int, i64, u64, f32 { return f64(a) }
 		// time.Time { return f64(0) } // TODO
 		else { return 0.0 }
 	}
@@ -216,12 +257,31 @@ pub fn (m map[string]Any) as_strings() map[string]string {
 	return result
 }
 
+// is_bare_toml_key returns whether `k` is a valid TOML bare key
+// (`[A-Za-z0-9_-]+`). Any other key must be quoted on encode, or it either
+// fails to parse again (e.g. a `#` truncated by a comment) or silently
+// becomes a dotted path (`a.b` decodes as the table `a` holding `b`).
+fn is_bare_toml_key(k string) bool {
+	if k == '' {
+		return false
+	}
+	for c in k.bytes() {
+		match c {
+			`a`...`z`, `A`...`Z`, `0`...`9`, `_`, `-` {}
+			else {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // to_toml returns the contents of the map
 // as a TOML encoded `string`.
 pub fn (m map[string]Any) to_toml() string {
 	mut toml_text := ''
 	for k, v in m {
-		key := if k.contains(' ') { '"${k}"' } else { k }
+		key := if is_bare_toml_key(k) { k } else { '"${escape_basic_string(k)}"' }
 		toml_text += '${key} = ${v.to_toml()}\n'
 	}
 	toml_text = toml_text.trim_right('\n')
@@ -234,7 +294,7 @@ pub fn (m map[string]Any) to_inline_toml() string {
 	mut toml_text := '{'
 	mut i := 1
 	for k, v in m {
-		key := if k.contains(' ') { '"${k}"' } else { k }
+		key := if is_bare_toml_key(k) { k } else { '"${escape_basic_string(k)}"' }
 		delimiter := if i < m.len { ',' } else { '' }
 		toml_text += ' ${key} = ${v.to_toml()}${delimiter}'
 		i++

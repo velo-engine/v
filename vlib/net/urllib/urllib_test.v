@@ -24,6 +24,32 @@ fn test_escape_unescape() {
 	assert unescaped == original
 }
 
+fn test_query_unescape_rejects_malformed_escapes() {
+	for input in ['%', '%zz', '%4', '%A', '%2z', '%C3%A', '%%z', 'trailing%2', '%l', '%t', '%c',
+		'%c+'] {
+		if result := urllib.query_unescape(input) {
+			_ = result
+			assert false, 'query_unescape accepted malformed escape ${input}'
+		} else {
+			assert err.msg().contains('invalid URL escape')
+		}
+		if result := urllib.path_unescape(input) {
+			_ = result
+			assert false, 'path_unescape accepted malformed escape ${input}'
+		} else {
+			assert err.msg().contains('invalid URL escape')
+		}
+	}
+}
+
+fn test_query_unescape_keeps_valid_escape_semantics() {
+	assert urllib.query_unescape('%25')! == '%'
+	assert urllib.query_unescape('%2541')! == '%41'
+	assert urllib.query_unescape('%C3%A9')! == 'é'
+	assert urllib.query_unescape('a+b')! == 'a b'
+	assert urllib.path_unescape('a+b')! == 'a+b'
+}
+
 fn test_parse_query() {
 	q1 := urllib.parse_query('format=%22%25l%3A+%25c+%25t%22')!
 	q2 := urllib.parse_query('format="%l:+%c+%t"')!
@@ -31,6 +57,33 @@ fn test_parse_query() {
 	// dump(q2)
 	assert q1.get('format')? == '"%l: %c %t"'
 	assert q2.get('format')? == '"%l: %c %t"'
+}
+
+fn test_parse_query_preserves_literal_percent_markers() {
+	query := urllib.parse_query('%zz=%l+%c+%t&%l=%t&chain=%z%z&letter=%cZ&short=%c&valid=%cA')!
+	assert query.get('%zz')? == '%l %c %t'
+	assert query.get('%l')? == '%t'
+	assert query.get('chain')? == '%z%z'
+	assert query.get('letter')? == '%cZ'
+	assert query.get('short')? == '%c'
+	assert query.get('valid')? == urllib.query_unescape('%cA')!
+}
+
+fn test_parse_query_rejects_incomplete_hex_escapes() {
+	for input in ['%', '%4', '%A', '%4l', '%2z', '%C3%A', '%d', '%e', '%%z', '%%%z', '%%%%z', '%c%'] {
+		if values := urllib.parse_query('key=${input}') {
+			_ = values
+			assert false, 'parse_query accepted malformed escape ${input}'
+		} else {
+			assert err.msg().contains('failed parsing query string')
+		}
+	}
+	if values := urllib.parse_query('%C3%A=value') {
+		_ = values
+		assert false, 'parse_query accepted a malformed escape in the key'
+	} else {
+		assert err.msg().contains('failed parsing query string')
+	}
 }
 
 fn test_parse_query_orders() {
@@ -41,9 +94,14 @@ fn test_parse_query_orders() {
 }
 
 fn test_parse_missing_host() {
-	// issue #10311
+	// issue #10311: serializing a scheme-only URL (no host) must not crash.
+	// `http:///` round-trips exactly: it used to emit `http://///`, each
+	// parse → str cycle growing the path by two slashes (the authority
+	// separator was swallowed into the path).
 	url := urllib.parse('http:///')!
-	assert url.str() == 'http://///'
+	assert url.path == '/'
+	assert url.str() == 'http:///'
+	assert urllib.parse(url.str())!.str() == 'http:///'
 }
 
 // testing the case where the key as a null value
@@ -87,6 +145,35 @@ fn test_parse_empty_query_two() {
 	assert qvalues == []
 	assert qvalues_map == {}
 	assert query_str == query_encode
+}
+
+// testing the case where the URL ends with '?' and its query holds another '?'
+fn test_parse_query_with_extra_question_mark() {
+	// a single trailing '?' means: an empty query, that should still be printed
+	u := urllib.parse('http://example.com/p?')!
+	assert u.path == '/p'
+	assert u.raw_query == ''
+	assert u.force_query == true
+	assert u.str() == 'http://example.com/p?'
+	// the query holds a '?' of its own, so it is not empty and no force is needed
+	v := urllib.parse('http://example.com/p?a=1?')!
+	assert v.path == '/p'
+	assert v.raw_query == 'a=1?'
+	assert v.force_query == false
+	assert v.str() == 'http://example.com/p?a=1?'
+	// a '?' in the middle does not end the URL, it is part of the query
+	w := urllib.parse('http://example.com/p?a=1?b=2')!
+	assert w.path == '/p'
+	assert w.raw_query == 'a=1?b=2'
+	assert w.force_query == false
+	assert w.str() == 'http://example.com/p?a=1?b=2'
+	// normal, single '?' URLs are not affected
+	x := urllib.parse('http://example.com/p?a=1&b=2')!
+	assert x.path == '/p'
+	assert x.raw_query == 'a=1&b=2'
+	assert x.force_query == false
+	assert x.str() == 'http://example.com/p?a=1&b=2'
+	assert urllib.parse('http://example.com/p')!.str() == 'http://example.com/p'
 }
 
 fn test_parse() {
@@ -153,6 +240,33 @@ fn test_parse_rejects_backslash_in_authority() {
 	}
 }
 
+// test_parse_rejects_invalid_zone_escape checks that an invalid %-escape in
+// an IPv6 zone identifier is rejected, like Go does, instead of being
+// silently accepted.
+// See https://github.com/vlang/v/issues/30147
+fn test_parse_rejects_invalid_zone_escape() {
+	// Go: parse "http://[fe80::1%25%ff00]/": invalid URL escape "%ff"
+	if _ := urllib.parse('http://[fe80::1%25%ff00]/') {
+		assert false, 'parser must reject an invalid zone escape'
+	}
+	// a valid zone identifier still parses
+	u := urllib.parse('http://[fe80::1%25eth0]/') or {
+		assert false, 'parser must accept a valid zone identifier: ${err}'
+		return
+	}
+	assert u.hostname() == 'fe80::1%eth0'
+	for zone in ['eth%20', 'eth%25', '%20', '%25'] {
+		url := urllib.parse('http://[fe80::1%25${zone}]/')!
+		expected := zone.replace('%20', ' ').replace('%25', '%')
+		assert url.hostname() == 'fe80::1%${expected}'
+	}
+	for zone in ['eth%ff', 'eth%2F', 'eth%00', 'eth%', 'eth%2', 'eth%GG'] {
+		if _ := urllib.parse('http://[fe80::1%25${zone}]/') {
+			assert false, 'accepted invalid zone escape ${zone}'
+		}
+	}
+}
+
 fn test_parse_allows_apostrophe_in_authority() {
 	url := urllib.parse("http://o'connor@example'host/")!
 	assert url.host == "example'host"
@@ -184,4 +298,38 @@ fn test_path_backslash_is_escaped_on_output() {
 	assert encoded.escaped_path() == '/%5c/x'
 	quoted := urllib.parse("http://example.com/a'b")!
 	assert quoted.str() == "http://example.com/a'b"
+}
+
+fn test_parse_empty_and_question_only_relative_urls() ! {
+	for raw in ['', '?', '??', '?a=1?', 'mailto:user@example.com?a=1?', '/p?a=1?#fragment?'] {
+		u := urllib.parse(raw)!
+		assert u.str() == raw
+	}
+	u := urllib.parse('?')!
+	assert u.raw_query == ''
+	assert u.force_query
+	v := urllib.parse('??')!
+	assert v.raw_query == '?'
+	assert !v.force_query
+	w := urllib.parse('/p?a=1?#fragment?')!
+	assert w.raw_query == 'a=1?'
+	assert w.fragment == 'fragment?'
+}
+
+// A URL with a scheme and an empty authority (`file:///c:/x/y`, `http:///x`)
+// must not swallow the authority separator into the path, or `parse` → `str`
+// round trips grow by two slashes each cycle:
+// `file:///c:/x/y` used to become `file://///c:/x/y`.
+fn test_parse_str_round_trip_scheme_with_empty_authority() {
+	u := urllib.parse('file:///c:/x/y')!
+	assert u.path == '/c:/x/y'
+	assert u.str() == 'file:///c:/x/y'
+	v := urllib.parse('http:///x')!
+	assert v.path == '/x'
+	assert v.str() == 'http:///x'
+	// scheme-less relative references still keep `///` in their path:
+	assert urllib.parse('///')!.str() == '///'
+	// re-serialization must be stable:
+	assert urllib.parse(u.str())!.str() == 'file:///c:/x/y'
+	assert urllib.parse(v.str())!.str() == 'http:///x'
 }

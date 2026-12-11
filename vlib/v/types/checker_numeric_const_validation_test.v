@@ -105,10 +105,10 @@ fn main() {}
 			id := tc.a.child(node, 0)
 			typ := tc.const_types['values'] or { panic('missing values') }
 			assert tc.known_numeric_const_initializer(id, typ)
-			tc.sum_generic_params['u64'] = ['T']
+			tc.sum_generic_params[flat.source_type_id('u64')] = generic_param_ids(['T'])
 			assert !tc.known_numeric_const_initializer(id, typ)
-			tc.sum_generic_params.delete('u64')
-			tc.interface_generic_params['u64'] = ['T']
+			tc.sum_generic_params.delete(flat.source_type_id('u64'))
+			tc.interface_generic_params[flat.source_type_id('u64')] = generic_param_ids(['T'])
 			assert !tc.known_numeric_const_initializer(id, typ)
 			_ = idx
 		}
@@ -176,7 +176,7 @@ fn main() {}
 			typ := tc.const_types['values'] or { panic('missing values') }
 			array_type := tc.expr_type(array_id) or { panic('missing array') }
 			assert tc.known_numeric_const_initializer(id, typ)
-			tc.register_synth_type(array_id, Type(Alias{ name: 'Wrapped', base_type: array_type }))
+			tc.register_synth_type(array_id, Type(Alias{ name_id: flat.source_type_id('Wrapped'), base_type: array_type }))
 			assert !tc.known_numeric_const_initializer(id, typ)
 			tc.register_synth_type(array_id, Type(OptionType{ base_type: array_type }))
 			assert !tc.known_numeric_const_initializer(id, typ)

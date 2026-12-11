@@ -1,7 +1,6 @@
 module main
 
 import os
-import os.cmdline
 import v.pref
 import v.util.recompilation
 import v.util.vflags
@@ -32,12 +31,17 @@ fn main() {
 	host_os := self_build_host_os()
 	command_index := os.getenv('VSELF_COMMAND_INDEX').int()
 	os.unsetenv('VSELF_COMMAND_INDEX')
-	repeat_count, mut args := extract_repeat_count(args_[1..], command_index)
+	repeat_count, require_pgo, mut args := extract_self_options(args_[1..], command_index)
 	mut effective_args := effective_self_build_args(args)
 	self_backend := self_build_backend(effective_args)
 	fastc_self_build := self_backend == 'fastc'
 	arm64_self_build := self_backend == 'arm64'
 	c_self_build := self_backend == 'c'
+	if c_self_build && '-prod' in effective_args && self_build_trains_fastc(effective_args) {
+		// Include FastC in the primary compiler so production self-builds can train it for PGO.
+		args << ['-compile-backend', 'fastc']
+		effective_args = effective_self_build_args(args)
+	}
 	if fastc_self_build && '-prod' in effective_args {
 		eprintln('`v self -b fastc` does not support `-prod`; remove `-prod`.')
 		exit(1)
@@ -50,20 +54,16 @@ fn main() {
 		// compiling by default, i.e. `v self`:
 		unam := os.uname()
 		if host_os == 'macos' {
-			// Apple Silicon's bundled TCC is much faster for compiler rebuilds. The
+			// The bundled TCC is much faster for compiler rebuilds. The
 			// generated compiler uses pthread-backed allocator state because native
-			// TinyCC TLS is not reliable on macOS. Newer macOS releases cannot load what
-			// TCC links at all (see pref.host_rejects_tcc_executables).
-			default_cc := if unam.machine in ['arm64', 'aarch64']
-				&& !pref.host_rejects_tcc_executables() {
-				'tcc'
-			} else {
-				'cc'
-			}
-			args << ['-cc', os.getenv_opt('CC') or { default_cc }]
-		} else if host_os == 'linux' && unam.machine in ['arm64', 'aarch64'] {
+			// TinyCC TLS is not reliable on macOS.
+			args << ['-cc', os.getenv_opt('CC') or { 'tcc' }]
+		} else if host_os == 'linux'
+			&& (unam.machine in ['arm64', 'aarch64'] || pref.host_arch() == 'arm32') {
 			// Bundled TCC can hang while bootstrapping V on Linux ARM64, so
-			// prefer the system compiler for self-builds there.
+			// prefer the system compiler for self-builds there. On 32-bit ARM, the
+			// compiler that TCC links crashes at startup: the Thumb-2 C startup code
+			// cannot reach libc across V's text, and TCC adds no veneer.
 			args << ['-cc', os.getenv_opt('CC') or { 'cc' }]
 		} else if host_os in ['freebsd', 'openbsd', 'netbsd', 'dragonfly'] {
 			// Keep the ordinary BSD self-build on the platform's system toolchain.
@@ -73,6 +73,11 @@ fn main() {
 	}
 	if !has_gc_arg(effective_args) {
 		args << ['-gc', 'none']
+	}
+	if c_self_build {
+		// Older host compilers keep optional cmd/v backends by default. Prune them
+		// explicitly so the first rebuild already produces the small compiler.
+		args << self_build_backend_skips(effective_args)
 	}
 	effective_args = effective_self_build_args(args)
 	if !fastc_self_build && ('-prod' in effective_args || arm64_self_build)
@@ -91,13 +96,6 @@ fn main() {
 		// flag explicitly so the first `v up` built by an older compiler gets
 		// the bounded-memory implementation too.
 		args << '-prealloc'
-	}
-	effective_args = effective_self_build_args(args)
-	if c_self_build && !self_build_sets_fastc_inclusion(effective_args) {
-		// Compilers built from `cmd/v` keep the FastC backend by default. Pass that
-		// explicitly too, so the first `v up` run by an older compiler, whose driver
-		// still pruned FastC from `cmd/v`, already produces a V that accepts `-b fastc`.
-		args << ['-compile-backend', 'fastc']
 	}
 	// A replacement compiler has to be built entirely from the checked-out sources.
 	// Reusing a whole-program cache entry here can carry stale checker/codegen state
@@ -124,12 +122,22 @@ fn main() {
 		compile_args << '-selfhost'
 	}
 	final_binary := if obinary != '' { obinary } else { 'v2' }
-	// A production self-build compiles the compiler once, as a single C unit that the
-	// C compiler optimizes as a whole: parallel units leave every call between two of
-	// them out of line. The three-pass profile-guided cycle would build the large V3
-	// compiler three times.
-	single_prod_build := '-prod' in effective_args
-	pgo_cc_kind := if !c_self_build || single_prod_build { '' } else { pgo_compiler_kind(args) }
+	if require_pgo && ('-generate-c-project' in effective_args || obinary == '-'
+		|| obinary.ends_with('.c') || obinary.ends_with('.o')) {
+		eprintln('`v self -pgo` requires an executable output.')
+		exit(1)
+	}
+	// Parallel C builds only train a profile when explicitly requested.
+	pgo_cc_kind := if c_self_build && pgo_compiler_kind(effective_args, require_pgo) == 'clang' {
+		'clang'
+	} else {
+		''
+	}
+	if require_pgo && pgo_cc_kind == '' {
+		eprintln('`v self -pgo` requires a non-Windows C build with `-prod`, Clang, and `llvm-profdata`.')
+		eprintln('Remove `-no-prod-options` and any profile-related `-cflags`.')
+		exit(1)
+	}
 	// Only explicit FastC builds are standalone. Regular replacements must retain
 	// cmd/v so commands such as self, up, fmt, and version remain available.
 	compilation_source := if fastc_self_build { standalone_v3_source } else { full_v_cli_source }
@@ -140,8 +148,11 @@ fn main() {
 		cmd := compose_v_cmd(vexe, compile_args, compilation_source)
 		mut used_pgo := false
 		if pgo_cc_kind != '' {
-			used_pgo = compile_with_pgo(vroot, vexe, args, final_binary, pgo_cc_kind)
+			used_pgo = compile_with_pgo(vroot, vexe, args, final_binary, pgo_cc_kind, require_pgo)
 			if !used_pgo {
+				if require_pgo {
+					exit(1)
+				}
 				eprintln('PGO self-build failed; falling back to a regular self-build.')
 			}
 		}
@@ -191,11 +202,44 @@ fn self_build_output(args []string) string {
 
 fn self_build_backend(args []string) string {
 	mut backend := 'c'
+	mut target_arch := pref.host_arch()
 	mut i := 0
 	for i < args.len {
 		arg := args[i]
 		if arg in ['-b', '-backend'] && i + 1 < args.len {
 			backend = args[i + 1]
+			i += 2
+			continue
+		}
+		if arg == '-arch' && i + 1 < args.len {
+			target_arch = args[i + 1]
+			i += 2
+			continue
+		}
+		if arg == '-native' {
+			backend = 'native'
+		} else if arg.starts_with('-b=') || arg.starts_with('-backend=') {
+			backend = arg.all_after('=')
+		}
+		if (arg == '-cf' || pref.option_may_consume_value(arg)) && i + 1 < args.len {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	return if backend == 'native' { pref.native_backend_for_arch(target_arch) } else { backend }
+}
+
+fn self_build_backend_skips(args []string) []string {
+	mut included := [self_build_backend(args)]
+	mut i := 0
+	for i < args.len {
+		arg := args[i]
+		if arg in ['-all-backends', '--all-backends'] {
+			return []
+		}
+		if arg in ['-compile-backend', '--compile-backend'] && i + 1 < args.len {
+			included << args[i + 1].split(',').map(it.trim_space())
 			i += 2
 			continue
 		}
@@ -205,7 +249,31 @@ fn self_build_backend(args []string) string {
 			i++
 		}
 	}
-	return backend
+	mut skips := []string{}
+	mut needs_ssa := false
+	for backend, aliases in {
+		'fastc': ['fastc']
+		'arm64': ['arm64', 'aarch64']
+		'amd64': ['amd64', 'x64', 'x86_64', 'x86-64']
+		'wasm':  ['wasm', 'wasm32']
+		'eval':  ['eval']
+	} {
+		if aliases.any(it in included) {
+			if backend in ['arm64', 'amd64', 'wasm'] {
+				needs_ssa = true
+			}
+			continue
+		}
+		skips << ['-d', 'skip_${backend}']
+		if backend == 'amd64' {
+			// A newer bootstrap compiler can still be rebuilding pre-rename source.
+			skips << ['-d', 'skip_x64']
+		}
+	}
+	if !needs_ssa {
+		skips << ['-d', 'skip_ssa']
+	}
+	return skips
 }
 
 fn normalize_fastc_backend_args(args []string) []string {
@@ -215,6 +283,10 @@ fn normalize_fastc_backend_args(args []string) []string {
 		arg := args[i]
 		if arg in ['-b', '-backend'] && i + 1 < args.len {
 			i += 2
+			continue
+		}
+		if arg == '-native' || arg.starts_with('-b=') || arg.starts_with('-backend=') {
+			i++
 			continue
 		}
 		normalized << arg
@@ -293,14 +365,15 @@ fn repeat_count_arg(arg string) int {
 	return if count > 0 { count } else { 0 }
 }
 
-fn extract_repeat_count(args []string, protected_prefix_count int) (int, []string) {
+fn extract_self_options(args []string, protected_prefix_count int) (int, bool, []string) {
 	mut repeat_count := 1
+	mut require_pgo := false
 	mut filtered := []string{cap: args.len}
 	mut should_skip_repeat_check := false
 	mut removed_self_command := false
 	prefix_count := int_min(int_max(protected_prefix_count, 0), args.len)
 	filtered << args[..prefix_count]
-	for arg in args[prefix_count..] {
+	for i, arg in args[prefix_count..] {
 		if should_skip_repeat_check {
 			filtered << arg
 			should_skip_repeat_check = false
@@ -308,11 +381,17 @@ fn extract_repeat_count(args []string, protected_prefix_count int) (int, []strin
 		}
 		if arg == '-cf' || pref.option_may_consume_value(arg) {
 			filtered << arg
-			should_skip_repeat_check = true
+			next := args[prefix_count + i + 1] or { '' }
+			should_skip_repeat_check = arg !in ['-prof', '-profile'] || next == '-'
+				|| !next.starts_with('-')
 			continue
 		}
 		if !removed_self_command && arg == 'self' {
 			removed_self_command = true
+			continue
+		}
+		if arg == '-pgo' {
+			require_pgo = true
 			continue
 		}
 		if repeat_count == 1 {
@@ -324,7 +403,7 @@ fn extract_repeat_count(args []string, protected_prefix_count int) (int, []strin
 		}
 		filtered << arg
 	}
-	return repeat_count, filtered
+	return repeat_count, require_pgo, filtered
 }
 
 fn has_gc_arg(args []string) bool {
@@ -333,29 +412,6 @@ fn has_gc_arg(args []string) bool {
 			return true
 		}
 		if arg.starts_with('-gc=') {
-			return true
-		}
-	}
-	return false
-}
-
-// self_build_sets_fastc_inclusion reports whether the arguments already decide
-// whether FastC is compiled in, or select the compatibility compiler, which has
-// no `-compile-backend` option.
-fn self_build_sets_fastc_inclusion(args []string) bool {
-	for i, arg in args {
-		if arg in ['-old-compiler', '-all-backends', '--all-backends'] {
-			return true
-		}
-		if arg in ['-compile-backend', '--compile-backend'] && i + 1 < args.len
-			&& args[i + 1].split(',').any(it.trim_space() == 'fastc') {
-			return true
-		}
-		if arg in ['-d', '-define'] && i + 1 < args.len
-			&& args[i + 1].all_before('=').trim_space() == 'skip_fastc' {
-			return true
-		}
-		if arg.starts_with('-d') && arg.len > 2 && arg[2..].all_before('=') == 'skip_fastc' {
 			return true
 		}
 	}
@@ -437,13 +493,13 @@ fn has_profile_cflag(args []string) bool {
 	return false
 }
 
-fn pgo_compiler_kind(args []string) string {
+fn pgo_compiler_kind(args []string, require_pgo bool) string {
 	if '-prod' !in args || '-no-prod-options' in args {
 		return ''
 	}
-	// A parallel self-build trades optimization for build time. PGO would compile
-	// that compiler three times and erase the gain from splitting C compilation.
-	if '-parallel-cc' in args {
+	// A parallel self-build trades optimization for build time. PGO adds another
+	// compiler build and training passes, erasing the gain from splitting C compilation.
+	if '-parallel-cc' in args && !require_pgo {
 		return ''
 	}
 	if os.user_os() == 'windows' {
@@ -452,16 +508,13 @@ fn pgo_compiler_kind(args []string) string {
 	if has_profile_cflag(args) {
 		return ''
 	}
-	mut ccompiler := cmdline.option(args, '-cc', '')
-	if ccompiler == '' {
-		ccompiler = os.getenv_opt('CC') or { 'cc' }
-	}
+	ccompiler := self_build_c_compiler(args)
 	cc_file_name := os.file_name(ccompiler)
 	if cc_file_name.contains('clang') || cc_file_name.contains('gcc')
-		|| cc_file_name.contains('g++') || ccompiler == 'cc' {
+		|| cc_file_name.contains('g++') || cc_file_name == 'cc' {
 		cc_ver := os.exec([ccompiler, '--version']).output
 		if cc_ver.contains('clang') {
-			_ := find_llvm_profdata() or { return '' }
+			_ := find_llvm_profdata(ccompiler) or { return '' }
 			return 'clang'
 		}
 		if cc_ver.contains('Free Software Foundation') || cc_ver.contains('GCC') {
@@ -469,7 +522,7 @@ fn pgo_compiler_kind(args []string) string {
 		}
 	}
 	if cc_file_name.contains('clang') {
-		_ := find_llvm_profdata() or { return '' }
+		_ := find_llvm_profdata(ccompiler) or { return '' }
 		return 'clang'
 	}
 	if cc_file_name.contains('gcc') || cc_file_name.contains('g++') {
@@ -478,7 +531,47 @@ fn pgo_compiler_kind(args []string) string {
 	return ''
 }
 
-fn find_llvm_profdata() !string {
+fn self_build_c_compiler(args []string) string {
+	// Environment flags precede CLI flags; the driver uses the last -cc.
+	mut ccompiler := ''
+	mut i := 0
+	for i < args.len {
+		arg := args[i]
+		if arg == '-cc' && i + 1 < args.len {
+			ccompiler = args[i + 1]
+		} else if arg.starts_with('-cc=') {
+			ccompiler = arg['-cc='.len..]
+		}
+		if arg in ['-prof', '-profile'] && i + 1 < args.len && args[i + 1].starts_with('-') {
+			i++
+		} else if (arg == '-cf' || pref.option_may_consume_value(arg)) && i + 1 < args.len {
+			i += 2
+		} else {
+			i++
+		}
+	}
+	return if ccompiler != '' { ccompiler } else { os.getenv_opt('CC') or { 'cc' } }
+}
+
+fn find_llvm_profdata(ccompiler string) !string {
+	// Clang launchers such as /usr/bin/clang can report a different installation
+	// directory. Use that toolchain before looking beside the launcher itself.
+	for line in os.exec([ccompiler, '--version']).output.split_into_lines() {
+		if line.starts_with('InstalledDir:') {
+			profdata := os.join_path(line.all_after(':').trim_space(), 'llvm-profdata')
+			if os.is_file(profdata) && os.is_executable(profdata) {
+				return profdata
+			}
+		}
+	}
+	if compiler := os.find_abs_path_of_executable(ccompiler) {
+		// Different LLVM releases can use incompatible raw profile formats.
+		// Resolve symlinks so a compiler in PATH still finds its own toolchain.
+		profdata := os.join_path(os.dir(os.real_path(compiler)), 'llvm-profdata')
+		if os.is_file(profdata) && os.is_executable(profdata) {
+			return profdata
+		}
+	}
 	if profdata := os.find_abs_path_of_executable('llvm-profdata') {
 		return profdata
 	}
@@ -549,13 +642,48 @@ fn compose_v_cmd(vexe string, args []string, source string) string {
 }
 
 fn run_cmd(cmd string) ! {
-	result := os.exec(os.split_args(cmd) or { panic(err) })
+	result := exec_cmd(cmd)
 	if result.exit_code != 0 {
 		return error(result.output)
 	}
 	if result.output.len > 0 {
 		println(result.output.trim_space())
 	}
+}
+
+fn exec_cmd(cmd string) os.Result {
+	return os.exec(os.split_args(cmd) or { panic(err) })
+}
+
+// run_training runs the instrumented compiler on cmd/v. With `serial`, a second
+// run with VJOBS=1 writes `serial_output` at the same time: it keeps one core
+// busy, so the pair takes little longer than the parallel run alone.
+fn run_training(pgo_binary string, training_args []string, pgo_workspace string, serial_output string, serial bool, backend string) bool {
+	training_cmd := 'env -u VFLAGS -u VEXE -u LLVM_PROFILE_FILE ' +
+		compose_v_cmd(pgo_binary, training_args, full_v_cli_source)
+	mut serial_runs := []thread os.Result{}
+	if serial {
+		serial_cmd := 'env VJOBS=1 env -u VFLAGS -u VEXE -u LLVM_PROFILE_FILE ' +
+			compose_v_cmd(pgo_binary, with_output_arg(training_args, os.join_path(pgo_workspace,
+				serial_output)), full_v_cli_source)
+		serial_runs << spawn exec_cmd(serial_cmd)
+	}
+	mut runs := [exec_cmd(training_cmd)]
+	runs << serial_runs.wait()
+	for i, run in runs {
+		if run.exit_code != 0 {
+			kind := if i == 0 { '' } else { 'serial ' }
+			eprintln('PGO step failed while generating the ${kind}${backend}profiling data.')
+			eprintln(run.output)
+			return false
+		}
+	}
+	for run in runs {
+		if run.output.len > 0 {
+			println(run.output.trim_space())
+		}
+	}
+	return true
 }
 
 fn try_compile(cmd string) bool {
@@ -569,10 +697,10 @@ fn try_compile(cmd string) bool {
 	return true
 }
 
-fn compile_with_pgo(vroot string, vexe string, args []string, out_binary string, cc_kind string) bool {
-	pgo_workspace := os.join_path(vroot, '.vself_pgo')
-	os.rmdir_all(pgo_workspace) or {}
-	os.mkdir_all(pgo_workspace) or {
+fn compile_with_pgo(vroot string, vexe string, args []string, out_binary string, cc_kind string, require_pgo bool) bool {
+	// Separate concurrent self-builds, and only remove a directory this invocation created.
+	pgo_workspace := os.join_path(vroot, '.vself_pgo_${os.getpid()}')
+	os.mkdir(pgo_workspace) or {
 		eprintln('PGO disabled: can not create ${pgo_workspace}: ${err.msg()}')
 		return false
 	}
@@ -590,7 +718,7 @@ fn compile_with_pgo(vroot string, vexe string, args []string, out_binary string,
 	mut llvm_profdata := ''
 	mut profile_data := ''
 	if cc_kind == 'clang' {
-		llvm_profdata = find_llvm_profdata() or {
+		llvm_profdata = find_llvm_profdata(self_build_c_compiler(effective_self_build_args(args))) or {
 			eprintln('PGO disabled: can not find `llvm-profdata`.')
 			return false
 		}
@@ -598,18 +726,57 @@ fn compile_with_pgo(vroot string, vexe string, args []string, out_binary string,
 		use_profile_flag = '-fprofile-use=${profile_data}'
 	}
 	mut generate_args := with_output_arg(args, pgo_binary)
-	generate_args << ['-cflags', '-fprofile-generate=${profile_dir}']
+	if require_pgo {
+		// Keep the training build quick when the release build uses LTO.
+		generate_args << ['-cflags', '-fno-lto']
+	}
+	// -cflags is parsed again by the compiler, so keep paths with spaces together.
+	generate_args << ['-cflags', os.quoted_path('-fprofile-generate=${profile_dir}')]
+	// Training uses worker threads, so counter increments must not lose updates.
+	generate_args << ['-cflags', '-fprofile-update=atomic']
+	if cc_kind == 'clang' {
+		// Clang inserts the counters before link time optimization, so the profile
+		// still matches the final LTO build. Without LTO the linker does not optimize
+		// the generated unit a second time, which saves a quarter of this build.
+		// The counters also precede the passes that differ between -O1 and -O2:
+		// -O1 records the same profile, saves another eighth of this build, and
+		// trains as fast.
+		generate_args << ['-cflags', '-fno-lto', '-cflags', '-O1']
+	}
 	generate_cmd := compose_v_cmd(vexe, generate_args, full_v_cli_source)
 	run_cmd(generate_cmd) or {
 		eprintln('PGO step failed while building the instrumented compiler.')
 		eprintln(err.msg())
 		return false
 	}
-	training_cmd := '${os.quoted_path(pgo_binary)} -o ${os.quoted_path(training_output)} ${os.quoted_path(full_v_cli_source)}'
-	run_cmd(training_cmd) or {
-		eprintln('PGO step failed while generating the profiling data.')
-		eprintln(err.msg())
+	mut training_args := ['-nocache', '-gc', 'none', '-prealloc', '-building-v', '-o', training_output]
+	if self_build_trains_fastc(effective_self_build_args(args)) {
+		training_args << ['-compile-backend', 'fastc']
+	}
+	no_parallel := '-no-parallel' in effective_self_build_args(args)
+	if no_parallel {
+		training_args << '-no-parallel'
+	}
+	// Cover both worker dispatch and the serial checker/codegen paths. The serial
+	// run changes only its child's environment, not the final build's.
+	serial_training := !no_parallel && os.getenv('VJOBS') != '1'
+	if !run_training(pgo_binary, training_args, pgo_workspace, 'cmd_v_serial_training.c',
+		serial_training, '')
+	{
 		return false
+	}
+	if self_build_trains_fastc(effective_self_build_args(args))
+		&& os.is_executable(os.join_path(vroot, 'thirdparty', 'tcc', 'tcc.exe')) {
+		// Including FastC in the generated compiler does not execute its backend.
+		// Train it too, while retaining the normal C backend's profile above.
+		mut fastc_training_args := with_output_arg(training_args, os.join_path(pgo_workspace,
+			'cmd_v_fastc_training.c'))
+		fastc_training_args << ['-b', 'fastc', '-no-memory-limit']
+		if !run_training(pgo_binary, fastc_training_args, pgo_workspace,
+			'cmd_v_fastc_serial_training.c', serial_training, 'FastC ')
+		{
+			return false
+		}
 	}
 	if cc_kind == 'clang' {
 		merge_cmd := '${os.quoted_path(llvm_profdata)} merge -output=${os.quoted_path(profile_data)} ${os.quoted_path(profile_dir)}'
@@ -620,7 +787,7 @@ fn compile_with_pgo(vroot string, vexe string, args []string, out_binary string,
 		}
 	}
 	mut final_args := with_output_arg(args, out_binary)
-	final_args << ['-cflags', use_profile_flag]
+	final_args << ['-cflags', os.quoted_path(use_profile_flag)]
 	if cc_kind == 'gcc' {
 		final_args << ['-cflags', '-fprofile-correction']
 	}
@@ -631,6 +798,27 @@ fn compile_with_pgo(vroot string, vexe string, args []string, out_binary string,
 		return false
 	}
 	return true
+}
+
+fn self_build_trains_fastc(args []string) bool {
+	mut includes_fastc := '-prod' in args
+	for i, arg in args {
+		if arg in ['-d', '-define'] && i + 1 < args.len
+			&& args[i + 1].all_before('=').trim_space() == 'skip_fastc' {
+			return false
+		}
+		if arg.starts_with('-d') && arg.len > 2 && arg[2..].all_before('=') == 'skip_fastc' {
+			return false
+		}
+		if arg in ['-all-backends', '--all-backends'] {
+			includes_fastc = true
+		}
+		if arg in ['-compile-backend', '--compile-backend'] && i + 1 < args.len
+			&& args[i + 1].split(',').any(it.trim_space() == 'fastc') {
+			includes_fastc = true
+		}
+	}
+	return includes_fastc
 }
 
 fn bootstrap_self_build(vroot string, args []string, final_binary string) ! {
@@ -646,9 +834,24 @@ fn bootstrap_self_build(vroot string, args []string, final_binary string) ! {
 		os.rm(bootstrap_v1) or {}
 		os.rm(bootstrap_v2) or {}
 	}
-	vc_source := os.join_path(vroot, 'vc', if os.user_os() == 'windows' { 'v_win.c' } else { 'v.c' })
+	mut vc_source := os.join_path(vroot, 'vc', if os.user_os() == 'windows' {
+		'v_win.c'
+	} else {
+		'v.c'
+	})
 	if !os.exists(vc_source) {
 		return error('bootstrap fallback failed: `${vc_source}` is missing')
+	}
+	compat_source := os.join_path(vroot, 'vc', 'v_self_compat.c')
+	defer {
+		if os.user_os() == 'windows' {
+			os.rm(compat_source) or {}
+		}
+	}
+	if os.user_os() == 'windows' {
+		filter := os.join_path(vroot, 'cmd', 'tools', 'vc_compat_uint.ps1')
+		run_cmd('powershell -NoProfile -ExecutionPolicy Bypass -File ${os.quoted_path(filter)} -Source ${os.quoted_path(vc_source)} -Destination ${os.quoted_path(compat_source)}')!
+		vc_source = compat_source
 	}
 	cc := os.getenv_opt('CC') or {
 		if os.user_os() == 'windows' { 'gcc' } else { 'cc' }
@@ -696,17 +899,18 @@ fn initial_bootstrap_args(args []string) []string {
 
 fn bootstrap_c_cmd(cc string, out_binary string, vc_source string) string {
 	mut parts := []string{cap: 8}
-	parts << os.quoted_path(cc)
 	// Portable VC snapshots have the full V1 compiler but no embedded V3 driver.
-	parts << '-DCUSTOM_DEFINE_v1_fallback'
 	if os.user_os() == 'windows' {
+		parts << [os.quoted_path(cc), '-DCUSTOM_DEFINE_v1_fallback']
 		// vc/v_win.c calls BCryptGenRandom, so -lws2_32 alone fails to link, the same
 		// way GNUmakefile and makev.bat need -lbcrypt for this snapshot.
 		parts << ['-std=c99', '-municode', '-w', '-o', os.quoted_path(out_binary),
 			os.quoted_path(vc_source), '-lws2_32', '-lbcrypt']
 	} else {
-		parts << ['-std=c99', '-w', '-o', os.quoted_path(out_binary), os.quoted_path(vc_source),
-			'-lm', '-lpthread']
+		compat_script := os.join_path(os.dir(os.dir(vc_source)), 'cmd', 'tools', 'vc_compat.sh')
+		parts << ['sh', os.quoted_path(compat_script), os.quoted_path(vc_source), os.quoted_path(cc),
+			'-DCUSTOM_DEFINE_v1_fallback']
+		parts << ['-std=c99', '-w', '-o', os.quoted_path(out_binary), '--', '-lm', '-lpthread']
 	}
 	return parts.join(' ')
 }
@@ -747,15 +951,24 @@ fn backup_old_version_and_rename_newer(short_v_name string) !bool {
 	if os.exists(bak_file) {
 		os.rm(bak_file) or { errors << 'failed removing ${bak_file}: ${err.msg()}' }
 	}
+	if os.is_file('${bak_file}.manifest') {
+		os.rm('${bak_file}.manifest')!
+	}
 
 	list_folder(short_v_name, '', 'moving ${v_file} to ${bak_file} ...')
 	os.mv(v_file, bak_file) or { errors << err.msg() }
+	if os.is_file('${v_file}.manifest') {
+		os.mv('${v_file}.manifest', '${bak_file}.manifest')!
+	}
 
 	list_folder(short_v_name, '', 'removing ${v_file} ...')
 	os.rm(v_file) or {}
 
 	list_folder(short_v_name, '', 'moving ${v2_file} to ${v_file} ...')
 	os.mv_by_cp(v2_file, v_file) or { panic(err.msg()) }
+	if os.is_file('${v2_file}.manifest') {
+		os.mv('${v2_file}.manifest', '${v_file}.manifest')!
+	}
 
 	list_folder(short_v_name, 'after:', '')
 

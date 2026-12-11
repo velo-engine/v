@@ -4,15 +4,21 @@ import io
 import net
 import time
 
-// SSLConn is the current connection
+// SSLConn is a TLS connection. It does not synchronize access to its TLS context.
+// Calls on the same connection must be serialized, including read, write, timeout
+// changes, and close/shutdown. One reader and one writer must not call it concurrently.
 pub struct SSLConn {
+mut:
+	write_failed bool
 pub:
 	config SSLConnectConfig
 pub mut:
-	sslctx   &C.SSL_CTX = unsafe { nil }
-	ssl      &C.SSL     = unsafe { nil }
-	handle   int
-	duration time.Duration
+	sslctx        &C.SSL_CTX = unsafe { nil }
+	ssl           &C.SSL     = unsafe { nil }
+	handle        int
+	duration      time.Duration
+	write_timeout time.Duration = net.tcp_default_write_timeout
+	read_deadline time.Time
 
 	owns_socket bool
 	// last_write_sent reports the most recent write_ptr's progress for retry
@@ -33,6 +39,8 @@ pub:
 
 	in_memory_verification bool // if true, verify, cert, and cert_key are read from memory, not from a file
 
+	write_timeout time.Duration = net.tcp_default_write_timeout // the SSL write timeout
+
 	alpn_protocols []string // the list of ALPN protocols to advertise, e.g. ['h2', 'http/1.1']; empty means no ALPN extension is sent
 }
 
@@ -42,10 +50,11 @@ pub fn new_ssl_conn(config SSLConnectConfig) !&SSLConn {
 		eprintln(@METHOD)
 	}
 	mut conn := &SSLConn{
-		config: config
-		sslctx: unsafe { nil }
-		ssl:    unsafe { nil }
-		handle: 0
+		config:        config
+		write_timeout: config.write_timeout
+		sslctx:        unsafe { nil }
+		ssl:           unsafe { nil }
+		handle:        0
 	}
 	conn.init() or { return err }
 	return conn
@@ -78,6 +87,17 @@ fn ssl_remaining_timeout(deadline time.Time) time.Duration {
 	return remaining
 }
 
+fn ssl_read_deadline(timeout time.Duration, read_deadline time.Time) time.Time {
+	mut deadline := ssl_timeout_deadline(timeout)
+	if read_deadline.is_zero() || read_deadline == time.unix(0) {
+		return deadline
+	}
+	if deadline.unix() == 0 || read_deadline < deadline {
+		deadline = read_deadline
+	}
+	return deadline
+}
+
 // close closes the ssl connection and does cleanup
 pub fn (mut s SSLConn) close() ! {
 	s.shutdown()!
@@ -107,7 +127,10 @@ pub fn (mut s SSLConn) shutdown() ! {
 		deadline := ssl_timeout_deadline(s.duration)
 		mut shutdown_done := false
 
-		for !shutdown_done {
+		// A failed write can leave an incomplete TLS record. Do not spend a
+		// fresh read-timeout budget trying to send close_notify after its
+		// write deadline has already expired. Release the connection below.
+		for !shutdown_done && !s.write_failed {
 			// Clear the thread's OpenSSL error queue so ssl_error()/SSL_get_error()
 			// below reflect only this call and not a stale entry from an earlier
 			// operation, which could be misread as a fatal SSL_ERROR_SSL.
@@ -190,7 +213,7 @@ fn (mut s SSLConn) init() ! {
 			C.SSL_CTX_set_default_verify_paths(s.sslctx)
 		} else if s.config.in_memory_verification {
 			C.v_net_openssl_SSL_CTX_load_verify_memory(s.sslctx, s.config.verify.str,
-				usize(s.config.verify.len))
+				uint(s.config.verify.len))
 		} else {
 			C.SSL_CTX_load_verify_locations(s.sslctx, &char(s.config.verify.str), unsafe { nil })
 		}
@@ -206,7 +229,7 @@ fn (mut s SSLConn) init() ! {
 		}
 		certificate_result := if s.config.in_memory_verification {
 			C.v_net_openssl_SSL_CTX_use_certificate_chain_memory(s.sslctx, s.config.cert.str,
-				usize(s.config.cert.len))
+				uint(s.config.cert.len))
 		} else {
 			C.SSL_CTX_use_certificate_chain_file(s.sslctx, &char(s.config.cert.str))
 		}
@@ -215,7 +238,7 @@ fn (mut s SSLConn) init() ! {
 		}
 		key_result := if s.config.in_memory_verification {
 			C.v_net_openssl_SSL_CTX_use_PrivateKey_memory(s.sslctx, s.config.cert_key.str,
-				usize(s.config.cert_key.len))
+				uint(s.config.cert_key.len))
 		} else {
 			C.SSL_CTX_use_PrivateKey_file(s.sslctx, &char(s.config.cert_key.str), C.SSL_FILETYPE_PEM)
 		}
@@ -288,11 +311,12 @@ pub fn (mut s SSLConn) connect(mut tcp_conn net.TcpConn, hostname string) ! {
 	}
 	s.handle = tcp_conn.sock.handle
 	s.duration = tcp_conn.read_timeout()
+	s.write_timeout = tcp_conn.write_timeout()
 	mut res := C.SSL_set_tlsext_host_name(voidptr(s.ssl), voidptr(hostname.str))
 	if res != 1 {
 		return error('net.openssl SSLConn.connect, could not set host name')
 	}
-	if C.SSL_set_fd(voidptr(s.ssl), tcp_conn.sock.handle) != 1 {
+	if C.v_net_openssl_SSL_set_fd(voidptr(s.ssl), tcp_conn.sock.handle) != 1 {
 		return error('net.openssl SSLConn.connect, could not assign ssl to socket.')
 	}
 	net.set_blocking(tcp_conn.sock.handle, false)!
@@ -315,7 +339,7 @@ fn (s &SSLConn) verify_hostname(hostname string) ! {
 	}
 	ip_result := C.v_net_openssl_x509_check_ip_asc(cert, &char(hostname.str), 0)
 	verified := if ip_result == -2 {
-		C.v_net_openssl_x509_check_host(cert, &char(hostname.str), usize(hostname.len), 0,
+		C.v_net_openssl_x509_check_host(cert, &char(hostname.str), uint(hostname.len), 0,
 			unsafe { nil }) == 1
 	} else {
 		ip_result == 1
@@ -334,6 +358,7 @@ pub fn (mut s SSLConn) dial(hostname string, port int) ! {
 	// the code of the failing connect (ECONNREFUSED etc), which callers use to
 	// classify the failure, just like for a plain net.dial_tcp call.
 	mut tcp_conn := net.dial_tcp('${hostname}:${port}') or { return err }
+	tcp_conn.set_write_timeout(s.write_timeout)
 	mut connected := false
 	defer {
 		if !connected {
@@ -425,6 +450,22 @@ pub fn (mut s SSLConn) set_read_timeout(timeout time.Duration) {
 	s.duration = timeout
 }
 
+// write_timeout returns the current SSL write timeout.
+pub fn (s &SSLConn) write_timeout() time.Duration {
+	return s.write_timeout
+}
+
+// set_write_timeout sets the timeout for subsequent SSL writes, independently of reads.
+// A value of 0, or net.infinite_timeout means "wait forever".
+pub fn (mut s SSLConn) set_write_timeout(timeout time.Duration) {
+	s.write_timeout = timeout
+}
+
+// set_read_deadline sets an absolute deadline for subsequent reads.
+pub fn (mut s SSLConn) set_read_deadline(deadline time.Time) {
+	s.read_deadline = deadline
+}
+
 // addr retrieves the local ip address and port number for this connection
 pub fn (s &SSLConn) addr() !net.Addr {
 	return net.addr_from_socket_handle(s.handle)
@@ -445,7 +486,7 @@ pub fn (mut s SSLConn) socket_read_into_ptr(buf_ptr &u8, len int) !int {
 		}
 	}
 
-	deadline := ssl_timeout_deadline(s.duration)
+	deadline := ssl_read_deadline(s.duration, s.read_deadline)
 	// No readiness poll before SSL_read(): OpenSSL may hold decrypted but not
 	// yet returned application data, which a socket-level select() cannot see.
 	// The socket is non-blocking (see connect()), so a read with nothing
@@ -517,10 +558,17 @@ pub fn (mut s SSLConn) write_ptr(bytes &u8, len int) !int {
 	}
 
 	s.last_write_sent = 0
-	deadline := ssl_timeout_deadline(s.duration)
+	if len <= 0 {
+		return 0
+	}
+	s.write_failed = true
+	deadline := ssl_timeout_deadline(s.write_timeout)
 	unsafe {
 		mut ptr_base := bytes
 		for total_sent < len {
+			if deadline.unix() != 0 && time.now() >= deadline {
+				return error_with_code(net.err_timed_out.msg(), net.err_timed_out_code)
+			}
 			ptr := ptr_base + total_sent
 			remaining := len - total_sent
 			// Clear the error queue so SSL_get_error() reflects only this call.
@@ -556,6 +604,7 @@ pub fn (mut s SSLConn) write_ptr(bytes &u8, len int) !int {
 			s.last_write_sent = total_sent
 		}
 	}
+	s.write_failed = false
 	return total_sent
 }
 
@@ -576,6 +625,14 @@ pub fn (mut s SSLConn) write_string(str string) !int {
 fn select(handle int, test Select, timeout time.Duration) !bool {
 	$if trace_ssl ? {
 		eprintln('${@METHOD} handle: ${handle}, timeout: ${timeout}')
+	}
+	$if !windows {
+		if handle < 0 {
+			return error_with_code('net.openssl: invalid socket handle for select', C.EINVAL)
+		}
+		if handle >= C.FD_SETSIZE {
+			return error_with_code('net.openssl: socket handle exceeds FD_SETSIZE', C.EINVAL)
+		}
 	}
 	set := C.fd_set{}
 
@@ -628,7 +685,7 @@ fn select(handle int, test Select, timeout time.Duration) !bool {
 			net.socket_error(res)!
 			return error_with_code('net.openssl select, failed: ${res}', C.errno)
 		} else if res == 0 {
-			return net.err_timed_out
+			return error_with_code(net.err_timed_out.msg(), net.err_timed_out.code())
 		}
 
 		res = C.FD_ISSET(handle, &set)
@@ -638,7 +695,7 @@ fn select(handle int, test Select, timeout time.Duration) !bool {
 		return res != 0
 	}
 
-	return net.err_timed_out
+	return error_with_code(net.err_timed_out.msg(), net.err_timed_out.code())
 }
 
 // wait_for wraps the common wait code
@@ -648,7 +705,7 @@ fn wait_for(handle int, what Select, timeout time.Duration) ! {
 		return
 	}
 
-	return net.err_timed_out
+	return error_with_code(net.err_timed_out.msg(), net.err_timed_out.code())
 }
 
 // wait_for_write waits for a write io operation to be available. Pure

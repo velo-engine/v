@@ -1,6 +1,7 @@
 module ssa
 
 import os
+import v.flat
 import v.parser
 import v.pref
 import v.types
@@ -20,7 +21,7 @@ fn test_native_void_result_identity_does_not_match_an_ordinary_ok_field() {
 		fields:      [boolean]
 		field_names: ['ok']
 	})
-	b.option_types['?void'] = optional
+	b.option_types[flat.source_type_id('?void')] = optional
 	assert !b.is_option_type(plain)
 	assert b.is_option_type(optional)
 }
@@ -57,4 +58,15 @@ fn main() {}
 		}
 	}
 	assert returns == 2
+}
+
+fn test_native_result_identity_does_not_match_an_ordinary_err_field() {
+	mut b := Builder{ m: Module.new() }
+	integer := b.m.type_store.get_int(64)
+	plain := b.m.type_store.register(Type{
+		kind:        .struct_t
+		fields:      [integer]
+		field_names: ['err']
+	})
+	assert !b.is_result_type_id(plain)
 }

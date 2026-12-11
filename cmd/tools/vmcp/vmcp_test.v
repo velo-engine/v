@@ -6,9 +6,11 @@ import os
 import v.astquery
 import v.skills
 
-// The tests below exercise the tool handlers in process. They deliberately avoid
+// The tests below exercise the tool handlers in process. Most of them avoid
 // `v_check`, `v_run`, `v_test_run` and `v_doctor`: those start the compiler, and
-// a test that shells out would test the sandbox as much as the code.
+// a test that shells out tests the sandbox as much as the code. The few that do
+// run the compiler check what only a real run shows, like how `v_check` counts a
+// `builder error`.
 
 const test_root = os.join_path(os.vtmp_dir(), 'v_vmcp_test_${os.getpid()}')
 
@@ -342,6 +344,161 @@ fn test_stdlib_doc_reports_an_undocumented_member() {
 	assert answer.contains('"hint"'), answer
 }
 
+fn test_stdlib_doc_pages_a_large_module_listing() {
+	paged := call_tool('v_stdlib_doc', '{"symbol":"os","limit":2}')
+	assert field(replace_all(paged, '\t', ''), 'returned') == '2', paged
+	assert paged.contains('"truncated":\ttrue') || paged.contains('"truncated": true'), paged
+	assert paged.contains('"limit"'), paged
+	assert paged.contains('"hint"'), paged
+	// `symbol_count` stays the total, so the page still says how big the module is.
+	full := call_tool('v_stdlib_doc', '{"symbol":"os","limit":1000000}')
+	assert full.contains('"truncated":\tfalse') || full.contains('"truncated": false'), full
+	shifted := call_tool('v_stdlib_doc', '{"symbol":"os","limit":1,"offset":1}')
+	assert field(replace_all(shifted, '\t', ''), 'returned') == '1', shifted
+	first := call_tool('v_stdlib_doc', '{"symbol":"os","limit":1}')
+	assert shifted != first, 'offset 1 must move the page'
+}
+
+fn test_files_clamps_an_enormous_limit() {
+	assert clamp_file_limit(1000000) == 2000
+	assert clamp_file_limit(2000) == 2000
+	assert clamp_file_limit(500) == 500
+	assert clamp_file_limit(1) == 1
+}
+
+fn test_stdlib_doc_bounds_large_limits_and_offsets() {
+	max_limit := if sizeof(int) == 8 { int(0x7fffffffffffffff) } else { int(0x7fffffff) }
+	assert max_limit > 0
+	assert decode_args('{"limit":${max_limit}}').int('limit', 0) == max_limit
+	ws := probe_workspace()
+	dir := os.join_path(ws.project_root, 'paged')
+	os.mkdir_all(dir)!
+	os.write_file(os.join_path(dir, 'paged.v'), 'module paged\n\n' +
+		'// alpha is the first symbol.\npub fn alpha() {}\n\n' +
+		'// beta is the second symbol.\npub fn beta() {}\n')!
+	last := call_tool_on(ws, 'v_stdlib_doc', '{"symbol":"paged","limit":${max_limit},"offset":1}')
+	assert field(last, 'symbol_count') == '2', last
+	assert field(last, 'returned') == '1', last
+	assert field(last, 'truncated') == 'false', last
+	assert last.contains('beta'), last
+	assert !last.contains('alpha'), last
+	empty := call_tool_on(ws, 'v_stdlib_doc', '{"symbol":"paged","limit":${max_limit},"offset":${max_limit}}')
+	assert field(empty, 'symbol_count') == '2', empty
+	assert field(empty, 'returned') == '0', empty
+	assert field(empty, 'truncated') == 'false', empty
+	defaults := call_tool_on(ws, 'v_stdlib_doc', '{"symbol":"paged","limit":0,"offset":-1}')
+	assert field(defaults, 'returned') == '2', defaults
+	first := call_tool_on(ws, 'v_stdlib_doc', '{"symbol":"paged","limit":1}')
+	assert field(first, 'returned') == '1', first
+	assert field(first, 'truncated') == 'true', first
+	assert first.contains('alpha') && !first.contains('beta'), first
+}
+
+fn test_page_diagnostics_keeps_the_head() {
+	items := [
+		Diagnostic{ path: 'a.v', line: 1, column: 1, kind: 'error', message: 'first' },
+		Diagnostic{ path: 'a.v', line: 2, column: 1, kind: 'error', message: 'second' },
+		Diagnostic{ path: 'a.v', line: 3, column: 1, kind: 'warning', message: 'third' },
+	]
+	kept, omitted := page_diagnostics(items, 2)
+	assert kept.len == 2 && omitted == 1, 'expected 2 kept and 1 omitted'
+	assert kept[0].message == 'first' && kept[1].message == 'second', 'the head must survive'
+	all, none_omitted := page_diagnostics(items, 0)
+	assert all.len == 3 && none_omitted == 0, 'max < 1 means the default, which fits'
+	empty, _ := page_diagnostics([]Diagnostic{}, 2)
+	assert empty.len == 0, 'empty stays empty'
+}
+
+fn test_check_json_pages_diagnostics_but_keeps_totals() {
+	ws := probe_workspace()
+	items := [
+		Diagnostic{ path: 'a.v', line: 1, column: 1, kind: 'error', message: 'first' },
+		Diagnostic{ path: 'a.v', line: 2, column: 1, kind: 'error', message: 'second' },
+		Diagnostic{ path: 'a.v', line: 3, column: 1, kind: 'warning', message: 'third' },
+	]
+	run := CompilerRun{
+		exit_code: 1
+		command:   'v -check a.v'
+	}
+	answer := check_json(ws, probe_path('main.v'), run, items, '', 2)
+	flat := replace_all(answer, '\t', '')
+	// Counts describe all three; only the array is paged.
+	assert field(flat, 'error_count') == '2', answer
+	assert field(flat, 'warning_count') == '1', answer
+	assert field(flat, 'diagnostics_omitted') == '1', answer
+	assert answer.contains('first'), answer
+	assert !answer.contains('third'), answer
+	assert answer.contains('"hint"'), answer
+}
+
+fn test_page_diagnostics_default_and_integer_bounds() {
+	mut items := []Diagnostic{}
+	for i in 0 .. max_diagnostics_default + 2 {
+		items << Diagnostic{
+			path:    'many.v'
+			line:    i + 1
+			kind:    'error'
+			message: 'diagnostic ${i}'
+		}
+	}
+	for limit in [0, -1, -2147483647 - 1] {
+		assert limit <= 0
+		kept, omitted := page_diagnostics(items, limit)
+		assert kept.len == max_diagnostics_default
+		assert omitted == 2
+		assert kept[0].message == 'diagnostic 0'
+		assert kept.last().message == 'diagnostic 99'
+	}
+	all, omitted := page_diagnostics(items, int(0x7fffffff))
+	assert all.len == items.len
+	assert omitted == 0
+}
+
+fn test_run_result_pages_diagnostics_and_reports_total_counts() {
+	ws := probe_workspace()
+	run := CompilerRun{
+		exit_code: 1
+		command:   'v run broken.v'
+		output:    'broken.v:1:1: error: first\nbroken.v:2:1: warning: second\nbroken.v:3:1: error: third\n'
+	}
+	answer := run_result_json(ws, probe_path('broken.v'), run, 1)
+	parsed := json.decode[map[string]json.Any](answer) or { panic(err) }
+	assert parsed['started']!.bool()
+	assert parsed['exit_code']!.int() == 1
+	assert !parsed['ok']!.bool()
+	assert parsed['error_count']!.int() == 2
+	assert parsed['warning_count']!.int() == 1
+	assert parsed['diagnostics_omitted']!.int() == 2
+	diagnostics := parsed['diagnostics']!.as_array()
+	assert diagnostics.len == 1
+	diagnostic := diagnostics[0].as_map()
+	assert diagnostic['message']!.str() == 'first'
+	assert parsed['output']!.str() == run.output.trim_space()
+	assert parsed['hint']!.str().contains('first 1 diagnostics')
+}
+
+fn test_run_result_without_diagnostics_or_started_child() {
+	ws := probe_workspace()
+	clean := run_result_json(ws, probe_path('main.v'), CompilerRun{
+		output: 'hello\n'
+	}, 1)
+	parsed := json.decode[map[string]json.Any](clean) or { panic(err) }
+	assert parsed['ok']!.bool()
+	assert parsed['error_count']!.int() == 0
+	assert parsed['warning_count']!.int() == 0
+	assert parsed['output']!.str() == 'hello'
+	assert 'diagnostics' !in parsed
+	assert 'hint' !in parsed
+	failed := run_result_json(ws, probe_path('main.v'), CompilerRun{
+		launch_error: 'could not launch compiler'
+	}, 1)
+	not_started := json.decode[map[string]json.Any](failed) or { panic(err) }
+	assert !not_started['started']!.bool()
+	assert 'exit_code' !in not_started
+	assert 'ok' !in not_started
+	assert 'error_count' !in not_started
+}
+
 fn test_module_path_prefers_the_project_over_an_installed_module() {
 	root := probe_root()!
 	os.mkdir_all(os.join_path(root, 'mylib'))!
@@ -445,7 +602,7 @@ fn test_a_run_that_never_started_says_so_instead_of_reporting_an_exit_code() {
 		command:      'v check main.v'
 		launch_error: 'exec failed (SetHandleInformation): The handle is invalid.'
 	}
-	answer := check_json(ws, probe_path('main.v'), run, [])
+	answer := check_json(ws, probe_path('main.v'), run, [], '', 0)
 	assert answer.contains('"started":\tfalse'), answer
 	assert answer.contains('could not be started'), answer
 	// An `error_count` of zero next to a non-zero exit code would read as a clean
@@ -464,7 +621,7 @@ fn test_a_run_that_did_start_reports_its_exit_code() {
 		path: 'main.v'
 		line: 1
 		kind: 'error'
-	}])
+	}], '', 0)
 	assert answer.contains('"started":\ttrue'), answer
 	assert answer.contains('"exit_code":\t1'), answer
 	assert answer.contains('"error_count":\t1'), answer
@@ -500,7 +657,7 @@ fn test_a_successful_version_read_is_reported_as_a_version() {
 
 fn test_a_run_that_never_started_does_not_report_a_program_result() {
 	ws := probe_workspace()
-	answer := run_json(ws, probe_path('main.v'), ['run', 'main.v'])
+	answer := run_json(ws, probe_path('main.v'), ['run', 'main.v'], 0)
 	// On a machine where the compiler does start this is a normal run; where it
 	// does not, the answer must not claim a program ran. Either way the shape is
 	// checked: `started` is present, and it is false only with an error beside it.
@@ -551,6 +708,16 @@ fn test_skills_lists_the_catalog_and_the_install_state() {
 	assert answer.contains('"out_of_date"'), answer
 	assert answer.contains('"in_project"'), answer
 	assert answer.contains('"in_global"'), answer
+}
+
+fn test_bundled_skills_are_published_as_resources() {
+	// register_resources registers every bundled skill through the Skills
+	// extension; a collision, a bad SKILL.md frontmatter or an unreadable file
+	// would fail here. The mcp module's own tests cover the served wire shape.
+	ws := probe_workspace()
+	mut server := mcp.new_server(server_config(ws))
+	register_resources(mut server, ws) or { panic(err) }
+	assert skills.catalog(ws.vroot).len > 0
 }
 
 fn test_eval_runs_a_snippet() {
@@ -800,6 +967,50 @@ fn test_decode_args_reads_the_documented_shapes() {
 	assert args.list('missing').len == 0
 }
 
+fn test_decode_args_preserves_integer_precision_and_bounds() {
+	max_value := if sizeof(int) == 8 { int(0x7fffffffffffffff) } else { int(0x7fffffff) }
+	min_value := -max_value - 1
+	args := decode_args('{"max":${max_value},"min":${min_value},"max_decimal":${max_value}.75,"min_decimal":${min_value}.75}')
+	assert args.int('max', 0) == max_value
+	assert args.int('min', 0) == min_value
+	assert args.int('max_decimal', 0) == max_value
+	assert args.int('min_decimal', 0) == min_value
+	if sizeof(int) == 8 {
+		assert decode_args('{"value":9007199254740993}').int('value', 0) == int(9007199254740993)
+		assert decode_args('{"value":-9007199254740993}').int('value', 0) == int(-9007199254740993)
+		assert decode_args('{"value":9.223372036854775807e18}').int('value', 0) == max_value
+		assert decode_args('{"value":-9.223372036854775808e18}').int('value', 0) == min_value
+	}
+}
+
+fn test_decode_args_truncates_fractions_and_falls_back_on_overflow() {
+	args := decode_args('{"positive":12.75,"negative":-12.75,"exponent":123.75e-1,"small":-0.75,"tiny":-7.5e-10}')
+	assert args.int('positive', 99) == 12
+	assert args.int('negative', 99) == -12
+	assert args.int('exponent', 99) == 12
+	assert args.int('small', 99) == 0
+	assert args.int('tiny', 99) == 0
+	for literal in ['9223372036854775808', '-9223372036854775809', '1e99', '-1e99'] {
+		assert decode_args('{"value":${literal}}').int('value', 37) == 37, literal
+	}
+	if sizeof(int) == 4 {
+		assert decode_args('{"value":2147483648}').int('value', 37) == 37
+		assert decode_args('{"value":-2147483649}').int('value', 37) == 37
+	}
+}
+
+fn test_decode_args_numbers_respect_property_names_and_nesting() {
+	assert decode_args('{"limit":7,"nested":{"limit":8},"list":[9,{"limit":10}]}').int('limit', 0) == 7
+	args := decode_args('{"limit":7,"nested":{"limit":8},"list":[9,{"limit":10}],"text":"[\\\"limit\\\":11]","li\\u006dit":13}')
+	assert args.int('limit', 0) == 13
+	assert decode_args('{"value":7,"value":"23"}').int('value', 0) == 23
+	assert decode_args('{"value":7,"value":true}').int('value', 0) == 1
+	assert decode_args('{"value":7,"value":null}').int('value', 99) == 0
+	assert decode_args('{"value":7,"value":{"value":9}}').int('value', 99) == 0
+	assert decode_args('{"value":"23","value":7}').int('value', 0) == 7
+	assert decode_args('{"":13}').int('', 0) == 13
+}
+
 fn test_decode_args_tolerates_a_missing_or_broken_payload() {
 	empty := decode_args('')
 	assert empty.text('path', '') == ''
@@ -861,6 +1072,139 @@ fn test_parse_diagnostics_keeps_a_message_without_a_position() {
 fn test_parse_diagnostics_ignores_a_line_that_is_not_a_diagnostic() {
 	items := parse_diagnostics('note: something happened\nplain text\n')
 	assert items.len == 0, items.len.str()
+}
+
+fn test_read_check_output_reads_json_diagnostics() {
+	output := '{"file":"a.v","line":2,"col":9,"end_line":2,"end_col":12,"severity":"error",' +
+		'"message":"cannot use `string` as type `int` in return argument","details":"one\\ntwo",' +
+		'"called_from":[{"file":"b.v","line":7,"col":3}]}\n' +
+		'{"severity":"error","label":"builder error","message":"redefinition of function `main`"}\n' +
+		'{"file":"c.v","line":1,"col":8,"end_line":1,"end_col":17,"severity":"warning","message":"unused"}\n'
+	items, unclaimed := read_check_output(output)
+	assert unclaimed == '', unclaimed
+	assert items.len == 3, items.len.str()
+	assert items[0].path == 'a.v' && items[0].line == 2 && items[0].column == 9, '${items[0]}'
+	assert items[0].end_line == 2 && items[0].end_column == 12, '${items[0]}'
+	assert items[0].kind == 'error' && items[0].label == '', '${items[0]}'
+	assert items[0].details == 'one\ntwo', items[0].details
+	assert items[0].called_from == [CallSite{
+		path:   'b.v'
+		line:   7
+		column: 3
+	}], '${items[0].called_from}'
+	// A message without a position is still a record, and still an error.
+	assert !items[1].parsed(), '${items[1]}'
+	assert items[1].label == 'builder error', items[1].label
+	assert items[2].kind == 'warning', items[2].kind
+	assert count_errors(items) == 2
+	assert count_by_kind(items, 'warning') == 1
+}
+
+fn test_read_check_output_keeps_the_text_the_json_does_not_cover() {
+	output := 'Compiler output from the default V compiler:\n' +
+		'{"file":"a.v","line":1,"col":1,"end_line":1,"end_col":2,"severity":"error","message":"first"}\n' +
+		"builder error: c.v doesn't exist\n" +
+		'b.v:3:4: error: second\n    3 |     x\n      |     ^\n' +
+		'{"severity":"notice","message":"third"}\n' + '{"not":"a diagnostic"}\n'
+	items, unclaimed := read_check_output(output)
+	// The records keep the order the compiler printed them in.
+	assert items.map(it.message) == ['first', 'second', 'third'], '${items.map(it.message)}'
+	assert items[1].path == 'b.v' && items[1].line == 3, '${items[1]}'
+	// The lines after a text diagnostic are its source context, as in text mode.
+	assert items[1].raw.contains('|     x'), items[1].raw
+	assert count_errors(items) == 2
+	assert unclaimed.contains('Compiler output from the default V compiler:'), unclaimed
+	assert unclaimed.contains("builder error: c.v doesn't exist"), unclaimed
+	assert unclaimed.contains('{"not":"a diagnostic"}'), unclaimed
+	assert !unclaimed.contains('second'), unclaimed
+}
+
+fn test_read_check_output_of_a_clean_check_is_empty() {
+	items, unclaimed := read_check_output('')
+	assert items.len == 0
+	assert unclaimed == ''
+}
+
+fn test_diagnostic_json_adds_the_span_and_details_only_when_known() {
+	rendered := Diagnostic{
+		path:        'a.v'
+		line:        2
+		column:      9
+		end_line:    2
+		end_column:  12
+		kind:        'error'
+		label:       'builder error'
+		message:     'boom'
+		details:     'why'
+		called_from: [CallSite{
+			path:   'b.v'
+			line:   7
+			column: 3
+		}]
+	}.to_json()
+	parsed := json.decode[map[string]json.Any](rendered) or { panic('the diagnostic did not render') }
+	assert (parsed['end_line'] or { json.Any(0) }).int() == 2, rendered
+	assert (parsed['end_column'] or { json.Any(0) }).int() == 12, rendered
+	assert parsed['label']!.str() == 'builder error', rendered
+	assert parsed['details']!.str() == 'why', rendered
+	sites := (parsed['called_from'] or { json.Any([]json.Any{}) }).as_array()
+	assert sites.len == 1, rendered
+	site := sites[0].as_map()
+	assert site['path']!.str() == 'b.v', rendered
+	assert (site['line'] or { json.Any(0) }).int() == 7, rendered
+	assert (site['column'] or { json.Any(0) }).int() == 3, rendered
+	plain := Diagnostic{
+		path:    'a.v'
+		line:    1
+		column:  1
+		kind:    'error'
+		message: 'boom'
+	}.to_json()
+	for key in ['end_line', 'end_column', 'label', 'details', 'called_from', 'raw'] {
+		assert !plain.contains('"${key}"'), plain
+	}
+}
+
+fn test_check_json_shows_the_output_no_diagnostic_claimed() {
+	ws := probe_workspace()
+	run := CompilerRun{
+		exit_code: 1
+		command:   'v -json-errors -check main.v'
+	}
+	answer := check_json(ws, probe_path('main.v'), run, [], 'V panic: boom', 0)
+	assert field(replace_all(answer, '\t', ''), 'output') == 'V panic: boom', answer
+	clean := check_json(ws, probe_path('main.v'), CompilerRun{
+		command: 'v -json-errors -check main.v'
+	}, [], '', 0)
+	assert !clean.contains('"output"'), clean
+}
+
+fn test_check_counts_a_builder_error_and_reports_its_span() {
+	ws := probe_workspace()
+	os.write_file(os.join_path(ws.root, 'missing_import.v'),
+		'module main\n\nimport no_such_module_for_vmcp\n')!
+	answer := call_tool_on(ws, 'v_check', '{"path": "missing_import.v"}')
+	flat := replace_all(answer, '\t', '')
+	assert field(flat, 'exit_code') == '1', answer
+	// The text form says `builder error:`, which is no known kind; the JSON form
+	// says `severity: error`, so the failed check is no longer counted as clean.
+	assert field(flat, 'error_count') == '1', answer
+	assert answer.contains('"label":\t"builder error"'), answer
+	assert answer.contains('"end_column":'), answer
+	assert !answer.contains('"raw"'), answer
+}
+
+fn test_check_reports_a_warning_without_counting_an_error() {
+	ws := probe_workspace()
+	os.write_file(os.join_path(ws.root, 'unused.v'),
+		'module main\n\nfn unused_local() {\n\tx := 1\n}\n')!
+	answer := call_tool_on(ws, 'v_check', '{"path": "unused.v"}')
+	flat := replace_all(answer, '\t', '')
+	assert field(flat, 'exit_code') == '0', answer
+	assert field(flat, 'error_count') == '0', answer
+	assert field(flat, 'warning_count') == '1', answer
+	assert answer.contains('unused variable'), answer
+	assert !answer.contains('"output"'), answer
 }
 
 fn test_diagnostic_json_carries_the_fields_a_reader_needs() {
@@ -1259,6 +1603,16 @@ fn test_claude_style_clients_take_a_command_string_and_args() {
 	claude := find_harness('claude-code') or { panic('claude-code is missing') }
 	entry := claude.entry('C:\\v\\v.exe', ['mcp', 'serve'])
 	assert entry.contains('"command": "C:\\\\v\\\\v.exe"'), entry
+	assert entry.contains('"args": ["mcp", "serve"]'), entry
+}
+
+fn test_antigravity_uses_its_own_mcp_config_files() {
+	h := find_harness('antigravity') or { panic('antigravity is missing') }
+	assert h.key == 'mcpServers'
+	assert h.user.replace('\\', '/').ends_with('.gemini/config/mcp_config.json'), h.user
+	assert h.path_for('/work', true).replace('\\', '/').ends_with('/work/.agents/mcp_config.json')
+	entry := h.entry('/usr/bin/v', ['mcp', 'serve'])
+	assert entry.contains('"command": "/usr/bin/v"'), entry
 	assert entry.contains('"args": ["mcp", "serve"]'), entry
 }
 
@@ -1793,7 +2147,7 @@ fn test_a_project_install_creates_the_file_for_every_client_that_has_one() {
 		assert has_entry(read_config(path), h.key, server_id), '${h.name}: ' + read_config(path)
 		seen++
 	}
-	assert seen == 5, 'expected five clients with a project file, got ${seen}'
+	assert seen == 6, 'expected six clients with a project file, got ${seen}'
 }
 
 fn test_opencode_uses_the_root_project_file_unless_another_already_exists() {

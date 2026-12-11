@@ -45,6 +45,16 @@ rng.u32n(100)!
 rng.int() // among others ...
 ```
 
+## Seed Ownership For The Default Generator
+
+`rand.new_default()` uses a fresh time-based seed when `seed_` is omitted or empty.
+The empty default configuration does not retain an allocated seed array.
+A nonempty explicit seed must contain two `u32` values. The function copies those values
+into the generator and leaves the seed array owned by the caller on every backend.
+The caller may reuse, modify or free that array after `new_default` returns. With `-gc none`,
+release explicitly allocated seed arrays when they are no longer needed. Temporary seeds
+created inside `new_default` for clock seeding are released by the function itself.
+
 ## More Information
 
 You can change the default generator to a different one. The only requirement is that
@@ -121,3 +131,15 @@ notation is used throughout the function documentation to denote what numbers ra
 
 An example of `[0, max)` thus denotes a range with all possible values
 between `0` and `max` **including** 0 but **excluding** `max`.
+
+## Zipf distribution
+
+`rand.zipf(s: 1.5, v: 1.0, n: 1000)!` draws a rank from `0` through `n - 1`,
+with probability proportional to `(v + rank)^(-s)`. The exponent `s` must be finite
+and positive; the finite offset `v` must be at least one, and `n` must be positive.
+Invalid configurations return an error. Reseeding reproduces the sequence.
+
+For repeated draws, construct `mut z := rng.new_zipf(s: 1.5, v: 1.0, n: 1000)!`
+and call `z.next()`. Construction stores an O(n) cumulative distribution;
+each draw uses O(log n) binary search. The convenience `rand.zipf` call constructs
+a new distribution for every draw.

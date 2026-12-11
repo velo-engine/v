@@ -538,8 +538,8 @@ struct AlignedFixedHolder {
 
 fn observe_aligned_fixed(values &[]AlignedFixedItem) {
 	unsafe {
-		assert usize(&values[0]) % 64 == 0
-		assert usize(&values[1]) % 64 == 0
+		assert uint(&values[0]) % 64 == 0
+		assert uint(&values[1]) % 64 == 0
 	}
 }
 
@@ -808,6 +808,26 @@ fn test_direct_address_dereferences_keep_original_fixed_roots_alive() {
 
 type FixedRootPtr = &[3]int
 type FixedRootPtrAlias = FixedRootPtr
+
+@[noinline]
+fn reference_from_fixed_pointer_address_roundtrip(use_range bool) &[]int {
+	values := [191, 192, 193]!
+	p := unsafe { &values }
+	unsafe {
+		if use_range {
+			return retain_immutable_array_reference((*(&p))[1..])
+		}
+		return retain_immutable_array_reference(*(&p))
+	}
+}
+
+fn test_pointer_address_roundtrip_keeps_original_fixed_roots_alive() {
+	whole := reference_from_fixed_pointer_address_roundtrip(false)
+	range := reference_from_fixed_pointer_address_roundtrip(true)
+	assert overwrite_stack() == 7
+	assert read_retained_optional_fixed_reference(whole) == [191, 192, 193]
+	assert read_retained_optional_fixed_reference(range) == [192, 193]
+}
 
 @[noinline]
 fn reference_from_cast_fixed_address(chained bool) &[]int {
@@ -1196,7 +1216,8 @@ fn references_from_dynamic_fixed_elements(slice_alias bool) []&[]int {
 	mut rows := [[601, 602]!, [611, 612]!]
 	mut kept := []&[]int{}
 	if slice_alias {
-		mut shifted := rows[1..]
+		// An explicit view: a plain `rows[1..]` assigned to a mutable variable is a clone.
+		mut shifted := unsafe { rows[1..] }
 		kept << retain_immutable_array_reference(shifted[0])
 		shifted[0][0]++
 		assert rows[1][0] == 612
@@ -1394,7 +1415,7 @@ fn test_map_fixed_pointer_values_keep_the_original_storage_identity() {
 	mut row := [761, 762]!
 	mut rows := map[string]&[2]int{}
 	rows['row'] = unsafe { &row }
-	kept := retain_immutable_array_reference(rows['row'])
+	kept := retain_immutable_array_reference(rows['row'] or { panic('missing row') })
 	row[0] = 763
 	unsafe { rows.free() }
 	assert read_retained_optional_fixed_reference(kept) == [763, 762]

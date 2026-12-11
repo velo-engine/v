@@ -13,6 +13,25 @@ doc1 := toml.parse_text(<string content>) or { panic(err) }
 doc2 := toml.parse_file(<file path>) or { panic(err) }
 ```
 
+Hexadecimal integers use the `0x` prefix and allow repeated digits, including `b`:
+`color = 0xbbbbbb`. Binary and octal literals still accept only digits valid for their base.
+
+## Parser AST and table views
+
+`toml.ast.DateTime` keeps its public `date` and `time` components, including their
+text and source positions, alongside the complete date-time `text`.
+
+The public `Parser.find_table`, `find_sub_table` and `find_in_table` methods return
+`!&map[string]ast.Value`. Each reference has a heap header sharing the table's storage.
+Insertions, deletions and reservations through a view are visible through other views.
+Growing the parent table does not invalidate the reference: it holds no pointer into
+the parent's inline values. Keep shared table storage alive until all views are finished;
+use `.clone()` when an independent table is needed.
+
+`Parser.double_array_of_tables_contents(target_key)` returns a one-element
+`[]ast.Value` containing the parsed table body. It leaves the following table header
+available for the caller to continue parsing.
+
 ## Example
 
 Here we parse the official [TOML example](https://github.com/toml-lang/toml/blob/3b11f6921da7b6f5db37af039aa021fee450c091/README.md#Example)
@@ -111,6 +130,9 @@ assert encoded == 'host = "localhost"\nport = 5432\napp_name = "app"'
 assert toml.decode[Config](encoded)! == config
 ```
 
+String values are encoded as TOML basic strings with quotes, backslashes, and control characters
+escaped. Non-ASCII text is preserved.
+
 Map fields support string, boolean, and integer keys up to 64 bits. TOML keys are strings;
 integer keys are parsed as decimal numbers with the destination type's range,
 including full-width `i64` and `u64` keys. Invalid or out-of-range keys are skipped,
@@ -190,7 +212,29 @@ can be converted to a V type.
 | val = 3.14                 |      .f32() / .f64()          |
 | val = 100                  |      .int() / .i64() / .u64() |
 
+Integers from `-9223372036854775808` through `9223372036854775807` are stored as `i64`.
+Positive integers through `18446744073709551615` are also accepted and stored as `u64`
+when they exceed the signed range. Larger integers and negative integers below the signed
+range cause a parse error. Decimal, hexadecimal, octal, and binary forms preserve their value.
+
+Typed integer decoding skips values outside the destination type's range and non-integer
+values, retaining a field's default or omitting the element from an array or map. Decimal
+strings are accepted for compatibility with older encoded values. A negative integer cannot
+fill a `u64` field. Direct `Any.int()`, `Any.i64()`, and `Any.u64()` conversions return zero
+for integers outside the destination range.
+
+`nan`, `+nan`, `-nan`, `inf`, `+inf`, and `-inf` are stored as `f64` values. Use `.f64()`
+or `.f32()` to retrieve these special floating-point values.
+
 Read more about values in the [TOML specification](https://toml.io/en/v1.0.0#spec).
+
+## Nesting depth limit
+
+Value parsing accepts container nesting up to 1024 array/inline-table levels
+in a document. Deeper `parse_text` or `parse_file` input returns a bounded
+`exceeded the maximum nesting depth` error instead of recursing to a stack
+overflow. The limit is set above the 1001-level documents of the external
+TOML test suites, which keep parsing (see issue #31946).
 
 ## TOML to JSON
 
@@ -212,3 +256,7 @@ array = [
 doc := toml.parse_text(toml_text) or { panic(err) }
 assert to.json(doc) == '{ "val": true, "table": { "array": [ { "a": "A" }, { "b": "B" } ] } }'
 ```
+
+`toml.scanner.Scanner.peek(0)` returns the byte at the current scanner position without
+advancing it, or `end_of_text` when the position is at the end of the input.
+Negative offsets look behind that position. An offset outside the input returns `end_of_text`.

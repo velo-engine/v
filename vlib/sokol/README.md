@@ -9,6 +9,21 @@ Each `.h` file in the sokol source code is well-documented as can be seen here:
 
 [sokol_audio.h](https://github.com/floooh/sokol/blob/master/sokol_audio.h)
 
+## Module dependencies
+
+Import `sokol.sgl` to use the immediate-mode drawing API, or `sokol.sfons` for its font renderer.
+These modules import their graphics and drawing dependencies and include the native headers in
+dependency order. Applications do not need an extra `sokol.sapp` import to establish that order.
+
+## Native input and pixel format values
+
+`gfx.PixelFormatInfo` includes `compressed` and `bytes_per_pixel`. The latter is an `i32`,
+matching the native C field, and is zero for compressed formats. Compressed formats require
+block-based storage calculations instead of multiplying this field by the pixel count.
+
+`sapp.TouchPoint.identifier` is a pointer-width `uint`. `sapp.MouseButton.invalid` has the
+native sentinel value `0x100`; the left, right and middle buttons have values 0, 1 and 2.
+
 ## Windows graphics backend
 
 On Windows, sokol uses OpenGL by default. Compile with `-d sokol_d3d11` to opt in
@@ -21,6 +36,9 @@ v -d sokol_d3d11 examples/gg/minimal.v
 This selects `SOKOL_D3D11` and links D3D11/DXGI without changing the default
 Windows OpenGL path. Screenshot/readback uses the selected backend, but real
 D3D11 pixel correctness should be validated on Windows.
+
+The selected backend clears conflicting Sokol backend macros inherited through `CFLAGS`,
+including `SOKOL_WGPU`. Neither Windows backend requires WebGPU headers.
 
 ## Example from `@VEXEROOT/examples/sokol/sounds/simple_sin_tones.v`
 

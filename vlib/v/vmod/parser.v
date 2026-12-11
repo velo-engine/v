@@ -22,18 +22,23 @@ enum TokenKind {
 
 pub struct Manifest {
 pub mut:
-	name         string
-	base_url     string
-	description  string
-	version      string
-	license      string
-	repo_url     string
-	repo_branch  string = 'master'
-	author       string
-	dependencies []string
-	unknown      map[string][]string
-	catalog      map[string]string
-	workspaces   []string
+	name          string
+	base_url      string
+	description   string
+	version       string
+	license       string
+	repo_url      string
+	repo_branch   string = 'master'
+	author        string
+	backend       string
+	require_vprod bool
+	// value_semantics marks a module written for V's value semantics. Ownership programs
+	// that import it check its bodies like the standard library's.
+	value_semantics bool
+	dependencies    []string
+	unknown         map[string][]string
+	catalog         map[string]string
+	workspaces      []string
 }
 
 struct Scanner {
@@ -92,8 +97,8 @@ fn is_name_alpha(chr u8) bool {
 fn (mut s Scanner) create_string(q u8) string {
 	mut str := ''
 	for s.pos < s.text.len && s.text[s.pos] != q {
-		if s.text[s.pos] == `\\` && s.text[s.pos + 1] == q {
-			str += s.text[s.pos..s.pos + 1]
+		if s.text[s.pos] == `\\` && s.pos + 1 < s.text.len && s.text[s.pos + 1] == q {
+			str += s.text[s.pos + 1].ascii_str()
 			s.pos += 2
 		} else {
 			str += s.text[s.pos].ascii_str()
@@ -122,7 +127,7 @@ fn (mut s Scanner) create_number() string {
 }
 
 fn (s &Scanner) peek_char(c u8) bool {
-	return s.pos - 1 < s.text.len && s.text[s.pos - 1] == c
+	return s.pos > 0 && s.pos - 1 < s.text.len && s.text[s.pos - 1] == c
 }
 
 fn (mut s Scanner) scan_all() {
@@ -252,6 +257,19 @@ fn (mut p Parser) parse() !Manifest {
 				if i + 1 >= tokens.len {
 					return error('${err_label} missing value for field "${field_name}"')
 				}
+				if field_name in ['require_vprod', 'value_semantics'] {
+					value := tokens[i + 1]
+					if value.typ != .ident || value.val !in ['true', 'false'] {
+						return error('${err_label} value of field "${field_name}" must be a boolean, at line ${tok.line}')
+					}
+					if field_name == 'require_vprod' {
+						mn.require_vprod = value.val == 'true'
+					} else {
+						mn.value_semantics = value.val == 'true'
+					}
+					i += 2
+					continue
+				}
 				if tokens[i + 1].typ !in [.str, .labr]
 					&& !(field_name == 'catalog' && tokens[i + 1].typ == .lcbr) {
 					return error('${err_label} value of field "${field_name}" must be either string or an array of strings, at line ${tok.line}')
@@ -281,6 +299,9 @@ fn (mut p Parser) parse() !Manifest {
 					}
 					'author' {
 						mn.author = field_value
+					}
+					'backend' {
+						mn.backend = field_value
 					}
 					'dependencies' {
 						deps, idx := get_array_content(tokens, i + 1, true)!
@@ -346,7 +367,8 @@ fn (mut p Parser) parse() !Manifest {
 				continue
 			}
 			.comma {
-				if tokens[i - 1].typ !in [.str, .rabr, .rcbr] || tokens[i + 1].typ != .field_key {
+				if tokens[i - 1].typ !in [.str, .rabr, .rcbr, .ident]
+					|| tokens[i + 1].typ != .field_key {
 					return error('${err_label} invalid comma placement, at line ${tok.line}')
 				}
 				i++

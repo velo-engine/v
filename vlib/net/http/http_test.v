@@ -1,3 +1,5 @@
+// vtest build: network?
+
 import net
 import net.http
 import time
@@ -119,13 +121,47 @@ fn test_relative_redirects() {
 		panic(err)
 	}
 	defer {
-		server.stop()
+		server.close()
 		t.wait()
 	}
 	res := http.get('http://${server.addr}/relative-redirect/3?abc=xyz') or { panic(err) }
 	assert res.status() == .ok
 	assert res.body != ''
 	assert res.body.contains('"abc": "xyz"')
+}
+
+struct RedirectWithoutLocationHandler {}
+
+fn (mut handler RedirectWithoutLocationHandler) handle(req http.Request) http.Response {
+	mut res := http.Response{}
+	res.set_status(.found)
+	res.set_version(req.version)
+	return res
+}
+
+fn test_redirect_without_location() {
+	$if !network ? {
+		return
+	}
+	mut server := &http.Server{
+		accept_timeout:       100 * time.millisecond
+		handler:              RedirectWithoutLocationHandler{}
+		addr:                 '127.0.0.1:0'
+		show_startup_message: false
+	}
+	t := spawn server.listen_and_serve()
+	server.wait_till_running() or {
+		server.stop()
+		t.wait()
+		panic(err)
+	}
+	defer {
+		server.close()
+		t.wait()
+	}
+	// a 3xx without a Location header is terminal, the response is handed back
+	res := http.get('http://${server.addr}/') or { panic(err) }
+	assert res.status() == .found
 }
 
 fn user_agent_response_body(request string) string {

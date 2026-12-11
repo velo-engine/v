@@ -14,7 +14,7 @@ import v.token
 
 // GenericConstraint is what the constraint of a type parameter names.
 struct GenericConstraint {
-	name         string // as written, for the messages
+	name         u32 // source spelling, resolved for messages
 	is_interface bool
 	iface        Interface
 	// The types of a set, when it names no interface: an interface among them
@@ -25,21 +25,21 @@ struct GenericConstraint {
 	// `[T User]`: the struct among the types that stands for itself and the
 	// structs that embed it, which get its fields and methods but not its
 	// operators.
-	family_struct string
+	family_struct u32
 }
 
 struct SumConstraintStep {
-	sum_name string
-	variant  string
+	sum_name u32
+	variant  u32
 }
 
 // generic_constraint_type resolves the constraint `text` of a type parameter
 // as a type, as written where `decl` declares it: in that file and that module.
-fn (tc &TypeChecker) generic_constraint_type(decl flat.Node, text string) Type {
-	file := tc.a.source_files[int(decl.pos.id)] or { return tc.parse_type(text) }
+fn (tc &TypeChecker) generic_constraint_type(decl flat.Node, text_id u32) Type {
+	file := tc.a.source_files[int(decl.pos.id)] or { return *tc.parse_type(text_id) }
 	decl_module := tc.file_modules[file.name] or { tc.cur_module }
 	mut scoped := tc.fork_type_parse_view(file.name, decl_module)
-	return scoped.parse_resolution_type(text)
+	return scoped.parse_resolution_type(text_id)
 }
 
 // generic_constraint resolves the constraint `text` of a type parameter of
@@ -47,8 +47,8 @@ fn (tc &TypeChecker) generic_constraint_type(decl flat.Node, text string) Type {
 // the types that implement it; a sum type, its variants, with the variants of
 // a variant that is a sum type in its place; an alias of one of them, what it
 // names; any other type, itself. none when it names no type.
-fn (tc &TypeChecker) generic_constraint(decl flat.Node, text string) ?GenericConstraint {
-	typ := tc.generic_constraint_type(decl, text)
+fn (tc &TypeChecker) generic_constraint(decl flat.Node, text_id u32) ?GenericConstraint {
+	typ := tc.generic_constraint_type(decl, text_id)
 	if typ is Unknown {
 		return none
 	}
@@ -65,36 +65,36 @@ fn (tc &TypeChecker) generic_constraint(decl flat.Node, text string) ?GenericCon
 	}
 	if named is Interface {
 		return GenericConstraint{
-			name:         text
+			name:         text_id
 			is_interface: true
 			iface:        named
 		}
 	}
 	if named is SumType {
 		mut types := []Type{}
-		mut seen := map[string]bool{}
-		mut active := map[string]string{}
+		mut seen := map[u32]bool{}
+		mut active := map[u32]u32{}
 		mut path := []SumConstraintStep{}
 		expanding := tc.collect_sum_constraint_types(named, mut types, mut seen, mut active,
 			mut path)
 		return GenericConstraint{
-			name:          text
+			name:          text_id
 			types:         types
 			expanding_sum: expanding
 		}
 	}
 	return GenericConstraint{
-		name:          text
+		name:          text_id
 		types:         [typ]
-		family_struct: if typ is Struct { typ.name } else { '' }
+		family_struct: (if typ is Struct { typ.source_type_id() } else { u32(0) })
 	}
 }
 
 // struct_embeds reports whether the struct `name` embeds the struct `base`,
 // itself or in a struct it embeds.
-fn (tc &TypeChecker) struct_embeds(name string, base string) bool {
-	mut pending := [name]
-	mut seen := map[string]bool{}
+fn (tc &TypeChecker) struct_embeds(name_id u32, base_id u32) bool {
+	mut pending := [name_id]
+	mut seen := map[u32]bool{}
 	for pending.len > 0 {
 		current := pending.pop()
 		if seen[current] {
@@ -102,7 +102,7 @@ fn (tc &TypeChecker) struct_embeds(name string, base string) bool {
 		}
 		seen[current] = true
 		for embedded in tc.struct_embed_receiver_names(current) {
-			if embedded == base {
+			if embedded == base_id {
 				return true
 			}
 			pending << embedded
@@ -116,7 +116,7 @@ fn (tc &TypeChecker) struct_embeds(name string, base string) bool {
 // implement it; its family struct, itself and the structs that embed it; any
 // other type, itself.
 fn (tc &TypeChecker) constraint_family_holds(constraint GenericConstraint, member Type, actual Type) bool {
-	if member.name() == actual.name() {
+	if member.source_type_id() == actual.source_type_id() {
 		return true
 	}
 	if member is Interface {
@@ -124,7 +124,7 @@ fn (tc &TypeChecker) constraint_family_holds(constraint GenericConstraint, membe
 	}
 	if tc.is_family_struct(constraint, member) {
 		clean := unwrap_pointer(actual)
-		return clean is Struct && tc.struct_embeds(clean.name, member.name())
+		return clean is Struct && tc.struct_embeds(clean.source_type_id(), member.source_type_id())
 	}
 	return false
 }
@@ -132,8 +132,8 @@ fn (tc &TypeChecker) constraint_family_holds(constraint GenericConstraint, membe
 // is_family_struct reports whether `member`, a type of `constraint`, is its
 // family struct, which stands for the structs that embed it too.
 fn (tc &TypeChecker) is_family_struct(constraint GenericConstraint, member Type) bool {
-	return constraint.family_struct.len > 0 && member is Struct
-		&& member.name() == constraint.family_struct
+	return constraint.family_struct != 0 && member is Struct
+		&& member.source_type_id() == constraint.family_struct
 }
 
 // is_constraint_family reports whether `member`, a type of `constraint`, stands
@@ -145,33 +145,33 @@ fn (tc &TypeChecker) is_constraint_family(constraint GenericConstraint, member T
 // collect_sum_constraint_types adds to `types` the variants of the sum type
 // `sum`, bound to its type arguments, and in place of a variant that is a sum
 // type, its variants.
-fn (tc &TypeChecker) collect_sum_constraint_types(sum SumType, mut types []Type, mut seen map[string]bool, mut active map[string]string, mut path []SumConstraintStep) bool {
-	base := tc.sum_base_name(sum.name)
-	if seen[sum.name] {
+fn (tc &TypeChecker) collect_sum_constraint_types(sum SumType, mut types []Type, mut seen map[u32]bool, mut active map[u32]u32, mut path []SumConstraintStep) bool {
+	base := tc.sum_base_name(sum.source_type_id())
+	if seen[sum.source_type_id()] {
 		return false
 	}
-	previous := active[base] or { '' }
+	previous := active[base] or { u32(0) }
 	// A repeated base may peel a finite nested argument, such as Part[Part[int]].
 	// Report this bound to declaration checking rather than silently accepting a partial set.
-	if previous.len > 0 && !tc.sum_constraint_has_nested_instance(previous, sum.name)
+	if previous != 0 && !tc.type_has_nested_instance(previous, sum.source_type_id())
 		&& tc.sum_constraint_cycle_expands(base, path) {
 		return true
 	}
-	seen[sum.name] = true
-	active[base] = sum.name
+	seen[sum.source_type_id()] = true
+	active[base] = sum.source_type_id()
 	defer {
-		if previous.len > 0 {
+		if previous != 0 {
 			active[base] = previous
 		} else {
 			active.delete(base)
 		}
 	}
 	mut expanding := false
-	for variant in tc.sum_types[base] or { []string{} } {
-		concrete := tc.parse_type(tc.concrete_sum_variant_name(sum.name, variant))
+	for variant_source_id in tc.sum_types.type_ids(base) or { []u32{} } {
+		concrete := tc.parse_type(tc.concrete_sum_variant_name(sum.source_type_id(), variant_source_id))
 		inner := unalias_type(concrete)
 		if inner is SumType {
-			path << SumConstraintStep{ sum_name: sum.name, variant: variant }
+			path << SumConstraintStep{ sum_name: sum.source_type_id(), variant: variant_source_id }
 			if tc.collect_sum_constraint_types(inner, mut types, mut seen, mut active,
 				mut path) {
 				expanding = true
@@ -179,7 +179,7 @@ fn (tc &TypeChecker) collect_sum_constraint_types(sum SumType, mut types []Type,
 			path.pop()
 			continue
 		}
-		if !types.any(it.name() == concrete.name()) {
+		if !types.any(it.source_type_id() == concrete.source_type_id()) {
 			types << concrete
 		}
 	}
@@ -189,20 +189,22 @@ fn (tc &TypeChecker) collect_sum_constraint_types(sum SumType, mut types []Type,
 // sum_constraint_cycle_expands replays a reachable cycle with symbolic arguments.
 // A dependency cycle through a type constructor grows without a fixed point;
 // permutations and replacement by constant arguments do not.
-fn (tc &TypeChecker) sum_constraint_cycle_expands(base string, path []SumConstraintStep) bool {
-	params := tc.sum_params_for_base(base)
+fn (tc &TypeChecker) sum_constraint_cycle_expands(base_id u32, path []SumConstraintStep) bool {
+	params := tc.sum_params_for_base(base_id)
 	if params.len == 0 {
 		return false
 	}
-	mut symbols := []string{cap: params.len}
+	mut symbols := []u32{cap: params.len}
 	for i in 0 .. params.len {
-		symbols << tc.qualify_name('__v_constraint_argument_${i}__')
+		symbols << tc.qualify_type_name(flat.source_type_id('__v_constraint_argument_${i}__'))
 	}
 	for start, step in path {
-		if tc.sum_base_name(step.sum_name) != base {
+		if tc.sum_base_name(step.sum_name) != base_id {
 			continue
 		}
-		mut instance := '${base}[${symbols.join(', ')}]'
+		mut parts := [base_id]
+		parts << symbols
+		mut instance := flat.source_type_composition(.generic, parts)
 		mut complete := true
 		for next in path[start..] {
 			if tc.sum_base_name(instance) != tc.sum_base_name(next.sum_name) {
@@ -212,7 +214,7 @@ fn (tc &TypeChecker) sum_constraint_cycle_expands(base string, path []SumConstra
 			variant := unalias_type(tc.parse_type(tc.concrete_sum_variant_name(instance,
 				next.variant)))
 			if variant is SumType {
-				instance = variant.name
+				instance = variant.source_type_id()
 			} else {
 				complete = false
 				break
@@ -221,11 +223,12 @@ fn (tc &TypeChecker) sum_constraint_cycle_expands(base string, path []SumConstra
 		if !complete {
 			continue
 		}
-		cycle_base, args, ok := generic_type_application_parts(instance)
-		if !ok || tc.sum_base_name(cycle_base) != base || args.len != symbols.len {
+		syntax := flat.source_type_syntax(instance)
+		if !syntax.application_valid() || tc.sum_base_name(syntax.application_base()) != base_id
+			|| syntax.application_args().len != symbols.len {
 			continue
 		}
-		if sum_constraint_arguments_expand(args, symbols) {
+		if sum_constraint_argument_ids_expand(syntax.application_args(), symbols) {
 			return true
 		}
 	}
@@ -233,11 +236,16 @@ fn (tc &TypeChecker) sum_constraint_cycle_expands(base string, path []SumConstra
 }
 
 fn sum_constraint_arguments_expand(args []string, symbols []string) bool {
+	return sum_constraint_argument_ids_expand(flat.TypeTextList.from_names(args).ids,
+		flat.TypeTextList.from_names(symbols).ids)
+}
+
+fn sum_constraint_argument_ids_expand(args []u32, symbols []u32) bool {
 	mut edges := [][]int{len: symbols.len, init: []int{len: symbols.len}}
 	for i, arg in args {
 		for j, symbol in symbols {
-			if type_text_contains_symbol(arg, symbol) {
-				edges[i][j] = if arg.trim_space() == symbol { 1 } else { 2 }
+			if symbol in flat.source_type_syntax(arg).symbols() {
+				edges[i][j] = if trimmed_source_type_id(arg) == symbol { 1 } else { 2 }
 			}
 		}
 	}
@@ -268,31 +276,36 @@ fn sum_constraint_arguments_expand(args []string, symbols []string) bool {
 	return false
 }
 
-// sum_constraint_has_nested_instance permits descending into a finite type argument,
+// type_has_nested_instance permits descending into a finite type argument,
 // including an alias of a nested instance of the same generic sum.
-fn (tc &TypeChecker) sum_constraint_has_nested_instance(parent string, nested string) bool {
-	_, args, _ := generic_type_application_parts(parent)
-	mut seen := map[string]bool{}
+fn (tc &TypeChecker) type_has_nested_instance(parent_id u32, nested_id u32) bool {
+	args := flat.source_type_syntax(parent_id).application_args()
+	mut seen := map[u32]bool{}
 	for arg in args {
-		if tc.sum_constraint_argument_contains(arg, nested, mut seen) {
+		if tc.type_argument_contains(arg, nested_id, mut seen) {
 			return true
 		}
 	}
 	return false
 }
 
-fn (tc &TypeChecker) sum_constraint_argument_contains(text string, nested string, mut seen map[string]bool) bool {
-	if seen[text] {
-		return false
+fn (tc &TypeChecker) type_argument_contains(text_id u32, nested_id u32, mut seen map[u32]bool) bool {
+	if seen[text_id] { return false }
+	seen[text_id] = true
+	typ := unalias_type(tc.parse_type(text_id))
+	if typ.source_type_id() == nested_id { return true }
+	match typ {
+		OptionType, ResultType {
+			return tc.type_argument_contains(typ.base_type.source_type_id(), nested_id, mut seen)
+		}
+		ArrayFixed {
+			return tc.type_argument_contains(typ.elem_type.source_type_id(), nested_id, mut seen)
+		}
+		else {}
 	}
-	seen[text] = true
-	typ := unalias_type(tc.parse_type(text))
-	if typ.name() == nested {
-		return true
-	}
-	_, args, _ := generic_type_application_parts(typ.name())
+	args := flat.source_type_syntax(typ.source_type_id()).application_args()
 	for arg in args {
-		if tc.sum_constraint_argument_contains(arg, nested, mut seen) {
+		if tc.type_argument_contains(arg, nested_id, mut seen) {
 			return true
 		}
 	}
@@ -303,16 +316,16 @@ fn (tc &TypeChecker) sum_constraint_argument_contains(text string, nested string
 // type parameters `names` bound to the types that `args` spell: `Comparable[T]`
 // is `Comparable[Odd]` for `T = Odd`. It is the constraint as written when the
 // bound one cannot be resolved.
-fn (tc &TypeChecker) generic_constraint_with_args(decl flat.Node, text string, names []string, args []string) ?GenericConstraint {
-	if text.contains('[') && names.len == args.len {
-		bound := subst_generic_text(text, args.map(it.trim_space()), names.map(it.trim_space()))
-		if bound != text {
-			if constraint := tc.generic_constraint(decl, bound) {
+fn (tc &TypeChecker) generic_constraint_with_args(decl flat.Node, text_id u32, names []u32, args_ids []u32) ?GenericConstraint {
+	if flat.source_type_shape(text_id).has(.bracketed) && names.len == args_ids.len {
+		bound_id := subst_generic_text(text_id, args_ids.map(trimmed_source_type_id(it)), names.map(trimmed_source_type_id(it)))
+		if bound_id != text_id {
+			if constraint := tc.generic_constraint(decl, bound_id) {
 				return constraint
 			}
 		}
 	}
-	return tc.generic_constraint(decl, text)
+	return tc.generic_constraint(decl, text_id)
 }
 
 // generic_constraint_accepts reports whether `actual` satisfies `constraint`.
@@ -342,48 +355,48 @@ fn (tc &TypeChecker) generic_constraint_accepts(constraint GenericConstraint, ac
 // `args`, given to the type parameters `names` of the generic function `decl`,
 // satisfy their constraints. The call that asks for an instance that does not
 // has an error of its own: the errors of the instance's body would repeat it.
-pub fn (tc &TypeChecker) generic_instance_satisfies_constraints(decl flat.Node, names []string, args []string) bool {
+pub fn (tc &TypeChecker) generic_instance_satisfies_constraints(decl flat.Node, names []u32, args_ids []u32) bool {
 	constraints := tc.generic_constraints_of(decl)
 	if constraints.len == 0 {
 		return true
 	}
 	for i, name in names {
-		if i >= args.len {
+		if i >= args_ids.len {
 			break
 		}
 		constraint := constraints[name] or { continue }
-		if !tc.generic_constraint_accepts(constraint, tc.parse_type(args[i])) {
+		if !tc.generic_constraint_accepts(constraint, *tc.parse_type(args_ids[i])) {
 			return false
 		}
 	}
 	return true
 }
 
-fn (mut tc TypeChecker) record_generic_constraint_error(constraint GenericConstraint, param string, actual Type, id flat.NodeId, pos token.Pos) {
+fn (mut tc TypeChecker) record_generic_constraint_error(constraint GenericConstraint, param u32, actual Type, id flat.NodeId, pos token.Pos) {
 	if constraint.is_interface {
 		tc.record_interface_implementation_error(.call_arg_mismatch, actual, constraint.iface,
 			id, pos)
 		return
 	}
-	reason := if constraint.family_struct.len > 0 && constraint.types.len == 1 {
-		'it is not `${constraint.name}` and does not embed it'
+	reason := if constraint.family_struct != 0 && constraint.types.len == 1 {
+		'it is not `${constraint.name_text()}` and does not embed it'
 	} else {
-		'it is not in its constraint `${constraint.name}`'
+		'it is not in its constraint `${constraint.name_text()}`'
 	}
-	tc.record_error_at(.call_arg_mismatch, 'cannot use `${actual.name().all_after_last('.')}` as `${param}`: ${reason}',
+	tc.record_error_at(.call_arg_mismatch, 'cannot use `${actual.name().all_after_last('.')}` as `${flat.source_type_name(param)}`: ${reason}',
 		id, pos)
 }
 
 // generic_constraints_of maps each type parameter of the function `decl` that
 // names a constraint to it: its own type parameters, and those of a generic
 // receiver, `fn (b Box[T])`, which the struct `Box[T Named]` constrains.
-fn (tc &TypeChecker) generic_constraints_of(decl flat.Node) map[string]GenericConstraint {
-	mut interfaces := map[string]GenericConstraint{}
-	names := decl.generic_params()
-	constraints := decl.generic_constraints()
+fn (tc &TypeChecker) generic_constraints_of(decl flat.Node) map[u32]GenericConstraint {
+	mut interfaces := map[u32]GenericConstraint{}
+	names := generic_param_ids(decl.generic_params())
+	constraints := decl.generic_constraint_ids()
 	if constraints.len == names.len {
 		for i, name in names {
-			if constraints[i].len == 0 {
+			if constraints[i] == 0 {
 				continue
 			}
 			if constraint := tc.generic_constraint(decl, constraints[i]) {
@@ -398,23 +411,25 @@ fn (tc &TypeChecker) generic_constraints_of(decl flat.Node) map[string]GenericCo
 	if receiver.kind != .param {
 		return interfaces
 	}
-	receiver_type := receiver.typ.trim_left('&').all_after('mut ').trim_space()
-	if !receiver_type.contains('[') || !receiver_type.ends_with(']') {
+	receiver_id := flat.source_type_syntax(receiver.typ).constraint_receiver_base()
+	receiver_syntax := flat.source_type_syntax(receiver_id)
+	if !flat.source_type_shape(receiver_id).has(.bracketed) || !receiver_syntax.closing_bracket() {
 		return interfaces
 	}
-	struct_decl := tc.generic_type_decl(receiver_type.all_before('[')) or { return interfaces }
-	struct_constraints := struct_decl.generic_constraints()
+	struct_decl := tc.generic_type_decl(receiver_syntax.generic_base()) or { return interfaces }
+	struct_constraints := struct_decl.generic_constraint_ids()
 	struct_names := struct_decl.generic_params()
-	receiver_names := split_params(receiver_type.all_after('[').all_before_last(']'))
+	receiver_names := receiver_syntax.receiver_raw_app_args()
 	if struct_constraints.len != struct_names.len || receiver_names.len != struct_names.len {
 		return interfaces
 	}
-	for i, name in receiver_names {
-		if struct_constraints[i].len == 0 || name.trim_space() in interfaces {
+	for i, name_id in receiver_names {
+		name := trimmed_source_type_id(name_id)
+		if struct_constraints[i] == 0 || name in interfaces {
 			continue
 		}
 		if constraint := tc.generic_constraint(struct_decl, struct_constraints[i]) {
-			interfaces[name.trim_space()] = constraint
+			interfaces[name] = constraint
 		}
 	}
 	return interfaces
@@ -422,8 +437,20 @@ fn (tc &TypeChecker) generic_constraints_of(decl flat.Node) map[string]GenericCo
 
 // generic_type_decl is the declaration of the generic type `name`: a struct,
 // an interface, or a sum type or an alias with type parameters.
-fn (tc &TypeChecker) generic_type_decl(name string) ?flat.Node {
-	for candidate in [tc.qualify_decl_name(name), name, name.trim_string_left('main.')] {
+fn (tc &TypeChecker) generic_type_decl(name_id u32) ?flat.Node {
+	qualified_id := if flat.source_type_shape(name_id).has(.dotted) {
+		tc.resolve_imported_type_text(name_id)
+	} else if tc.cur_module.len == 0 || tc.cur_module in ['main', 'builtin'] {
+		name_id
+	} else {
+		flat.source_type_composition_two(.qualified, flat.source_type_id(tc.cur_module), name_id)
+	}
+	main_base := if flat.source_type_query(name_id).has(.main_prefix) {
+		flat.source_type_syntax(name_id).main_base()
+	} else {
+		name_id
+	}
+	for candidate in [qualified_id, name_id, main_base] {
 		if idx := tc.first_type_declaration_ids[candidate] {
 			node := tc.a.nodes[idx]
 			if node.kind in [.struct_decl, .interface_decl, .type_decl] {
@@ -439,22 +466,23 @@ fn (tc &TypeChecker) generic_type_decl(name string) ?flat.Node {
 // `mod.Named` or `Comparable[T]`, whose type is the one to find.
 fn (mut tc TypeChecker) check_generic_constraint_decls(node_id flat.NodeId, node flat.Node) {
 	names := node.generic_params()
-	constraints := node.generic_constraints()
+	constraints := node.generic_constraint_ids()
 	if constraints.len != names.len {
 		return
 	}
 	file := tc.a.source_files[int(node.pos.id)] or { return }
 	decl_module := tc.file_modules[file.name] or { tc.cur_module }
-	for i, text in constraints {
-		if text.len == 0 {
+	for i, text_id in constraints {
+		if text_id == 0 {
 			continue
 		}
+		text := flat.source_type_name(text_id)
 		pos := tc.generic_constraint_pos(node, names[i], text)
-		if !tc.type_name_known_in_scope(text.all_before('['), file.name, decl_module) {
+		if !tc.type_name_known_in_scope_id(flat.source_type_syntax(text_id).generic_base(), file.name, decl_module) {
 			tc.record_error_at(.unknown_type, 'unknown type `${text}`', node_id, pos)
 			continue
 		}
-		if constraint := tc.generic_constraint(node, text) {
+		if constraint := tc.generic_constraint(node, text_id) {
 			if constraint.expanding_sum {
 				tc.record_error_at(.unknown_type, 'constraint `${text}` cannot expand a recursive sum type',
 					node_id, pos)
@@ -462,8 +490,8 @@ fn (mut tc TypeChecker) check_generic_constraint_decls(node_id flat.NodeId, node
 			}
 		}
 		// `[U Tree[int]]` writes `Tree[int]`, which is checked as written anywhere.
-		if text.contains('[') && pos.end - pos.offset == text.len {
-			tc.check_written_type_constraints(node_id, text, pos.offset, tc.type_param_scope(node))
+		if flat.source_type_shape(text_id).has(.bracketed) && pos.end - pos.offset == text.len {
+			tc.check_written_type_constraints(node_id, text_id, pos.offset, tc.type_param_scope(node))
 		}
 	}
 }
@@ -503,23 +531,26 @@ fn (tc &TypeChecker) generic_constraint_pos(decl flat.Node, name string, text st
 // an interface parameter.
 fn (mut tc TypeChecker) check_generic_call_constraints(call_id flat.NodeId, call flat.Node, info CallInfo) {
 	instantiation := tc.generic_compile_error_instantiation(call, info) or { return }
+	for k, arg_id in instantiation.concrete_args.ids {
+		tc.check_attribute_type_argument(call_id, tc.explicit_type_arg_pos(call, k) or { call.pos }, arg_id)
+	}
 	decl := tc.a.node(instantiation.decl_id)
-	names := decl.generic_params()
-	constraints := decl.generic_constraints()
+	names := generic_param_ids(decl.generic_params())
+	constraints := decl.generic_constraint_ids()
 	if constraints.len != names.len {
 		return
 	}
 	for i, name in names {
-		if constraints[i].len == 0 {
+		if constraints[i] == 0 {
 			continue
 		}
 		k := instantiation.generic_params.index(name)
-		if k < 0 || k >= instantiation.concrete_args.len {
+		if k < 0 || k >= instantiation.concrete_args.ids.len {
 			continue
 		}
 		constraint := tc.generic_constraint_with_args(decl, constraints[i], instantiation.generic_params,
-			instantiation.concrete_args) or { continue }
-		actual := tc.parse_type(instantiation.concrete_args[k])
+			instantiation.concrete_args.ids) or { continue }
+		actual := tc.parse_type(instantiation.concrete_args.ids[k])
 		if tc.generic_constraint_accepts(constraint, actual) {
 			continue
 		}
@@ -531,7 +562,7 @@ fn (mut tc TypeChecker) check_generic_call_constraints(call_id flat.NodeId, call
 // generic_param_binding_site is where a call decides the type parameter `name`
 // of `decl`: its type argument, `f[int](...)`, or the first argument passed to
 // a parameter of that type; the call itself otherwise.
-fn (tc &TypeChecker) generic_param_binding_site(call_id flat.NodeId, call flat.Node, info CallInfo, decl flat.Node, name string, k int) (flat.NodeId, token.Pos) {
+fn (tc &TypeChecker) generic_param_binding_site(call_id flat.NodeId, call flat.Node, info CallInfo, decl flat.Node, name u32, k int) (flat.NodeId, token.Pos) {
 	callee := tc.a.child_node(&call, 0)
 	if callee.kind == .index && k + 1 < callee.children_count {
 		// Reported on the call: a type argument has no position of its own.
@@ -552,7 +583,7 @@ fn (tc &TypeChecker) generic_param_binding_site(call_id flat.NodeId, call flat.N
 			break
 		}
 		arg_id := tc.call_arg_value(tc.a.child(&call, arg_index))
-		if param.typ.trim_left('&').all_after('mut ').trim_space() == name {
+		if flat.source_type_syntax(param.typ).constraint_receiver_base() == name {
 			return arg_id, tc.call_argument_diagnostic_pos(arg_id)
 		}
 		arg_index++
@@ -603,34 +634,50 @@ fn (tc &TypeChecker) explicit_type_arg_pos(call flat.Node, k int) ?token.Pos {
 	return none
 }
 
+// check_attribute_type_argument rejects metadata schemas in generic instantiations.
+fn (mut tc TypeChecker) check_attribute_type_argument(id flat.NodeId, pos token.Pos, arg_id u32) {
+	clean := unalias_type(unwrap_pointer(tc.parse_type(arg_id)))
+	if clean is Struct {
+		if tc.type_has_declaration_attribute(Type(clean as Struct), 'attribute') {
+			arg_name := flat.source_type_name(trimmed_source_type_id(arg_id))
+			tc.record_error_at(.assignment_mismatch, 'attribute `${arg_name}` cannot be used as a type argument', id, pos)
+		}
+	}
+}
+
 // check_generic_type_constraints reports a type argument of a generic type,
 // `Box[int]` or `Shelf[int]`, that does not satisfy the constraint of its type
 // parameter: written in a struct literal, inferred from one, or written in a
 // declaration. `pos` is where the type is written.
-fn (mut tc TypeChecker) check_generic_type_constraints(id flat.NodeId, pos token.Pos, base string, args []string, scope TypeParamScope) {
-	decl := tc.generic_type_decl(base) or { return }
-	params := decl.generic_params()
-	constraints := decl.generic_constraints()
-	if constraints.len != params.len || args.len != params.len {
+fn (mut tc TypeChecker) check_generic_type_constraints(id flat.NodeId, pos token.Pos, base_id u32, args_ids []u32, scope TypeParamScope) {
+	for arg_id in args_ids {
+		tc.check_attribute_type_argument(id, pos, arg_id)
+	}
+	decl := tc.generic_type_decl(base_id) or { return }
+	params := generic_param_ids(decl.generic_params())
+	constraints := decl.generic_constraint_ids()
+	if constraints.len != params.len || args_ids.len != params.len {
 		return
 	}
-	for i, text in constraints {
-		if text.len == 0 {
+	for i, text_id in constraints {
+		if text_id == 0 {
 			continue
 		}
-		constraint := tc.generic_constraint(decl, text) or { continue }
-		arg := args[i].trim_space()
-		if arg in scope.names {
+		constraint := tc.generic_constraint(decl, text_id) or { continue }
+		arg_id := trimmed_source_type_id(args_ids[i])
+		if arg_id in scope.names {
 			// `Box[T]` inside a declaration of `T`: its constraint has to do.
-			display := subst_generic_text(text, args.map(it.trim_space()), params.map(it.trim_space()))
-			if reason := tc.constraint_unmet_reason(scope.constraints, arg, constraint, display) {
-				application := '${base.all_after_last('.')}[${args.map(it.trim_space()).join(', ')}]'
+			display_id := subst_generic_text(text_id, args_ids.map(trimmed_source_type_id(it)), params.map(trimmed_source_type_id(it)))
+			if reason := tc.constraint_unmet_reason(scope.constraints, arg_id, constraint, display_id) {
+				arg := flat.source_type_name(arg_id)
+				display := flat.source_type_name(display_id)
+				application := '${flat.source_type_name(base_id).all_after_last('.')}[${args_ids.map(flat.source_type_name(it).trim_space()).join(', ')}]'
 				tc.record_error_at(.call_arg_mismatch, '`${application}` needs `${arg}` to ${constraint_need(constraint, display)}: ${reason}', id, pos)
 			}
 			continue
 		}
-		bound := tc.generic_constraint_with_args(decl, text, params, args) or { constraint }
-		actual := tc.parse_type(args[i])
+		bound := tc.generic_constraint_with_args(decl, text_id, params, args_ids) or { constraint }
+		actual := tc.parse_type(args_ids[i])
 		if tc.generic_constraint_accepts(bound, actual) {
 			continue
 		}
@@ -644,10 +691,13 @@ fn (mut tc TypeChecker) check_generic_type_constraints(id flat.NodeId, pos token
 // `Box[int](x)`, `fn (b Box[int]) {}`, as it is checked where the declared
 // types and the struct literals are. An error one of those checks reported
 // already, at the same place, is not repeated.
-fn (mut tc TypeChecker) check_written_generic_types(top_id flat.NodeId) {
+// It returns true when it walked the whole declaration and no node of it has a
+// nested option or result type (see check_written_nested_option_types).
+fn (mut tc TypeChecker) check_written_generic_types(top_id flat.NodeId, mut stack []WrittenTypeItem) bool {
 	if !tc.should_diagnose(top_id) || !tc.program_declares_constraints() {
-		return
+		return false
 	}
+	mut has_nested_option_type := false
 	top := tc.a.node(top_id)
 	scope := tc.type_param_scope(*top)
 	// The struct literals of a generic body are checked here: the body is not
@@ -655,7 +705,8 @@ fn (mut tc TypeChecker) check_written_generic_types(top_id flat.NodeId) {
 	generic_body := top.kind == .fn_decl && scope.names.len > 0
 	// A node the compiler wrote, as the argument of `isreftype(Box[int])`, has
 	// no place of its own: its type is found in the nearest node that has one.
-	mut stack := [WrittenTypeItem{top_id, top_id}]
+	stack.clear()
+	stack << WrittenTypeItem{top_id, top_id}
 	for stack.len > 0 {
 		item := stack.pop()
 		if !tc.valid_node_id(item.id) {
@@ -663,22 +714,25 @@ fn (mut tc TypeChecker) check_written_generic_types(top_id flat.NodeId) {
 		}
 		node := tc.a.node(item.id)
 		anchor := if node.pos.end > 0 { item.id } else { item.anchor }
-		mut texts := written_type_texts(*node)
-		if generic_body && node.kind == .struct_init && !node.value.starts_with('chan ') {
-			texts << node.value
+		if !has_nested_option_type && has_written_nested_option_result_type(node) {
+			has_nested_option_type = true
 		}
-		for text in texts {
-			if text.contains('[') {
-				tc.check_written_type_constraints(anchor, text, tc.written_type_start(*node,
-					anchor, text), scope)
+		mut type_ids := written_type_ids(*node)
+		if generic_body && node.kind == .struct_init && !flat.source_type_shape(node.source_value_id()).has(.channel_type) {
+			type_ids << node.source_value_id()
+		}
+		for type_id in type_ids {
+			if flat.source_type_shape(type_id).has(.bracketed) {
+				tc.check_written_type_constraints(anchor, type_id, tc.written_type_start(*node,
+					anchor, type_id), scope)
 			}
 		}
 		if node.kind == .call && tc.call_has_explicit_generic_type_args(*node) {
 			// `make[Box[int]]()`: the types in the brackets of what it calls.
 			callee_id := tc.a.child(node, 0)
-			for text in tc.generic_call_type_arg_names(tc.a.node(callee_id)) {
-				if text.contains('[') {
-					tc.check_written_type_constraints(callee_id, text, none, scope)
+			for text_source_id in tc.generic_call_type_arg_names(tc.a.node(callee_id)) {
+				if flat.source_type_shape(text_source_id).has(.bracketed) {
+					tc.check_written_type_constraints(callee_id, text_source_id, none, scope)
 				}
 			}
 		}
@@ -686,6 +740,7 @@ fn (mut tc TypeChecker) check_written_generic_types(top_id flat.NodeId) {
 			stack << WrittenTypeItem{tc.a.child(node, i), anchor}
 		}
 	}
+	return !has_nested_option_type
 }
 
 struct WrittenTypeItem {
@@ -693,91 +748,88 @@ struct WrittenTypeItem {
 	anchor flat.NodeId // the nearest node with a place in the source
 }
 
-// written_type_texts are the types that `node` writes: in `typ` for the kinds
-// that keep a type there, in `value` for the array, map and channel literals,
-// the casts, the tests and `sizeof` or `typeof` of a type.
-fn written_type_texts(node flat.Node) []string {
-	mut texts := []string{}
-	if node.typ.len > 0 && node.kind in [.param, .fn_decl, .interface_field, .field_decl, .type_decl,
+// written_type_ids are the types that node writes: in typ for declarations,
+// or in its source operand for type expressions and channel literals.
+fn written_type_ids(node flat.Node) []u32 {
+	mut type_ids := []u32{}
+	if node.typ != 0 && node.kind in [.param, .fn_decl, .interface_field, .field_decl, .type_decl,
 		.global_decl, .const_field, .fn_literal, .array_init, .decl_assign] {
-		texts << node.typ
+		type_ids << node.typ
 	}
-	// The variants of a sum type, `type Sum = Box[int] | string`.
-	if node.kind == .ident && node.value.contains('[') && node.pos.end > 0 {
-		texts << node.value
-	}
-	// An interface that an interface embeds, `Shelf[T]`, written as its name.
-	if node.kind == .interface_field && node.op != .dot && node.typ.len == 0
-		&& node.value.contains('[') {
-		texts << node.value
-	}
-	// A struct literal, `Box[int]{}`, is checked where it is checked; a channel,
-	// `chan Box[int]{}`, is one only by its syntax.
-	if node.value.len > 0 && (node.kind in [.map_init, .cast_expr, .is_expr, .as_expr, .array_init]
+	// Only type-bearing operands need an interned value spelling. Most AST nodes
+	// have ordinary values that none of the following branches can use.
+	uses_value_type := (node.kind == .ident && node.pos.end > 0)
+		|| (node.kind == .interface_field && node.op != .dot && node.typ == 0
+			&& node.value.len > 0)
+		|| node.kind in [.map_init, .cast_expr, .is_expr, .as_expr, .array_init, .struct_init]
 		|| (node.kind in [.sizeof_expr, .typeof_expr] && node.children_count == 0)
-		|| (node.kind == .struct_init && node.value.starts_with('chan '))) {
-		texts << node.value
+	if !uses_value_type { return type_ids }
+	// Uninterned names are source input. Ordinary identifiers cannot contain a
+	// written generic application, so retain them outside the type interner.
+	if node.value.len > 0 && node.kind in [.ident, .interface_field]
+		&& !node.value.contains('[') {
+		return type_ids
 	}
-	return texts
+	value_id := node.source_value_id()
+	// The variants of a sum type, `type Sum = Box[int] | string`.
+	if node.kind == .ident && flat.source_type_shape(value_id).has(.bracketed) && node.pos.end > 0 {
+		type_ids << value_id
+	}
+	// An interface that an interface embeds writes its type as its name.
+	if node.kind == .interface_field && node.op != .dot && node.typ == 0
+		&& node.value.len > 0 && flat.source_type_shape(value_id).has(.bracketed) {
+		type_ids << value_id
+	}
+	// Struct literals are checked elsewhere; channels have their own syntax.
+	if (node.kind in [.map_init, .cast_expr, .is_expr, .as_expr, .array_init]
+		|| (node.kind in [.sizeof_expr, .typeof_expr] && node.children_count == 0)
+		|| (node.kind == .struct_init && flat.source_type_shape(value_id).has(.channel_type))) && value_id != 0 {
+		type_ids << value_id
+	}
+	return type_ids
 }
 
 // check_written_type_constraints checks every generic application that the type
 // `text`, written at `id`, holds, at any depth: `map[string][]Box[Box[User]]`
 // checks both `Box`es. `map[K]V` and a fixed array's size are no applications.
 // `start` is where `text` starts in the source, when it is known.
-fn (mut tc TypeChecker) check_written_type_constraints(id flat.NodeId, text string, start ?int, scope TypeParamScope) {
-	mut i := 0
-	for i < text.len {
-		c := text[i]
-		if !(c.is_letter() || c == `_`) || (i > 0 && (text[i - 1].is_alnum()
-			|| text[i - 1] in [`_`, `.`])) {
-			i++
-			continue
-		}
-		mut end := i
-		for end < text.len && (text[end].is_alnum() || text[end] in [`_`, `.`]) {
-			end++
-		}
-		base := text[i..end]
-		if end >= text.len || text[end] != `[` || base == 'map' {
-			i = end
-			continue
-		}
-		close := find_matching_bracket(text, end)
-		if close >= text.len {
-			return
-		}
-		application := text[i..close + 1]
-		args := split_params(text[end + 1..close])
+fn (mut tc TypeChecker) check_written_type_constraints(id flat.NodeId, text_id u32, start ?int, scope TypeParamScope) {
+	syntax := flat.source_type_syntax(text_id)
+	for k, application_id in syntax.written_applications() {
+		application_syntax := flat.source_type_syntax(application_id)
+		offset := int(syntax.written_application_offsets()[k])
+		end := offset + application_syntax.byte_len()
 		pos := if text_start := start {
 			node := tc.a.node(id)
-			token.new_span(node.pos.id, text_start + i, text_start + close + 1)
+			token.new_span(node.pos.id, text_start + offset, text_start + end)
 		} else {
 			// Where a declaration writes its type, `keyed map[Box[int]]string`: at
 			// `Box`, not at `map`.
-			whole := tc.type_diagnostic_pos(id, text)
-			if whole.end - whole.offset == text.len {
-				token.new_span(whole.id, whole.offset + i, whole.offset + close + 1)
+			whole := tc.type_diagnostic_pos_id(id, text_id)
+			if whole.end - whole.offset == syntax.byte_len() {
+				token.new_span(whole.id, whole.offset + offset, whole.offset + end)
 			} else {
-				tc.type_diagnostic_pos(id, application)
+				tc.type_diagnostic_pos_id(id, application_id)
 			}
 		}
 		errors_start := tc.errors.len
-		tc.check_generic_type_constraints(id, pos, base, args, scope)
+		tc.check_generic_type_constraints(id, pos, application_syntax.generic_base(),
+			application_syntax.checker_raw_bracket_components(), scope)
 		tc.drop_repeated_errors(errors_start)
-		i = end
 	}
 }
 
-// written_type_start is where the type `text` of `node` starts in the source,
-// found from what surrounds it: the type of a cast comes right before its
-// value, `Box[int](x)`, the type of an `is` or an `as` right after the value
-// it tests, and the return type of a function literal after its parameters.
-// none leaves the place to type_diagnostic_pos, as for a declaration.
-fn (tc &TypeChecker) written_type_start(node flat.Node, anchor flat.NodeId, text string) ?int {
+// written_type_start is where the type spelled `type_id` of `node` starts in
+// the source, found from what surrounds it: the type of a cast comes right
+// before its value, `Box[int](x)`, the type of an `is` or an `as` right after
+// the value it tests, and the return type of a function literal after its
+// parameters. none leaves the place to type_diagnostic_pos, as for a declaration.
+fn (tc &TypeChecker) written_type_start(node flat.Node, anchor flat.NodeId, type_id u32) ?int {
 	if node.kind !in [.cast_expr, .is_expr, .as_expr, .fn_literal] || node.children_count == 0 {
 		return none
 	}
+	// The spelling is searched for in the source text.
+	text := flat.source_type_name(type_id)
 	source := tc.vls_source(int(tc.a.node(anchor).pos.id))
 	child := tc.a.child_node(&node, 0)
 	match node.kind {
@@ -853,20 +905,24 @@ fn (mut tc TypeChecker) drop_repeated_errors(start int) {
 fn (mut tc TypeChecker) check_generic_fn_value_constraints(id flat.NodeId, node flat.Node) {
 	name := tc.generic_call_base_name(tc.a.child_node(&node, 0)) or { return }
 	type_args := tc.generic_call_type_arg_names(node)
+	for k, arg_id in type_args {
+		tc.check_attribute_type_argument(id, tc.explicit_type_arg_pos(node, k) or { node.pos },
+			tc.explicit_generic_concrete_arg_text(arg_id))
+	}
 	decl_module := tc.fn_type_modules[name] or { tc.cur_module }
 	found := tc.visible_mutation_fn_decl(name, decl_module) or { return }
 	decl := tc.a.node(flat.NodeId(found.idx))
-	params := decl.generic_params()
-	constraints := decl.generic_constraints()
+	params := generic_param_ids(decl.generic_params())
+	constraints := decl.generic_constraint_ids()
 	if constraints.len != params.len || type_args.len != params.len {
 		return
 	}
-	for i, text in constraints {
-		if text.len == 0 {
+	for i, text_id in constraints {
+		if text_id == 0 {
 			continue
 		}
 		concrete := type_args.map(tc.explicit_generic_concrete_arg_text(it))
-		constraint := tc.generic_constraint_with_args(decl, text, params, concrete) or { continue }
+		constraint := tc.generic_constraint_with_args(decl, text_id, params, concrete) or { continue }
 		actual := tc.parse_type(concrete[i])
 		if tc.generic_constraint_accepts(constraint, actual) {
 			continue
@@ -878,8 +934,8 @@ fn (mut tc TypeChecker) check_generic_fn_value_constraints(id flat.NodeId, node 
 
 struct ConstraintWalkItem {
 	id          flat.NodeId
-	narrowed    []string                     // names whose type an `is` or a `match` decided here
-	constraints map[string]GenericConstraint // what each type parameter is here: `$if T is f64` narrows it
+	narrowed    []string                  // names whose type an `is` or a `match` decided here
+	constraints map[u32]GenericConstraint // what each type parameter is here: `$if T is f64` narrows it
 	// The names that an array method gives its argument here, `it`, or `a` and
 	// `b` of a sort, and the type of the elements they stand for.
 	dsl_names []string
@@ -930,7 +986,7 @@ fn (mut tc TypeChecker) check_generic_fn_constraint_members(fn_node flat.Node) {
 		// The names an array method gives its argument stand for its elements
 		// again here: a method of the same kind inside gave them others.
 		for name in item.dsl_names {
-			tc.cur_scope.insert(name, item.dsl_elem)
+			tc.cur_scope.insert_id(flat.source_type_id(name), name, item.dsl_elem)
 		}
 		// The names that the arguments of an array method called here get, and
 		// the types of the parameters of the lambdas among the arguments.
@@ -964,7 +1020,7 @@ fn (mut tc TypeChecker) check_generic_fn_constraint_members(fn_node flat.Node) {
 				for i in 0 .. node.children_count {
 					param := tc.a.child_node(node, i)
 					if param.kind == .param && param.value.len > 0 {
-						tc.cur_scope.insert(param.value, tc.constraint_walk_named_type(param.typ))
+						tc.cur_scope.insert_id(param.name_id(), param.value, tc.constraint_walk_named_type(param.typ))
 					}
 				}
 			}
@@ -1013,9 +1069,9 @@ fn (mut tc TypeChecker) check_generic_fn_constraint_members(fn_node flat.Node) {
 							arg_dsl_names = if is_sort { ['a', 'b'] } else { ['it'] }
 							arg_dsl_elem = receiver.elem_type
 							elems := if is_sort {
-								[receiver.elem_type, receiver.elem_type]
+								[*receiver.elem_type, *receiver.elem_type]
 							} else {
-								[receiver.elem_type]
+								[*receiver.elem_type]
 							}
 							for i in 1 .. node.children_count {
 								arg_lambda_types[i] = elems
@@ -1088,21 +1144,21 @@ fn (mut tc TypeChecker) constraint_walk_lambda_arg_types(id flat.NodeId, node fl
 		return result
 	}
 	binding := tc.constraint_walk_call_bindings(id, node) or { return result }
-	param_texts := tc.fn_param_type_texts[binding.info.name] or { return result }
-	first := if binding.info.has_receiver && param_texts.len > 0 { 1 } else { 0 }
+	param_type_ids := tc.fn_param_type_texts.type_ids(binding.info.name) or { return result }
+	first := if binding.info.has_receiver && param_type_ids.len > 0 { 1 } else { 0 }
 	mut args := []Type{cap: binding.names.len}
 	for name in binding.names {
 		args << binding.types[name] or { unknown_type('unbound type parameter') }
 	}
 	for i in lambdas {
 		param_idx := i - 1 - binding.info.arg_offset + first
-		if param_idx < first || param_idx >= param_texts.len {
+		if param_idx < first || param_idx >= param_type_ids.len {
 			continue
 		}
-		expected := unalias_type(tc.substitute_generic_type_values(tc.parse_type(param_texts[param_idx]),
+		expected := unalias_type(tc.substitute_generic_type_values(*tc.parse_type(param_type_ids[param_idx]),
 			args, binding.names))
 		if expected is FnType {
-			result[i] = expected.params
+			result[i] = expected.params.map(*it.typ)
 		}
 	}
 	return result
@@ -1212,9 +1268,9 @@ fn (mut tc TypeChecker) constraint_walk_value_type(id flat.NodeId) Type {
 			if node.children_count > 0 {
 				held := unalias_type(tc.constraint_walk_value_type(tc.a.child(node, 0)))
 				return match held {
-					OptionType { held.base_type }
-					ResultType { held.base_type }
-					else { held }
+					OptionType { *held.base_type }
+					ResultType { *held.base_type }
+					else { *held }
 				}
 			}
 		}
@@ -1259,19 +1315,17 @@ fn (mut tc TypeChecker) constraint_walk_interface_method_type(node flat.Node) ?T
 	if receiver !is Interface {
 		return none
 	}
-	base, args, is_generic := generic_type_application_parts(receiver.name())
-	if !is_generic {
-		return none
-	}
-	decl := tc.generic_type_decl(base) or { return none }
-	params := decl.generic_params().map(it.trim_space())
-	if decl.kind != .interface_decl || params.len != args.len {
+	syntax := flat.source_type_syntax(receiver.source_type_id())
+	if !syntax.application_valid() { return none }
+	decl := tc.generic_type_decl(syntax.application_base()) or { return none }
+	params := generic_param_ids(decl.generic_params()).map(trimmed_source_type_id(it))
+	if decl.kind != .interface_decl || params.len != syntax.application_args().len {
 		return none
 	}
 	for i in 0 .. decl.children_count {
 		member := tc.a.child_node(&decl, i)
 		if member.kind == .interface_field && member.op == .dot && member.value == callee.value {
-			return tc.constraint_walk_named_type(subst_generic_text(member.typ, args.map(it.trim_space()),
+			return tc.constraint_walk_named_type(subst_generic_text(member.typ, syntax.application_args().map(trimmed_source_type_id(it)),
 				params))
 		}
 	}
@@ -1282,8 +1336,8 @@ fn (mut tc TypeChecker) constraint_walk_interface_method_type(node flat.Node) ?T
 // declaration to.
 struct CallBinding {
 	info  CallInfo
-	names []string // the type parameters of the function, then those of its receiver
-	types map[string]Type
+	names []u32 // the type parameters of the function, then those of its receiver
+	types map[u32]Type
 }
 
 // constraint_walk_call_bindings binds the type parameters of the declaration of
@@ -1295,17 +1349,17 @@ fn (mut tc TypeChecker) constraint_walk_call_bindings(id flat.NodeId, node flat.
 		return none
 	}
 	info := tc.constraint_walk_call_info(id, node) or { return none }
-	fn_params := tc.fn_generic_params[info.name] or { []string{} }
-	param_texts := tc.fn_param_type_texts[info.name] or { []string{} }
+	fn_params := tc.fn_generic_params[info.name] or { []u32{} }
+	param_texts := tc.fn_param_type_texts.type_ids(info.name) or { []u32{} }
 	mut names := fn_params.clone()
 	callee := tc.a.child_node(&node, 0)
 	mut receiver_id := flat.NodeId(-1)
 	if info.has_receiver {
-		_, receiver_params, receiver_is_generic := generic_type_application_parts(info.name.all_before_last('.'))
-		if receiver_is_generic {
-			for param in receiver_params {
-				if param !in names {
-					names << param
+		receiver_syntax := flat.source_type_syntax(flat.source_type_id(info.name.all_before_last('.')))
+		if receiver_syntax.application_valid() {
+			for param_id in receiver_syntax.application_args() {
+				if param_id !in names {
+					names << param_id
 				}
 			}
 		}
@@ -1320,11 +1374,11 @@ fn (mut tc TypeChecker) constraint_walk_call_bindings(id flat.NodeId, node flat.
 	if names.len == 0 {
 		return none
 	}
-	mut inferred := map[string]Type{}
+	mut inferred := map[u32]Type{}
 	if tc.call_has_explicit_generic_type_args(node) {
-		for k, name in tc.generic_call_type_arg_names(*callee) {
+		for k, name_source_id in tc.generic_call_type_arg_names(*callee) {
 			if k < fn_params.len {
-				inferred[fn_params[k]] = tc.constraint_walk_named_type(name)
+				inferred[fn_params[k]] = tc.constraint_walk_named_type(name_source_id)
 			}
 		}
 	}
@@ -1373,55 +1427,56 @@ fn (mut tc TypeChecker) constraint_walk_call_info(id flat.NodeId, node flat.Node
 // type of a parameter of a generic declaration, spells, from `actual`, the type
 // of what a call passes there. A generic struct binds its type arguments,
 // `Box[T]` against `Box[U]`; infer_generic_type_value_from_type does the rest.
-fn (mut tc TypeChecker) constraint_walk_infer(param_text string, actual Type, names []string, mut inferred map[string]Type) {
-	clean := trimmed_space(param_text)
-	if clean.starts_with('&') {
-		tc.constraint_walk_infer(clean[1..], unwrap_pointer(actual), names, mut inferred)
+fn (mut tc TypeChecker) constraint_walk_infer(param_id u32, actual Type, names []u32, mut inferred map[u32]Type) {
+	clean_id := trimmed_source_type_id(param_id)
+	shape := flat.source_type_shape(clean_id)
+	syntax := flat.source_type_syntax(clean_id)
+	if shape.has(.pointer) {
+		tc.constraint_walk_infer(syntax.raw_base(), unwrap_pointer(actual), names, mut inferred)
 		return
 	}
-	if clean.starts_with('mut ') {
-		tc.constraint_walk_infer(clean[4..], actual, names, mut inferred)
+	if shape.has(.mutable_type) {
+		tc.constraint_walk_infer(syntax.raw_base(), actual, names, mut inferred)
 		return
 	}
-	if clean.starts_with('[]') {
+	if shape.has(.array_type) {
 		if array := array_type_from_receiver(actual) {
-			tc.constraint_walk_infer(clean[2..], array.elem_type, names, mut inferred)
+			tc.constraint_walk_infer(syntax.raw_base(), array.elem_type, names, mut inferred)
 		}
 		return
 	}
-	if clean.starts_with('?') || clean.starts_with('!') {
+	if shape.has(.optional) {
 		held := unalias_type(actual)
 		base := match held {
 			OptionType { held.base_type }
 			ResultType { held.base_type }
 			else { held }
 		}
-		tc.constraint_walk_infer(clean[1..], base, names, mut inferred)
+		tc.constraint_walk_infer(syntax.raw_base(), base, names, mut inferred)
 		return
 	}
-	if generic_type_application(clean) {
-		param_base, param_args, _ := generic_type_application_parts(clean)
-		actual_base, actual_args, actual_is_generic := generic_type_application_parts(tc.generic_infer_type_text(unwrap_pointer(actual)))
-		if actual_is_generic && param_args.len == actual_args.len
-			&& tc.generic_type_base_matches(tc.generic_param_type_text(param_base), actual_base) {
-			for i in 0 .. param_args.len {
-				tc.constraint_walk_infer(param_args[i], tc.constraint_walk_named_type(actual_args[i]),
+	if syntax.application_valid() {
+		actual_syntax := flat.source_type_syntax(tc.generic_infer_type_text(unwrap_pointer(actual)))
+		if actual_syntax.application_valid() && syntax.application_args().len == actual_syntax.application_args().len
+			&& tc.generic_type_base_matches(tc.generic_param_type_text(syntax.application_base()), actual_syntax.application_base()) {
+			for i, arg in syntax.application_args() {
+				tc.constraint_walk_infer(arg, tc.constraint_walk_named_type(actual_syntax.application_args()[i]),
 					names, mut inferred)
 			}
 			return
 		}
 	}
-	tc.infer_generic_type_value_from_type(clean, actual, names, mut inferred)
+	tc.infer_generic_type_value_from_type(clean_id, actual, names, mut inferred)
 }
 
 // infer_type_params_from_constraints binds in `inferred` each type parameter
-// of the generic function `decl` that no argument of a call decides, from the
+// of the generic function `decl` to a source-spelling ID when no call argument decides it, from the
 // constraint of a bound one that names it: `T` of `[C Container[T], T Named]`
 // is what `Container[T]` makes of the type of `C`, `User` for `Box[User]`,
 // whose `get()` returns a `User`.
-pub fn (mut tc TypeChecker) infer_type_params_from_constraints(decl flat.Node, mut inferred map[string]string) {
-	names := decl.generic_params().map(it.trim_space())
-	texts := decl.generic_constraints()
+pub fn (mut tc TypeChecker) infer_type_params_from_constraints(decl flat.Node, mut inferred map[u32]u32) {
+	names := generic_param_ids(decl.generic_params()).map(trimmed_source_type_id(it))
+	texts := decl.generic_constraint_ids()
 	if texts.len != names.len {
 		return
 	}
@@ -1429,16 +1484,15 @@ pub fn (mut tc TypeChecker) infer_type_params_from_constraints(decl flat.Node, m
 	for _ in 0 .. names.len {
 		mut bound := false
 		for i, name in names {
-			actual_text := inferred[name] or { continue }
-			text := texts[i].trim_space()
-			if text.len == 0 {
+			actual_text_source_id := inferred[name] or { continue }
+
+			text_id := trimmed_source_type_id(texts[i])
+			if text_id == 0 {
 				continue
 			}
-			mut missing := []string{}
+			mut missing := []u32{}
 			for other in names {
-				mut one := map[string]bool{}
-				one[other] = true
-				if other !in inferred && type_text_names_any(text, one) {
+				if other !in inferred && other in flat.source_type_syntax(text_id).words() {
 					missing << other
 				}
 			}
@@ -1446,7 +1500,7 @@ pub fn (mut tc TypeChecker) infer_type_params_from_constraints(decl flat.Node, m
 				continue
 			}
 			before := inferred.len
-			tc.infer_from_constraint(text, tc.parse_type(actual_text), missing, mut inferred)
+			tc.infer_from_constraint(text_id, tc.parse_type(actual_text_source_id), missing, mut inferred)
 			bound = bound || inferred.len > before
 		}
 		if !bound {
@@ -1456,23 +1510,21 @@ pub fn (mut tc TypeChecker) infer_type_params_from_constraints(decl flat.Node, m
 }
 
 // infer_type_params_from_interface binds in `inferred` the type parameters
-// `names` that `param_text`, a generic interface as the type of a parameter,
+// `names` to source-spelling IDs, as named by the generic interface `param_text`,
 // `Shelf[T]`, names and nothing bound yet, from `actual_text`, the type of what
 // a call passes there: the types of its methods and fields against those of
 // the members of the interface, `User` for a `get() User` against `get() T`.
-pub fn (mut tc TypeChecker) infer_type_params_from_interface(param_text string, actual_text string, names []string, mut inferred map[string]string) {
-	mut missing := []string{}
+pub fn (mut tc TypeChecker) infer_type_params_from_interface(param_id u32, actual_id u32, names []u32, mut inferred map[u32]u32) {
+	mut missing := []u32{}
 	for name in names {
-		mut one := map[string]bool{}
-		one[name] = true
-		if name !in inferred && type_text_names_any(param_text, one) {
+		if name !in inferred && name in flat.source_type_syntax(param_id).words() {
 			missing << name
 		}
 	}
-	if missing.len == 0 || !generic_type_application(param_text.trim_space()) {
+	if missing.len == 0 || !flat.source_type_syntax(trimmed_source_type_id(param_id)).application_valid() {
 		return
 	}
-	tc.infer_from_constraint(param_text.trim_space(), tc.parse_type(actual_text), missing, mut
+	tc.infer_from_constraint(trimmed_source_type_id(param_id), tc.parse_type(actual_id), missing, mut
 		inferred)
 }
 
@@ -1481,30 +1533,28 @@ pub fn (mut tc TypeChecker) infer_type_params_from_interface(param_text string, 
 // that it constrains: the type arguments of the same generic type, `Pair[T]`
 // against `Pair[int]`, or the types of the members of a generic interface,
 // `get() T` of `Container[T]` against the `get` of `actual`.
-fn (mut tc TypeChecker) infer_from_constraint(text string, actual Type, missing []string, mut inferred map[string]string) {
-	base, args, is_generic := generic_type_application_parts(text)
-	if !is_generic {
-		return
-	}
+fn (mut tc TypeChecker) infer_from_constraint(text_id u32, actual Type, missing []u32, mut inferred map[u32]u32) {
+	syntax := flat.source_type_syntax(text_id)
+	if !syntax.application_valid() { return }
 	clean := unwrap_pointer(actual)
-	decl := tc.generic_type_decl(base) or { return }
+	decl := tc.generic_type_decl(syntax.application_base()) or { return }
 	if decl.kind != .interface_decl {
-		tc.infer_generic_type_text_from_type(text, clean, missing, mut inferred)
+		tc.infer_generic_type_text_from_type(text_id, clean, missing, mut inferred)
 		return
 	}
-	params := decl.generic_params().map(it.trim_space())
+	params := generic_param_ids(decl.generic_params()).map(trimmed_source_type_id(it))
 	concrete := method_type_name(clean)
-	if params.len != args.len || concrete.len == 0 {
+	if params.len != syntax.application_args().len || concrete == 0 {
 		return
 	}
-	bound_args := args.map(it.trim_space())
+	bound_args := syntax.application_args().map(trimmed_source_type_id(it))
 	for i in 0 .. decl.children_count {
 		member := tc.a.child_node(&decl, i)
 		if member.kind != .interface_field || member.value.len == 0 {
 			continue
 		}
 		if member.op != .dot {
-			if member.typ.len > 0 {
+			if member.typ != 0 {
 				field := tc.struct_field_type(concrete, member.value) or { continue }
 				tc.infer_generic_type_text_from_type(subst_generic_text(member.typ, bound_args,
 					params), field, missing, mut inferred)
@@ -1512,14 +1562,14 @@ fn (mut tc TypeChecker) infer_from_constraint(text string, actual Type, missing 
 			continue
 		}
 		ret, method_params := tc.concrete_method_types(concrete, member.value) or { continue }
-		if member.typ.len > 0 {
+		if member.typ != 0 {
 			tc.infer_generic_type_text_from_type(subst_generic_text(member.typ, bound_args,
 				params), ret, missing, mut inferred)
 		}
 		mut k := 0
 		for j in 0 .. member.children_count {
 			param := tc.a.child_node(member, j)
-			if param.kind != .param || param.typ.len == 0 {
+			if param.kind != .param || param.typ == 0 {
 				continue
 			}
 			if k < method_params.len {
@@ -1533,7 +1583,7 @@ fn (mut tc TypeChecker) infer_from_constraint(text string, actual Type, missing 
 
 // concrete_method_types is what the method `method` of the type `concrete`
 // returns, and the types of its parameters after its receiver.
-fn (tc &TypeChecker) concrete_method_types(concrete string, method string) ?(Type, []Type) {
+fn (tc &TypeChecker) concrete_method_types(concrete u32, method string) ?(Type, []Type) {
 	if info := tc.resolve_generic_struct_method(concrete, method) {
 		if info.has_receiver && info.params.len > 0 {
 			return info.return_type, info.params[1..]
@@ -1556,7 +1606,7 @@ fn (tc &TypeChecker) concrete_method_types(concrete string, method string) ?(Typ
 fn (mut tc TypeChecker) program_declares_constraints() bool {
 	if !tc.constraints_scanned {
 		tc.constraints_scanned = true
-		tc.declares_constraints = tc.top_level_idx.any(tc.a.nodes[it].generic_constraints().any(it.len > 0))
+		tc.declares_constraints = tc.top_level_idx.any(tc.a.nodes[it].generic_constraint_ids().any(it != 0))
 	}
 	return tc.declares_constraints
 }
@@ -1564,36 +1614,38 @@ fn (mut tc TypeChecker) program_declares_constraints() bool {
 // TypeParamScope is what the type parameters of a declaration are where its
 // types are written: all their names, and the constraints some of them name.
 struct TypeParamScope {
-	names       []string
-	constraints map[string]GenericConstraint
+	names       []u32
+	constraints map[u32]GenericConstraint
 }
 
 // type_param_scope is the scope of the type parameters of the declaration
 // `node`: a generic function, with those of its receiver, `fn (b Box[T])`, or a
 // generic type.
 fn (tc &TypeChecker) type_param_scope(node flat.Node) TypeParamScope {
-	mut names := node.generic_params().map(it.trim_space())
+	mut names := generic_param_ids(node.generic_params()).map(trimmed_source_type_id(it))
 	if node.kind == .fn_decl {
 		if node.children_count > 0 && node.value.contains('.') {
 			receiver := tc.a.child_node(&node, 0)
-			receiver_type := receiver.typ.trim_left('&').all_after('mut ').trim_space()
-			if receiver.kind == .param && receiver_type.contains('[')
-				&& receiver_type.ends_with(']') {
-				for name in split_params(receiver_type.all_after('[').all_before_last(']')) {
-					if name.trim_space() !in names {
-						names << name.trim_space()
+			receiver_id := flat.source_type_syntax(receiver.typ).constraint_receiver_base()
+			receiver_syntax := flat.source_type_syntax(receiver_id)
+			if receiver.kind == .param && flat.source_type_shape(receiver_id).has(.bracketed)
+				&& receiver_syntax.closing_bracket() {
+				for name_id in receiver_syntax.receiver_raw_app_args() {
+					name := trimmed_source_type_id(name_id)
+					if name !in names {
+						names << name
 					}
 				}
 			}
 		}
 		return TypeParamScope{names, tc.generic_constraints_of(node)}
 	}
-	mut constraints := map[string]GenericConstraint{}
-	texts := node.generic_constraints()
+	mut constraints := map[u32]GenericConstraint{}
+	texts := node.generic_constraint_ids()
 	if texts.len == names.len {
-		for i, text in texts {
-			if text.len > 0 {
-				if constraint := tc.generic_constraint(node, text) {
+		for i, text_id in texts {
+			if text_id != 0 {
+				if constraint := tc.generic_constraint(node, text_id) {
 					constraints[names[i]] = constraint
 				}
 			}
@@ -1615,36 +1667,37 @@ fn constraint_need(constraint GenericConstraint, display string) string {
 // `constraints` says of it, does not satisfy `need`, written as `display` with
 // the type parameters of where it is asked, `Comparable[U]`; none when it does:
 // its constraint implements the interface, or its set is part of the set.
-fn (tc &TypeChecker) constraint_unmet_reason(constraints map[string]GenericConstraint, param string, need GenericConstraint, display string) ?string {
-	have := constraints[param] or {
-		return '`${param}` has no constraint: give it one, `[${param} ${display}]`'
+fn (tc &TypeChecker) constraint_unmet_reason(constraints map[u32]GenericConstraint, param_id u32, need GenericConstraint, display_id u32) ?string {
+	have := constraints[param_id] or {
+		param := flat.source_type_name(param_id)
+		return '`${param}` has no constraint: give it one, `[${param} ${flat.source_type_name(display_id)}]`'
 	}
 	if have.is_interface {
 		if !need.is_interface {
-			return 'its constraint `${have.name}` is not a set of types'
+			return 'its constraint `${have.name_text()}` is not a set of types'
 		}
-		if have.name.contains('[') || display.contains('[') {
+		if flat.source_type_shape(have.name).has(.bracketed) || flat.source_type_shape(display_id).has(.bracketed) {
 			// A generic interface, `Comparable[U]`, with its own type arguments.
-			if have.name.replace(' ', '') == display.replace(' ', '') {
+			if flat.source_type_syntax(have.name).space_removed() == flat.source_type_syntax(display_id).space_removed() {
 				return none
 			}
-		} else if tc.interface_metadata_name(have.iface.name) == tc.interface_metadata_name(need.iface.name)
+		} else if tc.interface_metadata_name(have.iface.source_type_id()) == tc.interface_metadata_name(need.iface.source_type_id())
 			|| tc.type_implements_interface(Type(have.iface), need.iface) {
 			return none
 		}
-		return 'its constraint `${have.name}` does not'
+		return 'its constraint `${have.name_text()}` does not'
 	}
 	for typ in have.types {
 		verb := if need.is_interface { 'does not' } else { 'is not' }
 		if tc.is_family_struct(have, typ) && !need.is_interface {
 			// The structs that embed it too: `need` must take them all.
 			if !tc.constraint_takes_family(need, typ) {
-				return 'a struct that embeds `${typ.name().all_after_last('.')}`, in its constraint `${have.name}`, ${verb}'
+				return 'a struct that embeds `${typ.name().all_after_last('.')}`, in its constraint `${have.name_text()}`, ${verb}'
 			}
 			continue
 		}
 		if !tc.generic_constraint_accepts(need, typ) {
-			return '`${typ.name().all_after_last('.')}`, in its constraint `${have.name}`, ${verb}'
+			return '`${typ.name().all_after_last('.')}`, in its constraint `${have.name_text()}`, ${verb}'
 		}
 	}
 	return none
@@ -1670,12 +1723,12 @@ fn (tc &TypeChecker) constraint_takes_family(need GenericConstraint, base Type) 
 // the body of the walk, which is not checked otherwise: the type each of its own
 // type parameters is bound to, a type or a type parameter of the body, whose
 // constraint then has to do.
-fn (mut tc TypeChecker) check_generic_call_in_body(id flat.NodeId, node flat.Node, scope TypeParamScope, constraints map[string]GenericConstraint) {
+fn (mut tc TypeChecker) check_generic_call_in_body(id flat.NodeId, node flat.Node, scope TypeParamScope, constraints map[u32]GenericConstraint) {
 	binding := tc.constraint_walk_call_bindings(id, node) or { return }
 	decl_module := tc.fn_type_modules[binding.info.name] or { tc.cur_module }
 	decl := tc.visible_mutation_fn_decl(binding.info.name, decl_module) or { return }
 	fn_node := tc.a.node(flat.NodeId(decl.idx))
-	own := fn_node.generic_params().map(it.trim_space())
+	own := generic_param_ids(fn_node.generic_params()).map(trimmed_source_type_id(it))
 	callee_constraints := tc.generic_constraints_of(*fn_node)
 	for k, name in own {
 		need := callee_constraints[name] or { continue }
@@ -1686,17 +1739,19 @@ fn (mut tc TypeChecker) check_generic_call_in_body(id flat.NodeId, node flat.Nod
 			tc.generic_param_arg_pos(node, binding.info, name)
 		}
 		if bound is Unknown {
-			param := generic_placeholder_from_unknown(bound) or { continue }
-			if param !in scope.names {
+			param_id := bound.placeholder
+			if param_id == 0 || param_id !in scope.names {
 				continue
 			}
-			mut bound_texts := []string{cap: own.len}
+			mut bound_ids := []u32{cap: own.len}
 			for own_name in own {
-				bound_texts << binding_text(binding, own_name)
+				bound_ids << binding_type_id(binding, own_name)
 			}
-			display := subst_generic_text(need.name, bound_texts, own)
-			if reason := tc.constraint_unmet_reason(constraints, param, need, display) {
+			display_id := subst_generic_text(need.name, bound_ids, own)
+			if reason := tc.constraint_unmet_reason(constraints, param_id, need, display_id) {
+				display := flat.source_type_name(display_id)
 				callee := binding.info.name.all_after_last('.')
+				param := flat.source_type_name(param_id)
 				tc.record_error_at(.call_arg_mismatch, '`${callee}` needs `${param}` to ${constraint_need(need, display)}: ${reason}', id, pos)
 			}
 			continue
@@ -1707,24 +1762,24 @@ fn (mut tc TypeChecker) check_generic_call_in_body(id flat.NodeId, node flat.Nod
 	}
 }
 
-// binding_text is how the type that `binding` binds the type parameter `name`
+// binding_type_id is how the type that `binding` binds the type parameter `name`
 // to is written: the name of a type parameter, or of a type.
-fn binding_text(binding CallBinding, name string) string {
+fn binding_type_id(binding CallBinding, name u32) u32 {
 	t := binding.types[name] or { return name }
 	if t is Unknown {
-		return generic_placeholder_from_unknown(t) or { name }
+		return if t.placeholder != 0 { t.placeholder } else { name }
 	}
-	return t.name().all_after_last('.')
+	return flat.source_type_syntax(t.source_type_id()).unqualified()
 }
 
 // generic_param_arg_pos is where a call passes the first argument whose
 // parameter is of the type parameter `name`, `a` in `longest(a, b)`; the call
 // otherwise.
-fn (tc &TypeChecker) generic_param_arg_pos(node flat.Node, info CallInfo, name string) token.Pos {
-	texts := tc.fn_param_type_texts[info.name] or { []string{} }
+fn (tc &TypeChecker) generic_param_arg_pos(node flat.Node, info CallInfo, name u32) token.Pos {
+	texts := tc.fn_param_type_texts.type_ids(info.name) or { []u32{} }
 	first := if info.has_receiver { 1 } else { 0 }
 	for param_idx in first .. texts.len {
-		if trimmed_space(texts[param_idx]) != name {
+		if trimmed_source_type_id(texts[param_idx]) != name {
 			continue
 		}
 		arg_idx := param_idx - first + 1 + info.arg_offset
@@ -1738,24 +1793,24 @@ fn (tc &TypeChecker) generic_param_arg_pos(node flat.Node, info CallInfo, name s
 // check_inferred_struct_in_body checks a literal of a constrained generic
 // struct in the body of the walk whose type arguments come from its fields,
 // `Box{ item: x }`: what they are bound to, as check_generic_call_in_body does.
-fn (mut tc TypeChecker) check_inferred_struct_in_body(id flat.NodeId, node flat.Node, scope TypeParamScope, constraints map[string]GenericConstraint) {
-	if node.value.contains('[') {
+fn (mut tc TypeChecker) check_inferred_struct_in_body(id flat.NodeId, node flat.Node, scope TypeParamScope, constraints map[u32]GenericConstraint) {
+	if flat.source_type_shape(node.source_value_id()).has(.bracketed) {
 		return
 	}
-	decl := tc.generic_type_decl(node.value) or { return }
+	decl := tc.generic_type_decl(node.source_value_id()) or { return }
 	if decl.kind != .struct_decl {
 		return
 	}
-	params := decl.generic_params().map(it.trim_space())
-	texts := tc.infer_generic_struct_init_param_texts(node, node.value, params)
+	params := generic_param_ids(decl.generic_params()).map(trimmed_source_type_id(it))
+	texts := tc.infer_generic_struct_init_param_texts(node, node.source_value_id(), params)
 	if texts.len != params.len {
 		return
 	}
-	args := params.map(texts[it] or { '' })
-	if args.any(it.len == 0) {
+	args := params.map(texts[it] or { u32(0) })
+	if args.any(it == 0) {
 		return
 	}
-	tc.check_generic_type_constraints(id, node.pos, node.value, args, TypeParamScope{
+	tc.check_generic_type_constraints(id, node.pos, node.source_value_id(), args, TypeParamScope{
 		names:       scope.names
 		constraints: constraints
 	})
@@ -1764,12 +1819,14 @@ fn (mut tc TypeChecker) check_inferred_struct_in_body(id flat.NodeId, node flat.
 // constraint_walk_named_type is the type that `name`, an explicit type argument
 // of a call in the body of the walk, names there: a type parameter of the caller,
 // or a type.
-fn (tc &TypeChecker) constraint_walk_named_type(name string) Type {
-	if is_bare_generic_param(name)
-		&& (name in tc.fn_context.generic_params || tc.active_generic_param(name)) {
-		return unknown_type('generic placeholder `${name}`')
+fn (tc &TypeChecker) constraint_walk_named_type(name_id u32) Type {
+	syntax := flat.source_type_syntax(name_id)
+	if syntax.trimmed() == name_id && syntax.bare_generic() {
+		if tc.active_generic_param_id(name_id) {
+			return generic_placeholder_type(name_id)
+		}
 	}
-	return tc.parse_type(name)
+	return *tc.parse_type(name_id)
 }
 
 // constraint_walk_iterable_type is what a `for ... in` loop of the walk goes
@@ -1802,13 +1859,13 @@ fn (mut tc TypeChecker) bind_constraint_walk_local(id flat.NodeId, typ Type) {
 	}
 	local := tc.a.node(id)
 	if local.kind == .ident && local.value.len > 0 && local.value != '_' {
-		tc.cur_scope.insert(local.value, typ)
+		tc.cur_scope.insert_id(local.name_id(), local.value, typ)
 	}
 }
 
 struct ConstraintBranch {
 	id          flat.NodeId
-	constraints map[string]GenericConstraint
+	constraints map[u32]GenericConstraint
 }
 
 // constraint_comptime_branches are the branches of `$if`, `node`, to walk, each
@@ -1819,11 +1876,16 @@ struct ConstraintBranch {
 // branch to walk, as a branch that no type of the set can reach. `cond` is the
 // condition of `node` with the values it tests written as their type
 // parameters (see comptime_condition_on_type_params).
-fn (tc &TypeChecker) constraint_comptime_branches(node flat.Node, cond string, constraints map[string]GenericConstraint) []ConstraintBranch {
+fn (tc &TypeChecker) constraint_comptime_branches(node flat.Node, cond string, constraints map[u32]GenericConstraint) []ConstraintBranch {
 	mut branches := []ConstraintBranch{}
 	then_id := if node.children_count > 0 { tc.a.child(&node, 0) } else { flat.NodeId(-1) }
 	else_id := if node.children_count > 1 { tc.a.child(&node, 1) } else { flat.NodeId(-1) }
-	names := constraints.keys().filter(comptime_condition_names(cond, it))
+	mut names := []u32{}
+	for candidate in constraints.keys() {
+		if comptime_condition_names(cond, flat.source_type_name(candidate)) {
+			names << candidate
+		}
+	}
 	if names.len == 0 {
 		for id in [then_id, else_id] {
 			if int(id) >= 0 {
@@ -1837,7 +1899,9 @@ fn (tc &TypeChecker) constraint_comptime_branches(node flat.Node, cond string, c
 	}
 	name := names[0]
 	constraint := constraints[name]
-	then_types := tc.constraint_condition_types(cond, name, constraint) or { return branches }
+	then_types := tc.constraint_condition_types(cond, flat.source_type_name(name), constraint) or {
+		return branches
+	}
 	if int(then_id) >= 0 && then_types.len > 0 {
 		branches << ConstraintBranch{then_id, constraints_with(constraints, name, constraint,
 			then_types)}
@@ -1929,10 +1993,10 @@ fn comptime_test_at(cond string, at int) bool {
 // in the body of `fn_node` tests, `x` in `$if x is f64`, to the type parameter,
 // one of `names`, that is its type: a parameter declared `x T` or `mut x T`,
 // and, `in_walk`, a local that the walk of the body bound to a `T`.
-fn (tc &TypeChecker) comptime_tested_params(cond string, fn_node flat.Node, names []string, in_walk bool) map[string]string {
-	mut tested := map[string]string{}
+fn (tc &TypeChecker) comptime_tested_params(cond string, fn_node flat.Node, names []u32, in_walk bool) map[string]u32 {
+	mut tested := map[string]u32{}
 	for name in comptime_condition_tested_names(cond) {
-		if name in names {
+		if generic_param_ids_contain_name(names, name) {
 			continue
 		}
 		if param := tc.fn_param_type_param(fn_node, name, names) {
@@ -1942,11 +2006,14 @@ fn (tc &TypeChecker) comptime_tested_params(cond string, fn_node flat.Node, name
 		if !in_walk {
 			continue
 		}
-		typ := tc.cur_scope.lookup(name) or { continue }
+		typ := tc.cur_scope.lookup_id(flat.source_type_id(name)) or { continue }
 		if typ is Unknown {
-			param := generic_placeholder_from_unknown(typ) or { continue }
-			if param in names {
-				tested[name] = param
+			if typ.placeholder == 0 {
+				continue
+			}
+			param_index := names.index(typ.placeholder)
+			if param_index >= 0 {
+				tested[name] = names[param_index]
 			}
 		}
 	}
@@ -1956,18 +2023,18 @@ fn (tc &TypeChecker) comptime_tested_params(cond string, fn_node flat.Node, name
 // fn_param_type_param is the type parameter, one of `names`, that the
 // parameter `name` of `fn_node` is declared as: `x T`, or `mut x T`, which the
 // parser keeps as `&T`.
-fn (tc &TypeChecker) fn_param_type_param(fn_node flat.Node, name string, names []string) ?string {
+fn (tc &TypeChecker) fn_param_type_param(fn_node flat.Node, name string, names []u32) ?u32 {
 	for i in 0 .. fn_node.children_count {
 		param := tc.a.child_node(&fn_node, i)
 		if param.kind != .param || param.value != name {
 			continue
 		}
-		mut typ := param.typ.trim_space()
-		if param.is_mut && param.op != .amp && typ.starts_with('&') {
-			typ = typ[1..]
+		mut typ_id := trimmed_source_type_id(param.typ)
+		if param.is_mut && param.op != .amp && flat.source_type_shape(typ_id).has(.pointer) {
+			typ_id = flat.source_type_syntax(typ_id).raw_base()
 		}
-		if typ in names {
-			return typ
+		for type_param in names {
+			if typ_id == type_param { return type_param }
 		}
 		return none
 	}
@@ -1977,7 +2044,7 @@ fn (tc &TypeChecker) fn_param_type_param(fn_node flat.Node, name string, names [
 // comptime_condition_on_type_params is the condition `cond` of `$if` with each
 // value that `tested` names written as its type parameter: `$if x is f64` with
 // `x T` asks what `$if T is f64` asks.
-fn comptime_condition_on_type_params(cond string, tested map[string]string) string {
+fn comptime_condition_on_type_params(cond string, tested map[string]u32) string {
 	if tested.len == 0 {
 		return cond
 	}
@@ -1992,7 +2059,7 @@ fn comptime_condition_on_type_params(cond string, tested map[string]string) stri
 		}
 		if param := tested[cond[i..end]] {
 			if comptime_test_at(cond, end) {
-				result += cond[copied..i] + param
+				result += cond[copied..i] + flat.source_type_name(param)
 				copied = end
 			}
 		}
@@ -2003,7 +2070,7 @@ fn comptime_condition_on_type_params(cond string, tested map[string]string) stri
 
 // constraints_with is `constraints` where the type parameter `name` has the
 // types `types`, as a set named after its constraint.
-fn constraints_with(constraints map[string]GenericConstraint, name string, constraint GenericConstraint, types []Type) map[string]GenericConstraint {
+fn constraints_with(constraints map[u32]GenericConstraint, name u32, constraint GenericConstraint, types []Type) map[u32]GenericConstraint {
 	mut narrowed := constraints.clone()
 	narrowed[name] = GenericConstraint{
 		name:          constraint.name
@@ -2031,7 +2098,8 @@ fn (tc &TypeChecker) constraint_condition_types(cond string, name string, constr
 			result = types.clone()
 		} else {
 			for t in types {
-				if !result.any(it.name() == t.name()) {
+				type_id := t.source_type_id()
+				if !result.any(it.source_type_id() == type_id) {
 					result << t
 				}
 			}
@@ -2087,13 +2155,13 @@ fn (tc &TypeChecker) constraint_condition_term_types(term_text string, name stri
 			if part.starts_with('$') {
 				groups << part
 			} else {
-				named << tc.parse_type(part)
+				named << tc.parse_type(flat.source_type_id(part))
 			}
 		}
 	} else if rest.starts_with('$') {
 		groups << rest
 	} else {
-		named << tc.parse_type(rest)
+		named << tc.parse_type(flat.source_type_id(rest))
 	}
 	positive := op in ['is', 'in']
 	if constraint.is_interface {
@@ -2109,16 +2177,31 @@ fn (tc &TypeChecker) constraint_condition_term_types(term_text string, name stri
 			// `$if T is $struct`: which types of the family are in it is not known.
 			return none
 		}
-		matched := named.any(it.name() == t.name())
-			|| groups.any(tc.type_in_comptime_group(t, it))
+		type_id := t.source_type_id()
+		mut matched := false
+		for n in named {
+			if n.source_type_id() == type_id {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			for group in groups {
+				if tc.type_in_comptime_group(t, group) {
+					matched = true
+					break
+				}
+			}
+		}
 		if matched == positive {
 			result << t
 		}
 		if family && positive {
 			// `$if T is Admin` with `[T User]`: `Admin`, which embeds `User`.
 			for n in named {
-				if n.name() != t.name() && tc.constraint_family_holds(constraint, t, n)
-					&& !result.any(it.name() == n.name()) {
+				named_type_id := n.source_type_id()
+				if named_type_id != type_id && tc.constraint_family_holds(constraint, t, n)
+					&& !result.any(it.source_type_id() == named_type_id) {
 					result << n
 				}
 			}
@@ -2127,24 +2210,26 @@ fn (tc &TypeChecker) constraint_condition_term_types(term_text string, name stri
 	return result
 }
 
-// types_without is `types` without the ones `removed` names. The walk keeps
+// types_without is `types` without the spellings in `removed`. The walk keeps
 // away from closures: the compiler is built without a garbage collector, and
 // its closure runtime fails when the editor asks it about a program.
 fn types_without(types []Type, removed []Type) []Type {
 	mut rest := []Type{}
 	for t in types {
-		if !removed.any(it.name() == t.name()) {
+		type_id := t.source_type_id()
+		if !removed.any(it.source_type_id() == type_id) {
 			rest << t
 		}
 	}
 	return rest
 }
 
-// types_within is `types` with only the ones `allowed` names.
+// types_within is `types` with only the spellings in `allowed`.
 fn types_within(types []Type, allowed []Type) []Type {
 	mut kept := []Type{}
 	for t in types {
-		if allowed.any(it.name() == t.name()) {
+		type_id := t.source_type_id()
+		if allowed.any(it.source_type_id() == type_id) {
 			kept << t
 		}
 	}
@@ -2205,22 +2290,23 @@ fn (tc &TypeChecker) constraint_walk_narrowed(node flat.Node, narrowed []string)
 // its constraint allows is neither a sum type nor an interface: V takes `is` on
 // such values only, and the instance for that type does not build. `$if value
 // is f64 {` tests the type of `T`. `negated` is for the `is` of a `!is`.
-fn (mut tc TypeChecker) check_constraint_runtime_is(id flat.NodeId, node flat.Node, constraints map[string]GenericConstraint, negated bool) {
+fn (mut tc TypeChecker) check_constraint_runtime_is(id flat.NodeId, node flat.Node, constraints map[u32]GenericConstraint, negated bool) {
 	if node.children_count == 0 {
 		return
 	}
 	subject_id := tc.a.child(&node, 0)
 	// The subject is tested before an `if` around it decides its type.
-	param := tc.constraint_walk_param(subject_id, constraints, []string{}) or { return }
-	constraint := constraints[param] or { return }
+	param_id := tc.constraint_walk_param(subject_id, constraints, []string{}) or { return }
+	constraint := constraints[param_id] or { return }
 	reason := constraint_runtime_type_test_reason(constraint)
 	if reason.len == 0 {
 		return
 	}
 	subject := tc.a.node(subject_id)
+	param := flat.source_type_name(param_id)
 	tested := if subject.kind == .ident { subject.value } else { param }
 	test := if negated { '!is' } else { 'is' }
-	tc.record_error_at(.condition_mismatch, '`is` can only be used with sum type or interface values, not `${param}`: ${reason}; test `${param}` with `\$if ${tested} ${test} ${node.value}`',
+	tc.record_error_at(.condition_mismatch, '`is` can only be used with sum type or interface values, not `${param}`: ${reason}; test `${param}` with `\$if ${tested} ${test} ${node.value_text()}`',
 		id, node.pos)
 }
 
@@ -2228,20 +2314,21 @@ fn (mut tc TypeChecker) check_constraint_runtime_is(id flat.NodeId, node flat.No
 // a constrained type parameter, `match value { f64 {} }` with `value T`, as
 // `check_constraint_runtime_is` reports an `is`: once, at its first type
 // pattern.
-fn (mut tc TypeChecker) check_constraint_runtime_match(node flat.Node, constraints map[string]GenericConstraint) {
+fn (mut tc TypeChecker) check_constraint_runtime_match(node flat.Node, constraints map[u32]GenericConstraint) {
 	if node.children_count == 0 {
 		return
 	}
 	pattern_id := tc.constraint_match_type_pattern(node) or { return }
 	subject_id := tc.a.child(&node, 0)
-	param := tc.constraint_walk_param(subject_id, constraints, []string{}) or { return }
-	constraint := constraints[param] or { return }
+	param_id := tc.constraint_walk_param(subject_id, constraints, []string{}) or { return }
+	constraint := constraints[param_id] or { return }
 	reason := constraint_runtime_type_test_reason(constraint)
 	if reason.len == 0 {
 		return
 	}
-	pattern := tc.match_type_pattern(tc.a.node(pattern_id)) or { return }
+	pattern := flat.source_type_name(tc.match_type_pattern(tc.a.node(pattern_id)) or { return })
 	subject := tc.a.node(subject_id)
+	param := flat.source_type_name(param_id)
 	tested := if subject.kind == .ident { subject.value } else { param }
 	tc.record_error_at(.condition_mismatch, 'matching by type can only be done on sum type or interface values, not `${param}`: ${reason}; test `${param}` with `\$if ${tested} is ${pattern}`',
 		pattern_id, tc.match_condition_diagnostic_pos(pattern_id))
@@ -2273,18 +2360,18 @@ fn (tc &TypeChecker) constraint_match_type_pattern(node flat.Node) ?flat.NodeId 
 // is a sum type.
 fn constraint_runtime_type_test_reason(constraint GenericConstraint) string {
 	if constraint.is_interface {
-		return 'a type that implements `${constraint.name}` does not have to be one'
+		return 'a type that implements `${constraint.name_text()}` does not have to be one'
 	}
 	for typ in constraint.types {
 		clean := unalias_type(typ)
 		if clean !is SumType && clean !is Interface {
-			return '`${typ.name().all_after_last('.')}`, in its constraint `${constraint.name}`, is neither'
+			return '`${typ.name().all_after_last('.')}`, in its constraint `${constraint.name_text()}`, is neither'
 		}
 	}
 	// `type Two = Named | Greeter` allows the types that implement `Named`.
 	for typ in constraint.types {
 		if unalias_type(typ) is Interface {
-			return 'a type that implements `${typ.name().all_after_last('.')}`, in its constraint `${constraint.name}`, does not have to be one'
+			return 'a type that implements `${typ.name().all_after_last('.')}`, in its constraint `${constraint.name_text()}`, does not have to be one'
 		}
 	}
 	return ''
@@ -2293,22 +2380,26 @@ fn constraint_runtime_type_test_reason(constraint GenericConstraint) string {
 // check_constraint_member checks the member that the selector `sel` names, a
 // field, or with `is_call` a method, when its base is a value of a type
 // parameter that `interfaces` constrains.
-fn (mut tc TypeChecker) check_constraint_member(node_id flat.NodeId, node flat.Node, sel_id flat.NodeId, sel flat.Node, is_call bool, interfaces map[string]GenericConstraint, narrowed []string) {
+fn (mut tc TypeChecker) check_constraint_member(node_id flat.NodeId, node flat.Node, sel_id flat.NodeId, sel flat.Node, is_call bool, interfaces map[u32]GenericConstraint, narrowed []string) {
 	if sel.children_count == 0 || sel.value.len == 0 || sel.value.starts_with('$') {
 		return
 	}
 	base_id := tc.a.child(&sel, 0)
 	base := tc.a.node(base_id)
 	// `T.name` is about the type parameter itself; `x` after `x is User` is a User.
-	if base.kind == .ident && (base.value in interfaces || base.value in narrowed) {
+	if base.kind == .ident && (generic_param_constraint_named(interfaces, base.value)
+		|| base.value in narrowed) {
 		return
 	}
 	base_type := unwrap_pointer(tc.constraint_walk_value_type(base_id))
 	if base_type !is Unknown {
 		return
 	}
-	param := generic_placeholder_from_unknown(base_type as Unknown) or { return }
-	constraint := interfaces[param] or { return }
+	param_id := (base_type as Unknown).placeholder
+	if param_id == 0 {
+		return
+	}
+	constraint := interfaces[param_id] or { return }
 	member := sel.value
 	if !constraint.is_interface {
 		// A set of types: every one of them must have the member.
@@ -2317,7 +2408,8 @@ fn (mut tc TypeChecker) check_constraint_member(node_id flat.NodeId, node flat.N
 				continue
 			}
 			what := if is_call { 'method `${member}`' } else { 'field named `${member}`' }
-			message := 'type `${param}` has no ${what}: `${typ.name().all_after_last('.')}`, in its constraint `${constraint.name}`, does not have it'
+			param := flat.source_type_name(param_id)
+			message := 'type `${param}` has no ${what}: `${typ.name().all_after_last('.')}`, in its constraint `${constraint.name_text()}`, does not have it'
 			if is_call {
 				tc.record_error_at(.unknown_fn, message, node_id, tc.method_call_name_pos(node, sel))
 			} else {
@@ -2327,15 +2419,16 @@ fn (mut tc TypeChecker) check_constraint_member(node_id flat.NodeId, node flat.N
 		}
 		return
 	}
-	iface_name := tc.interface_metadata_name(constraint.iface.name)
+	iface_name_id := tc.interface_metadata_name(constraint.iface.source_type_id())
 	// The constraint as written, `Value` for `type Value = Named`.
-	display := constraint.name
-	if member in tc.interface_abstract_method_names(iface_name) {
+	display := constraint.name_text()
+	if member in tc.interface_abstract_method_names(iface_name_id) {
 		return
 	}
-	if !is_call && tc.interface_field_list(iface_name).any(it.name == member) {
+	if !is_call && tc.interface_field_list(iface_name_id).any(it.name == member) {
 		return
 	}
+	param := flat.source_type_name(param_id)
 	if is_call {
 		tc.record_error_at(.unknown_fn, 'type `${param}` has no method `${member}`: its constraint `${display}` does not declare it',
 			node_id, tc.method_call_name_pos(node, sel))
@@ -2365,29 +2458,29 @@ fn (tc &TypeChecker) constraint_member_pos(sel_id flat.NodeId, sel flat.Node) to
 fn (tc &TypeChecker) type_has_member(typ Type, member string, is_call bool) bool {
 	clean := unalias_and_unwrap_pointer_type(typ)
 	if clean is Interface {
-		iface_name := tc.interface_metadata_name(clean.name)
-		if member in tc.interface_abstract_method_names(iface_name) {
+		iface_name_id := tc.interface_metadata_name(clean.source_type_id())
+		if member in tc.interface_abstract_method_names(iface_name_id) {
 			return true
 		}
-		return !is_call && tc.interface_field_list(iface_name).any(it.name == member)
+		return !is_call && tc.interface_field_list(iface_name_id).any(it.name == member)
 	}
-	name := method_type_name(unwrap_pointer(typ))
-	if name.len > 0 && tc.concrete_method_signature_key(name, member) != none {
+	name_id := method_type_name(unwrap_pointer(typ))
+	if name_id != 0 && tc.concrete_method_signature_key(name_id, member) != none {
 		return true
 	}
 	if member == 'str' {
-		mut seen := map[string]bool{}
-		if tc.type_has_implicit_str_method(name) || tc.type_supports_implicit_str(typ, mut seen) {
+		mut seen := map[u32]bool{}
+		if tc.type_has_implicit_str_method(name_id) || tc.type_supports_implicit_str(typ, mut seen) {
 			return true
 		}
 	}
-	builtin := match clean {
-		Array { 'array' }
-		Map { 'map' }
-		String { 'string' }
-		else { '' }
+	builtin_id := match clean {
+		Array { qualify_source_type_array }
+		Map { qualify_source_type_map }
+		String { flat.source_type_string }
+		else { u32(0) }
 	}
-	if builtin.len > 0 && tc.concrete_method_signature_key(builtin, member) != none {
+	if builtin_id != 0 && tc.concrete_method_signature_key(builtin_id, member) != none {
 		return true
 	}
 	if is_call {
@@ -2399,10 +2492,10 @@ fn (tc &TypeChecker) type_has_member(typ Type, member string, is_call bool) bool
 	if clean is Channel && member in ['len', 'cap', 'closed'] {
 		return true
 	}
-	if builtin.len > 0 && (tc.structs[builtin] or { []StructField{} }).any(it.name == member) {
+	if builtin_id != 0 && (tc.structs[builtin_id] or { []StructField{} }).any(it.name == member) {
 		return true
 	}
-	return name.len > 0 && tc.struct_field_type(name, member) != none
+	return name_id != 0 && tc.struct_field_type(name_id, member) != none
 }
 
 // ConstraintOperand is the other operand of an operator on a value of a
@@ -2453,7 +2546,7 @@ fn (o ConstraintOperand) is_bool() bool {
 enum ConstraintTypeKind {
 	unchecked // pointers and what else the rules below do not cover
 	integer
-	isize // `isize` and `usize`: no `==` with a float
+	isize // `isize` and `uint`: no `==` with a float
 	rune
 	float
 	string
@@ -2686,7 +2779,7 @@ fn (tc &TypeChecker) constraint_operand_matches(typ Type, operand ConstraintOper
 
 // constraint_operand is what the operand `id` is to an operator whose other
 // operand is a value of the type parameter `param`.
-fn (mut tc TypeChecker) constraint_operand(id flat.NodeId, param string) ConstraintOperand {
+fn (mut tc TypeChecker) constraint_operand(id flat.NodeId, param u32) ConstraintOperand {
 	if !tc.valid_node_id(id) {
 		return .unknown
 	}
@@ -2716,8 +2809,12 @@ fn (mut tc TypeChecker) constraint_operand(id flat.NodeId, param string) Constra
 	}
 	typ := tc.constraint_walk_value_type(id)
 	if typ is Unknown {
-		if name := generic_placeholder_from_unknown(typ) {
-			return if name == param { ConstraintOperand.same } else { ConstraintOperand.unknown }
+		if typ.placeholder != 0 {
+			return if typ.placeholder == param {
+				ConstraintOperand.same
+			} else {
+				ConstraintOperand.unknown
+			}
 		}
 		return .unknown
 	}
@@ -2763,7 +2860,7 @@ fn (mut tc TypeChecker) constraint_operand_name(id flat.NodeId, operand Constrai
 
 // constraint_walk_param is the constrained type parameter whose value `id` is,
 // if it is one that `interfaces` constrains and no `is` has decided its type.
-fn (mut tc TypeChecker) constraint_walk_param(id flat.NodeId, interfaces map[string]GenericConstraint, narrowed []string) ?string {
+fn (mut tc TypeChecker) constraint_walk_param(id flat.NodeId, interfaces map[u32]GenericConstraint, narrowed []string) ?u32 {
 	if !tc.valid_node_id(id) {
 		return none
 	}
@@ -2775,11 +2872,11 @@ fn (mut tc TypeChecker) constraint_walk_param(id flat.NodeId, interfaces map[str
 	if typ !is Unknown {
 		return none
 	}
-	param := generic_placeholder_from_unknown(typ as Unknown) or { return none }
-	if param !in interfaces {
+	param_id := (typ as Unknown).placeholder
+	if param_id == 0 || param_id !in interfaces {
 		return none
 	}
-	return param
+	return param_id
 }
 
 // check_constraint_operator reports an operator of the body of a generic
@@ -2787,7 +2884,7 @@ fn (mut tc TypeChecker) constraint_walk_param(id flat.NodeId, interfaces map[str
 // type parameter, that some type of its constraint does not take: an interface
 // takes `==` and `!=` only, as a value of the interface does, and a set of types
 // takes what every one of them takes.
-fn (mut tc TypeChecker) check_constraint_operator(id flat.NodeId, node flat.Node, interfaces map[string]GenericConstraint, narrowed []string, is_statement bool) {
+fn (mut tc TypeChecker) check_constraint_operator(id flat.NodeId, node flat.Node, interfaces map[u32]GenericConstraint, narrowed []string, is_statement bool) {
 	match node.kind {
 		.infix {
 			if node.children_count < 2 {
@@ -2821,7 +2918,7 @@ fn (mut tc TypeChecker) check_constraint_operator(id flat.NodeId, node flat.Node
 			constraint := interfaces[param]
 			for typ in tc.constraint_operator_types(constraint) {
 				if !tc.constraint_unary_allowed(typ, op) {
-					tc.record_constraint_operator_error(id, tc.prefix_operator_pos(id, op), 'operator `${op}` is not defined on type `${param}`',
+					tc.record_constraint_operator_error(id, tc.prefix_operator_pos(id, op), 'operator `${op}` is not defined on type `${flat.source_type_name(param)}`',
 						constraint, typ)
 					return
 				}
@@ -2838,7 +2935,7 @@ fn (mut tc TypeChecker) check_constraint_operator(id flat.NodeId, node flat.Node
 			constraint := interfaces[param]
 			for typ in tc.constraint_operator_types(constraint) {
 				if !tc.constraint_postfix_allowed(typ) {
-					tc.record_constraint_operator_error(id, tc.prefix_operator_pos(id, op), 'operator `${op}` is not defined on type `${param}`',
+					tc.record_constraint_operator_error(id, tc.prefix_operator_pos(id, op), 'operator `${op}` is not defined on type `${flat.source_type_name(param)}`',
 						constraint, typ)
 					return
 				}
@@ -2861,10 +2958,11 @@ fn (mut tc TypeChecker) check_constraint_operator(id flat.NodeId, node flat.Node
 			constraint := interfaces[param]
 			for typ in tc.constraint_operator_types(constraint) {
 				if !tc.constraint_assign_allowed(typ, op, other) {
+					param_name := flat.source_type_name(param)
 					what := if other == .same {
-						'operator `${assign_op}` is not defined on type `${param}`'
+						'operator `${assign_op}` is not defined on type `${param_name}`'
 					} else {
-						'operator `${assign_op}` is not defined on type `${param}` and `${tc.constraint_operand_name(rhs_id, other)}`'
+						'operator `${assign_op}` is not defined on type `${param_name}` and `${tc.constraint_operand_name(rhs_id, other)}`'
 					}
 					tc.record_constraint_operator_error(id, tc.constraint_assign_operator_pos(node, assign_op),
 						what, constraint, typ)
@@ -2888,7 +2986,7 @@ fn (mut tc TypeChecker) check_constraint_operator(id flat.NodeId, node flat.Node
 				if !tc.constraint_index_allowed(typ, index) {
 					base := tc.a.node(base_id)
 					pos := tc.constraint_bracket_pos(node, base)
-					tc.record_constraint_operator_error(id, pos, 'type `${param}` cannot be indexed with `${tc.constraint_operand_name(index_id, index)}`', constraint, typ)
+					tc.record_constraint_operator_error(id, pos, 'type `${flat.source_type_name(param)}` cannot be indexed with `${tc.constraint_operand_name(index_id, index)}`', constraint, typ)
 					return
 				}
 			}
@@ -2900,7 +2998,7 @@ fn (mut tc TypeChecker) check_constraint_operator(id flat.NodeId, node flat.Node
 // check_constraint_binary reports the binary operator `op` of `node` when a type
 // of `constraint` does not take it with `other`, the value of `other_id`, on the
 // right of the value of `param`, or on its left with `left`.
-fn (mut tc TypeChecker) check_constraint_binary(id flat.NodeId, node flat.Node, op string, param string, constraint GenericConstraint, other ConstraintOperand, other_id flat.NodeId, left bool, is_statement bool) {
+fn (mut tc TypeChecker) check_constraint_binary(id flat.NodeId, node flat.Node, op string, param u32, constraint GenericConstraint, other ConstraintOperand, other_id flat.NodeId, left bool, is_statement bool) {
 	if op in ['&&', '||'] && other == .unknown {
 		return
 	}
@@ -2912,12 +3010,13 @@ fn (mut tc TypeChecker) check_constraint_binary(id flat.NodeId, node flat.Node, 
 		if tc.constraint_binary_allowed(typ, op, other, left) {
 			continue
 		}
+		param_name := flat.source_type_name(param)
 		what := if other == .same {
-			'operator `${op}` is not defined on type `${param}`'
+			'operator `${op}` is not defined on type `${param_name}`'
 		} else if left {
-			'operator `${op}` is not defined on `${tc.constraint_operand_name(other_id, other)}` and type `${param}`'
+			'operator `${op}` is not defined on `${tc.constraint_operand_name(other_id, other)}` and type `${param_name}`'
 		} else {
-			'operator `${op}` is not defined on type `${param}` and `${tc.constraint_operand_name(other_id, other)}`'
+			'operator `${op}` is not defined on type `${param_name}` and `${tc.constraint_operand_name(other_id, other)}`'
 		}
 		tc.record_constraint_operator_error(id, tc.infix_operator_pos(node, op), what, constraint,
 			typ)
@@ -2932,7 +3031,7 @@ fn (tc &TypeChecker) constraint_operator_types(constraint GenericConstraint) []T
 	if constraint.is_interface {
 		return [constraint.iface]
 	}
-	if constraint.family_struct.len > 0 {
+	if constraint.family_struct != 0 {
 		// What any struct takes, for the family struct: a struct that embeds it
 		// does not get the operators it declares.
 		mut types := []Type{cap: constraint.types.len}
@@ -2948,11 +3047,11 @@ fn (tc &TypeChecker) constraint_operator_types(constraint GenericConstraint) []T
 // `typ` of `constraint` does not take, with the constraint that decides it.
 fn (mut tc TypeChecker) record_constraint_operator_error(id flat.NodeId, pos token.Pos, what string, constraint GenericConstraint, typ Type) {
 	message := if constraint.is_interface {
-		'${what}: its constraint `${constraint.name}` does not declare it'
-	} else if typ is Struct && typ.name == '' {
-		'${what}: a struct that embeds `${constraint.family_struct.all_after_last('.')}` does not have it'
+		'${what}: its constraint `${constraint.name_text()}` does not declare it'
+	} else if typ is Struct && typ.source_type_id() == 0 {
+		'${what}: a struct that embeds `${constraint.family_struct_text().all_after_last('.')}` does not have it'
 	} else {
-		'${what}: `${typ.name().all_after_last('.')}`, in its constraint `${constraint.name}`, does not have it'
+		'${what}: `${typ.name().all_after_last('.')}`, in its constraint `${constraint.name_text()}`, does not have it'
 	}
 	tc.record_error_at(.assignment_mismatch, message, id, pos)
 }
@@ -2988,4 +3087,16 @@ fn (tc &TypeChecker) constraint_bracket_pos(node flat.Node, base flat.Node) toke
 		}
 	}
 	return node.pos
+}
+
+// family_struct_text resolves the indexed source type spelling.
+@[inline]
+fn (value &GenericConstraint) family_struct_text() string {
+	return flat.source_type_name(value.family_struct)
+}
+
+// name_text resolves the generic constraint source spelling.
+@[inline]
+fn (constraint &GenericConstraint) name_text() string {
+	return flat.source_type_name(constraint.name)
 }

@@ -26,14 +26,22 @@ $if sokol_wayland ? {
 #flag freebsd -L/usr/local/lib -lX11 -lGL -lXcursor -lXi
 #flag openbsd -DSOKOL_GLCORE
 #flag openbsd -I/usr/X11R6/include -L/usr/X11R6/lib -lX11 -lGL -lXcursor -lXi
+#flag netbsd -DSOKOL_GLCORE
+#flag netbsd -I/usr/X11R7/include -L/usr/X11R7/lib -lX11 -lGL -lXcursor -lXi
+#flag dragonfly -DSOKOL_GLCORE
+#flag dragonfly -I/usr/local/include -L/usr/local/lib -lX11 -lGL -lXcursor -lXi
+// Solaris puts X11 and GL into /usr, which the compiler and the linker
+// search by default, so no paths are needed.
+#flag solaris -DSOKOL_GLCORE -lX11 -lGL -lXcursor -lXi
 #flag windows -lgdi32
 
+// Keep inherited backend defines from enabling unrelated native headers.
 $if windows {
 	$if sokol_d3d11 ? {
-		#flag windows -DSOKOL_D3D11
+		#flag windows -DSOKOL_D3D11 -USOKOL_GLCORE -USOKOL_GLES3 -USOKOL_METAL -USOKOL_VULKAN -USOKOL_WGPU
 		#flag windows -ld3d11 -ldxgi
 	} $else {
-		#flag windows -DSOKOL_GLCORE
+		#flag windows -DSOKOL_GLCORE -USOKOL_D3D11 -USOKOL_GLES3 -USOKOL_METAL -USOKOL_VULKAN -USOKOL_WGPU
 		#flag windows -lopengl32
 	}
 	$if msvc {
@@ -100,6 +108,8 @@ $if emscripten ? {
 #flag windows -DSOKOL_WIN32_FORCE_MAIN
 #flag freebsd -DSOKOL_NO_ENTRY
 #flag openbsd -DSOKOL_NO_ENTRY
+#flag netbsd -DSOKOL_NO_ENTRY
+#flag dragonfly -DSOKOL_NO_ENTRY
 #flag solaris -DSOKOL_NO_ENTRY
 // TODO: end
 
@@ -156,6 +166,5 @@ $if windows && sharedlive ? {
 	#define SOKOL_IMPL
 }
 
-#include "util/sokol_gl.h"
-
-#include "sokol_v.post.h"
+#include "@DIR/sokol_v_post.h"
+#include "@DIR/sokol_v_post.c"

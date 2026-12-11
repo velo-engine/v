@@ -1,11 +1,15 @@
+// vtest build: macos && arm64
+
 module arm64
 
-import os
-import v.parser
-import v.pref
-import v.ssa
-import v.transform
-import v.types
+$if macos && arm64 {
+	import os
+	import v.parser
+	import v.pref
+	import v.ssa
+	import v.transform
+	import v.types
+}
 
 fn test_native_rune_writes_preserve_utf8_lengths_pointer_slots_and_builder_growth() {
 	$if macos && arm64 {
@@ -56,7 +60,7 @@ fn main() {
     out.write_rune(rune(0))
     out.write_rune(rune(1114112))
     result := out.str()
-    if result.len != 11 || result != "Aé€🙂\0" { C.exit(5) }
+    if result.len != 14 || result != "Aé€🙂\0\ufffd" { C.exit(5) }
 }
 '
 		path := os.join_path(os.vtmp_dir(), 'arm64_rune_${os.getpid()}.v')

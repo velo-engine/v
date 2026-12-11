@@ -1,7 +1,10 @@
 module c
 
+import os
+import v.cmdexec
 import v.flat
 import v.pref
+import v.types
 
 fn windows_preamble_test_gen() FlatGen {
 	mut g := FlatGen.new()
@@ -12,14 +15,15 @@ fn windows_preamble_test_gen() FlatGen {
 
 fn test_windows_translation_unit_preserves_configuration_preincludes() {
 	mut g := windows_preamble_test_gen()
-	g.preinclude_directives = ['#include "winapi_config.h"', '#include <bcrypt.h>',
-		'#include <synchapi.h>', '#include <windows.h>']
+	g.preinclude_directives = ['#include "winapi_config.h"', '#include <shellapi.h>',
+		'#include <bcrypt.h>', '#include <synchapi.h>', '#include <windows.h>']
 	g.emit_translation_unit_include_directives()
 	c_code := g.sb.str()
 	config_index := c_code.index('#include "winapi_config.h"')?
 	assert c_code.index('#ifndef UNICODE\n#define UNICODE\n#endif')? < config_index
 	assert c_code.index('#ifndef _UNICODE\n#define _UNICODE\n#endif')? < config_index
 	assert config_index < c_code.index('#include <windows.h>')?
+	assert c_code.index('#include <windows.h>')? < c_code.index('#include <shellapi.h>')?
 	assert c_code.index('#include <windows.h>')? < c_code.index('#include <bcrypt.h>')?
 	assert c_code.index('#include <windows.h>')? < c_code.index('#include <synchapi.h>')?
 	assert c_code.count('#include <windows.h>') == 1
@@ -70,6 +74,7 @@ fn test_windows_translation_unit_interposes_windows_header_before_dependent_head
 	g.preinclude_directives = ['#include "winapi_config.h"']
 	g.add_c_directive('crypto.rand.internal', '#include <bcrypt.h>', false)
 	g.add_c_directive('sync', '#include <synchapi.h>', false)
+	g.add_c_directive('os', '#include <shellapi.h>', false)
 	g.add_c_directive('net', '#include <winsock2.h>', false)
 	g.add_c_directive('net', '#include <ws2tcpip.h>', false)
 	g.emit_translation_unit_include_directives()
@@ -80,11 +85,13 @@ fn test_windows_translation_unit_interposes_windows_header_before_dependent_head
 	windows_index := c_code.index('#include <windows.h>')?
 	bcrypt_index := c_code.index('#include <bcrypt.h>')?
 	synchapi_index := c_code.index('#include <synchapi.h>')?
+	shellapi_index := c_code.index('#include <shellapi.h>')?
 	assert config_index < winsock_index
 	assert winsock_index < ws2tcpip_index
 	assert ws2tcpip_index < windows_index
 	assert windows_index < bcrypt_index
 	assert windows_index < synchapi_index
+	assert windows_index < shellapi_index
 	assert c_code.count('#include <windows.h>') == 1
 }
 
@@ -353,10 +360,136 @@ fn test_arena_stack_top_is_thread_local_only_in_builtin() {
 	assert !g.global_is_thread_local('g_arena_top')
 }
 
+fn test_supported_freestanding_runtimes_keep_thread_local_globals() {
+	for target_os in ['linux', 'macos'] {
+		for arch in ['amd64', 'arm64'] {
+			mut g := FlatGen.new()
+			g.target = pref.target_from(target_os, arch) or { panic(err) }
+			g.compile_defines = ['freestanding']
+			for name in ['g_arena_top', 'g_autostr_addr_state', 'g_panic_state', 'bf_native_errno_cell',
+				'bf_last_errno_cell'] {
+				g.global_modules[name] = 'builtin'
+				assert g.global_is_thread_local(name)
+				g.global_modules[name] = 'main'
+				assert !g.global_is_thread_local(name)
+			}
+			assert g.global_is_thread_local('__anon_fn_1_capture')
+		}
+	}
+	mut unsupported := FlatGen.new()
+	unsupported.target = pref.target_from('freebsd', 'amd64') or { panic(err) }
+	unsupported.compile_defines = ['freestanding']
+	unsupported.global_modules['g_arena_top'] = 'builtin'
+	assert !unsupported.global_is_thread_local('g_arena_top')
+}
+
 fn test_manual_stdlib_headers_clear_fortified_memory_macros() {
 	headers := manual_stdlib_c_headers()
 	for name in ['memcpy', 'memmove', 'memset'] {
 		assert headers.contains('#ifdef ${name}\n#undef ${name}\n#endif'), name
+	}
+}
+
+fn test_manual_stdlib_header_problem_accepts_the_embedded_header() {
+	assert manual_stdlib_header_problem(manual_c_headers_source) == ''
+	assert manual_stdlib_c_headers_error() == none
+}
+
+fn test_manual_stdlib_header_problem_reports_truncated_headers() {
+	cut := manual_c_headers_source.index('};\n#endif') or { panic('no RAND_MAX enum close') }
+	assert manual_stdlib_header_problem(manual_c_headers_source[..cut]).contains('unterminated `#ifndef RAND_MAX`')
+	assert manual_stdlib_header_problem(manual_c_headers_source[..manual_c_headers_source.len - 1]).contains('newline')
+	assert manual_stdlib_header_problem('#endif\n').contains('unmatched `#endif`')
+}
+
+fn test_manual_stdlib_header_problem_follows_preprocessor_comments_and_continuations() {
+	for text in ['/*\n#if IGNORE\n*/\n', '#if(1)\n#endif/*closed*/\n',
+		'# /* comment */ if 1\n# /* comment */ endif\n', '#i\\\nf 1\n#en\\\ndif\n',
+		'// ignored \\\n#if ignored\n', 'char* comment = "/*";\n#if 1\n#endif\n',
+		'#if 1\n#elif 2\n#else\n#if 3\n#else\n#endif\n#endif\n'] {
+		assert manual_stdlib_header_problem(text) == '', text
+	}
+	assert manual_stdlib_header_problem('#if(1)\n').contains('unterminated')
+	assert manual_stdlib_header_problem('/*\n#endif\n').contains('block comment')
+	for text in ['#else\n', '#elif 1\n', '#if 1\n#else\n#else\n#endif\n', '#if 1\n#else\n#elif 2\n#endif\n'] {
+		assert manual_stdlib_header_problem(text) != '', text
+	}
+}
+
+fn test_manual_stdlib_header_usage_matches_headerless_and_target_header_modes() {
+	mut ast := flat.FlatAst.new()
+	mut tc := types.TypeChecker.new(&ast)
+	mut prefs := pref.new_preferences()
+	prefs.target = pref.host_target()
+	assert !uses_manual_stdlib_c_headers(&ast, &tc, prefs, [], false)
+	ast.add_node(flat.Node{ kind: .module_decl, value: 'builtin' })
+	ast.add_node(flat.Node{ kind: .directive, value: 'include', typ: flat.source_type_id('<pthread.h>') })
+	assert !uses_manual_stdlib_c_headers(&ast, &tc, prefs, [], false)
+	ast.add_node(flat.Node{ kind: .directive, value: 'include', typ: flat.source_type_id('<stdio.h>') })
+	assert uses_manual_stdlib_c_headers(&ast, &tc, prefs, [], false)
+	prefs.target_libc_headers = true
+	assert !uses_manual_stdlib_c_headers(&ast, &tc, prefs, [], false)
+}
+
+fn test_manual_stdlib_header_usage_matches_include_collection() {
+	for kind in ['include', 'preinclude', 'insert'] {
+		for header in ['<stdio.h>', '"local_header.h"', 'windows <windows.h>'] {
+			mut ast := flat.FlatAst.new()
+			mut tc := types.TypeChecker.new(&ast)
+			mut prefs := pref.new_preferences()
+			prefs.target = pref.host_target()
+			ast.add_node(flat.Node{ kind: .file, value: '/project/main.v' })
+			ast.add_node(flat.Node{ kind: .module_decl, value: 'main' })
+			ast.add_node(flat.Node{ kind: .directive, value: kind, typ: flat.source_type_id(header) })
+			assert uses_manual_stdlib_c_headers(&ast, &tc, prefs, [], false) == (header != 'windows <windows.h>'
+				|| prefs.target.os == 'windows')
+			// Portable C includes retain a preprocessor guard for the target C compiler.
+			prefs.output_cross_c = true
+			assert uses_manual_stdlib_c_headers(&ast, &tc, prefs, [], false)
+			prefs.target_libc_headers = true
+			assert !uses_manual_stdlib_c_headers(&ast, &tc, prefs, [], false)
+		}
+	}
+}
+
+fn test_manual_stdlib_header_usage_resolves_native_sources_with_cli_include_dirs() {
+	root := os.join_path(os.vtmp_dir(), 'manual_header_usage_${os.getpid()}')
+	include_dir := os.join_path(root, 'includes')
+	os.mkdir_all(include_dir)!
+	defer { os.rmdir_all(root) or {} }
+	for has_include in [false, true] {
+		source := if has_include {
+			'#include <stdio.h>\n'
+		} else {
+			'int helper(void) { return 1; }\n'
+		}
+		os.write_file(os.join_path(include_dir, 'helper.c'), source)!
+		for portable in [false, true] {
+			mut ast := flat.FlatAst.new()
+			mut tc := types.TypeChecker.new(&ast)
+			mut prefs := pref.new_preferences()
+			prefs.target = pref.host_target()
+			prefs.output_cross_c = portable
+			ast.add_node(flat.Node{ kind: .file, value: os.join_path(root, 'main.v') })
+			ast.add_node(flat.Node{ kind: .module_decl, value: 'main' })
+			ast.add_node(flat.Node{ kind: .directive, value: 'include', typ: flat.source_type_id('"helper.c"') })
+			// Portable runtime helpers require compatibility headers even when the
+			// application's native source has no includes of its own.
+			assert uses_manual_stdlib_c_headers(&ast, &tc, prefs, ['-I', include_dir], false)
+			mut g := FlatGen.new()
+			g.a = &ast
+			g.tc = &tc
+			g.target = prefs.target
+			g.output_cross_c = portable
+			g.compiler_vroot = prefs.vroot
+			g.c_flags = ['-I', include_dir]
+			assert g.collect_c_directive_at(ast.nodes.len - 1, 'main', ast.nodes.last(),
+				os.join_path(root, 'main.v'), true)
+			assert g.c_directives.len == 1
+			// Both output modes leave source-local header lookup to the C compiler.
+			assert g.c_directives[0].text.contains(os.real_path(os.join_path(include_dir, 'helper.c')).replace('\\', '/'))
+			assert g.inlined_c_fns['helper'] == !has_include
+		}
 	}
 }
 
@@ -396,9 +529,31 @@ fn test_headerless_thread_runtime_can_spawn_detached_threads() {
 	mut g := FlatGen.new()
 	g.headerless_libc_preamble()
 	c_code := g.sb.str()
-	assert c_code.contains('int pthread_detach(void* thread);'), c_code
+	assert !c_code.contains('int pthread_detach(void* thread);'), c_code
 	assert c_code.contains('HANDLE handle = CreateThread(NULL, __v_thread_stack_size, __v_windows_detached_thread_start, context, 0, NULL);'), c_code
 	assert c_code.contains('pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)'), c_code
+}
+
+fn test_boehm_windows_spawn_threads_are_created_by_gc_create_thread() {
+	// Every Windows spawn thread under Boehm goes through GC_CreateThread, which registers
+	// it with the collector. Each preamble emits three spawn creates: __v_thread_spawn,
+	// __v_thread_spawn_detached and __v_thread_spawn_comparable. A partial change fails the count.
+	for preamble in ['system', 'headerless'] {
+		mut g := windows_preamble_test_gen()
+		g.compile_defines << 'gcboehm'
+		if preamble == 'system' {
+			g.system_libc_preamble()
+		} else {
+			g.headerless_libc_preamble()
+		}
+		c_code := g.sb.str()
+		assert !c_code.contains('= CreateThread(NULL'), '${preamble}: raw CreateThread spawn remains'
+		assert c_code.count('GC_CreateThread(NULL, __v_thread_stack_size') == 3, '${preamble}: ${c_code.count('GC_CreateThread(NULL, __v_thread_stack_size')} spawn creates through GC_CreateThread'
+		assert c_code.contains('HANDLE WINAPI GC_CreateThread('), preamble
+		// libgc exports the stdcall name with an underscore when built with GC_UNDERSCORE_STDCALL.
+		// Mirror gc.h's rename, so the declaration matches that export.
+		assert c_code.contains('#if defined(GC_UNDERSCORE_STDCALL)\n#define GC_CreateThread _GC_CreateThread\n#endif'), preamble
+	}
 }
 
 fn test_cross_c_system_libc_preamble_keeps_posix_environ() {
@@ -431,6 +586,20 @@ fn test_gnu_c_flags_keep_default_feature_macros() {
 	}
 }
 
+fn test_syncfs_binding_requests_linux_gnu_feature_macros() {
+	for flags in [[]string{}, ['-std=gnu11'], ['-std=c99', '-std=gnu99']] {
+		mut a := flat.FlatAst.new()
+		mut tc := types.TypeChecker.new(&a)
+		tc.fn_ret_types['C.syncfs'] = types.Type(types.int_)
+		mut g := FlatGen.new()
+		g.tc = &tc
+		g.c_flags = flags
+		g.c99_feature_test_macros()
+		c_code := g.sb.str()
+		assert c_code.contains('#if defined(__linux__) && !defined(_GNU_SOURCE)\n#define _GNU_SOURCE\n#endif'), '${flags}: ${c_code}'
+	}
+}
+
 fn test_headerless_pthread_fallback_respects_darwin_type_guards() {
 	mut g := FlatGen.new()
 	g.headerless_libc_preamble()
@@ -444,33 +613,57 @@ fn test_headerless_pthread_fallback_respects_darwin_type_guards() {
 	assert c_code.contains('typedef __darwin_pthread_key_t pthread_key_t;'), c_code
 	assert c_code.contains('#define PTHREAD_MUTEX_INITIALIZER { 0x32AAABA7, { 0 } }'), c_code
 	assert c_code.contains('#define PTHREAD_ONCE_INIT { 0x30B1BCBA, { 0 } }'), c_code
-	assert c_code.contains('int pthread_once(pthread_once_t* once_control, void (*init_routine)(void));'), c_code
-	assert c_code.contains('int pthread_equal(pthread_t t1, pthread_t t2);'), c_code
+	assert !c_code.contains('int pthread_once(pthread_once_t* once_control, void (*init_routine)(void));'), c_code
+	assert !c_code.contains('int pthread_equal(pthread_t t1, pthread_t t2);'), c_code
 	assert c_code.contains('pthread_equal(a.handle, b.handle) != 0'), c_code
 }
 
-fn test_headerless_libc_preamble_declares_printf_for_cached_test_harnesses() {
+fn test_headerless_darwin_pthread_storage_matches_the_sdk() ! {
+	$if !macos {
+		return
+	}
+	mut g := FlatGen.new()
+	g.headerless_darwin_pthread_storage()
+	mut source := '#include <pthread.h>\n'
+	pthread_types := ['pthread_attr_t', 'pthread_mutex_t', 'pthread_cond_t', 'pthread_rwlock_t',
+		'pthread_rwlockattr_t', 'pthread_condattr_t', 'pthread_once_t']
+	for typ in pthread_types {
+		source += '#define ${typ} v_test_${typ}\n'
+	}
+	source += g.sb.str()
+	for typ in pthread_types {
+		source += '#undef ${typ}\n'
+		source += '_Static_assert(sizeof(v_test_${typ}) == sizeof(${typ}), "${typ} size");\n'
+		source += '_Static_assert(_Alignof(v_test_${typ}) == _Alignof(${typ}), "${typ} alignment");\n'
+	}
+	root := os.join_path(os.vtmp_dir(), 'darwin_pthread_storage_${os.getpid()}')
+	os.mkdir_all(root)!
+	defer { os.rmdir_all(root) or {} }
+	path := os.join_path(root, 'storage.c')
+	os.write_file(path, source)!
+	for arch in ['arm64', 'x86_64'] {
+		result := os.exec(['cc', '-arch', arch, '-std=c11', '-fsyntax-only', path])
+		assert result.exit_code == 0, '${arch}: ${result.output}'
+	}
+}
+
+fn test_headerless_libc_preamble_leaves_library_prototypes_to_v_bindings() {
 	mut g := FlatGen.new()
 	g.headerless_libc_preamble()
 	c_code := g.sb.str()
-	assert c_code.contains('int printf(const char* format, ...);'), c_code
-	assert c_code.contains('void perror(const char* message);'), c_code
-	assert c_code.contains('void* memchr(const void* s, int c, size_t n);'), c_code
-	assert c_code.contains('DWORD WINAPI TlsAlloc(void);'), c_code
-	assert c_code.contains('void* WINAPI TlsGetValue(DWORD index);'), c_code
-	assert c_code.contains('BOOL WINAPI TlsSetValue(DWORD index, void* value);'), c_code
-	assert c_code.contains('void* WINAPI GetModuleHandleA(const char* module_name);'), c_code
-	assert c_code.contains('void* WINAPI GetProcAddress(void* module, const char* proc_name);'), c_code
+	assert !c_code.contains('int printf(const char* format, ...);'), c_code
+	assert !c_code.contains('void perror(const char* message);'), c_code
+	assert !c_code.contains('void* memchr(const void* s, int c, size_t n);'), c_code
 	assert !c_code.contains('DWORD WINAPI FlsAlloc('), c_code
 	assert !c_code.contains('void* WINAPI FlsGetValue('), c_code
 	assert !c_code.contains('BOOL WINAPI FlsSetValue('), c_code
 }
 
-fn test_headerless_libc_preamble_declares_qsort_for_generated_sort_helpers() {
+fn test_headerless_libc_preamble_keeps_qsort_callback_type() {
 	mut g := FlatGen.new()
 	g.headerless_libc_preamble()
 	c_code := g.sb.str()
-	assert c_code.contains('void qsort(void* base, size_t items, size_t item_size, int (*cb)(const void*, const void*));'), c_code
+	assert c_code.contains('typedef int (*qsort_callback_func)(const void*, const void*);'), c_code
 }
 
 fn test_target_libc_preamble_uses_target_header_declarations() {
@@ -540,8 +733,25 @@ fn test_target_libc_preamble_emits_pthread_runtime_when_threads_are_used() {
 	assert c_code.contains('static void* __v_thread_join(')
 	assert c_code.contains('pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED)')
 	assert c_code.contains('pthread_equal(a.handle, b.handle) != 0')
-	assert c_code.contains('void* p = GC_MALLOC_UNCOLLECTABLE(size);')
-	assert c_code.contains('GC_FREE(ptr);')
+	assert c_code.contains('void* p = v_gc_malloc_uncollectable(size);')
+	assert c_code.contains('v_gc_free(ptr);')
+}
+
+fn test_object_file_boehm_declares_gc_helpers_before_thread_allocation() {
+	mut g := FlatGen.new()
+	g.compile_defines = ['gcboehm']
+	g.set_object_file_mode(true)
+	g.needs_thread_runtime = true
+	g.preamble()
+	c_code := g.sb.str()
+	alloc := c_code.index('static void* __v_thread_alloc(') or { -1 }
+	assert alloc >= 0
+	// The helper definitions are embedded as `static` in object-file mode, so their
+	// prototypes must be `static` too and must precede the first call site.
+	alloc_decl := c_code.index('static void* v_gc_malloc_uncollectable(size_t size);') or { -1 }
+	assert alloc_decl >= 0 && alloc_decl < alloc
+	free_decl := c_code.index('static void v_gc_free(void* ptr);') or { -1 }
+	assert free_decl >= 0 && free_decl < alloc
 }
 
 fn test_vinix_target_libc_thread_runtime_uses_freestanding_pthread_abi() {
@@ -622,10 +832,10 @@ fn test_libc_compat_gettid_supports_s390x() {
 	assert c_code.contains('#elif defined(__s390x__)\n#define SYS_gettid 236'), c_code
 }
 
-fn test_headerless_libc_preamble_suppresses_its_mach_timebase_declaration() {
+fn test_headerless_libc_preamble_uses_v_mach_timebase_declaration() {
 	mut g := FlatGen.new()
 	g.headerless_libc_preamble()
-	assert !g.should_emit_c_extern_decl('mach_timebase_info')
+	assert g.should_emit_c_extern_decl('mach_timebase_info')
 	// Compiler builtins never get a prototype; clang rejects redeclaring them.
 	assert !g.should_emit_c_extern_decl('__atomic_fetch_add')
 	assert !g.should_emit_c_extern_decl('__builtin_expect')
@@ -655,7 +865,9 @@ fn test_builtin_abi_decls_reuse_tcc_x64_stdatomic_fence_declaration() {
 	c_code := g.sb.str()
 	assert c_code.contains('#if defined(_WIN32) && (defined(__TINYC__) || (defined(_MSC_VER) && !defined(__clang__)))\n/* V atomic.h supplies atomic_thread_fence on Windows TCC and MSVC. */')
 	assert c_code.contains('#define atomic_thread_fence(order) __atomic_thread_fence(order)')
-	assert !c_code.contains('extern void __atomic_thread_fence(int order);')
+	assert c_code.contains('#elif defined(__TINYC__) && (defined(__FreeBSD__) || defined(__OpenBSD__)) && defined(__x86_64__)\n#if !defined(atomic_thread_fence) && !defined(__atomic_thread_fence)\nextern void __atomic_thread_fence(int order);')
+	// a <stdatomic.h> included first already defines the macro; defining it again is a warning
+	assert c_code.contains('#elif !defined(atomic_thread_fence)\n#define atomic_thread_fence(order) __atomic_thread_fence(order)')
 }
 
 fn test_map_equality_fallback_does_not_infer_value_type_from_size() {
@@ -670,7 +882,7 @@ fn test_map_equality_fallback_does_not_infer_value_type_from_size() {
 fn test_builtin_heap_tracking_fallbacks_do_not_redefine_user_hooks() {
 	mut fallback := FlatGen.new()
 	fallback.heap_tracking_fallback_decls()
-	assert fallback.sb.str().contains('__attribute__((weak)) void vheap_alloc')
+	assert fallback.sb.str().contains('V_WEAK void vheap_alloc')
 
 	mut tracked := FlatGen.new()
 	tracked.set_track_heap(true)
@@ -688,6 +900,22 @@ fn test_system_libc_headers_make_stdatomic_compatible_with_gnu_objective_c() {
 	compat_guard := '#if defined(__OBJC__) && defined(__GNUC__) && !defined(__clang__)'
 	assert c_code.contains('${compat_guard}\n#define _Atomic volatile\n#endif\n#include <stdatomic.h>')
 	assert c_code.contains('#include <stdatomic.h>\n${compat_guard}\n#undef _Atomic\n#endif')
+}
+
+fn test_system_libc_headers_provide_posix_file_lock_flags() ! {
+	$if windows || freestanding {
+		return
+	}
+	mut g := FlatGen.new()
+	g.compiler_vroot = @VEXEROOT
+	g.system_libc_headers()
+	dir := os.join_path(os.vtmp_dir(), 'system_file_lock_headers_${os.getpid()}')
+	os.mkdir_all(dir)!
+	defer { os.rmdir_all(dir) or {} }
+	source := os.join_path(dir, 'lock.c')
+	os.write_file(source, g.sb.str() + '\nint (*lock_file)(int, int) = flock;\nint main(void) { return (LOCK_EX | LOCK_NB | LOCK_SH | LOCK_UN) == 0; }\n')!
+	compiled := os.exec(['cc', '-D_GNU_SOURCE=1', '-std=gnu11', '-Werror', '-fsyntax-only', source])
+	assert compiled.exit_code == 0, compiled.output
 }
 
 fn test_system_libc_headers_leave_the_msvc_only_headers_to_the_c_preprocessor() {
@@ -743,4 +971,255 @@ fn test_system_libc_headers_do_not_depend_on_the_c_compiler_v_was_generated_for(
 		only_there := reference.filter(it !in includes)
 		assert only_here.len == 0 && only_there.len == 0, '-cc ${ccompiler} emits ${only_here} but the msvc spelling emits ${only_there} instead'
 	}
+}
+
+fn test_manual_windows_crt_declares_compiler_environment_setup() {
+	headers := manual_stdlib_c_headers()
+	declaration := 'V_CRT_LINKAGE int V_CRT_CALL _putenv_s(const char *name, const char *value);'
+	assert headers.contains(declaration)
+	mut g := windows_preamble_test_gen()
+	g.compiler_vexe_env_setup = true
+	g.compiler_vexe = 'C:/v/v.exe'
+	g.compiler_vroot = 'C:/v'
+	g.gen_compiler_vexe_env_setup()
+	assert g.sb.str().contains('_putenv_s("VEXE", v3_vexe);')
+}
+
+fn test_manual_header_preflight_matches_portable_no_builtin_and_object_generation() {
+	for portable in [false, true] {
+		for no_builtin in [false, true] {
+			for object_file_mode in [false, true] {
+				for target_libc_headers in [false, true] {
+					mut ast := flat.FlatAst.new()
+					mut tc := types.TypeChecker.new(&ast)
+					mut prefs := pref.new_preferences()
+					prefs.target = pref.host_target()
+					prefs.output_cross_c = portable
+					prefs.no_builtin = no_builtin
+					prefs.target_libc_headers = target_libc_headers
+					expected := !target_libc_headers && (portable || no_builtin || object_file_mode)
+					assert uses_manual_stdlib_c_headers(&ast, &tc, prefs, [], object_file_mode) == expected
+					mut g := FlatGen.new()
+					g.a = &ast
+					g.tc = &tc
+					g.set_target(prefs.target)
+					g.set_target_libc_headers(target_libc_headers)
+					g.set_output_cross_c(portable)
+					g.set_no_builtin(no_builtin)
+					g.set_object_file_mode(object_file_mode)
+					g.preamble()
+					assert g.sb.str().contains('#define V_MANUAL_STDLIB_HEADERS 1') == expected
+				}
+			}
+		}
+	}
+}
+
+fn test_arm32_output_undefines_tinycc_identifier_macros() {
+	mut g := FlatGen.new()
+	g.set_target(pref.target_from('linux', 'amd64')!)
+	g.undef_target_identifier_macros()
+	assert g.sb.len == 0, '64-bit output is unchanged'
+	g.set_target(pref.target_from('linux', 'arm32')!)
+	g.undef_target_identifier_macros()
+	assert g.sb.str() == '#undef arm\n#undef arm_elf\n'
+	$if !macos && !linux {
+		return
+	}
+	clang := os.find_abs_path_of_executable('clang') or { return }
+	root := os.join_path(os.vtmp_dir(), 'arm32_identifier_macros_${os.getpid()}')
+	os.mkdir_all(root)!
+	defer { os.rmdir_all(root) or {} }
+	source := os.join_path(root, 'main.v')
+	c_file := os.join_path(root, 'main.c')
+	os.write_file(source, 'fn main() {\n\tarm := 3\n\tarm_elf := 4\n\tprintln(arm + arm_elf)\n}\n')!
+	generated := os.exec([@VEXE, '-nocache', '-gc', 'none', '-os', 'linux', '-arch', 'arm32', '-cross',
+		'-d', 'v3_headerless_bootstrap', '-o', c_file, source])
+	assert generated.exit_code == 0, generated.output
+	// TinyCC predefines both macros on 32-bit ARM.
+	checked := os.exec([clang, '-target', 'armv7-unknown-linux-gnueabihf', '-std=c99', '-fsyntax-only',
+		'-Wno-everything', '-Darm=1', '-Darm_elf=1', c_file])
+	assert checked.exit_code == 0, checked.output
+}
+
+fn test_x86_64_sdk_symbols_are_only_written_for_macos_and_portable_c() {
+	mut g := FlatGen.new()
+	g.set_target(pref.target_from('macos', 'amd64') or { panic(err) })
+	assert (g.c_extern_darwin_x64_symbol('stat') or { '' }) == '_stat$INODE64'
+	// arm64 output gets the same text; the C preprocessor picks the plain prototype.
+	g.set_target(pref.target_from('macos', 'arm64') or { panic(err) })
+	assert (g.c_extern_darwin_x64_symbol('readdir') or { '' }) == '_readdir$INODE64'
+	assert g.c_extern_darwin_x64_symbol('closedir') == none
+	g.set_target(pref.target_from('linux', 'amd64') or { panic(err) })
+	assert g.c_extern_darwin_x64_symbol('stat') == none
+	// A portable snapshot such as vc/v.c is compiled on Intel Macs too.
+	g.output_cross_c = true
+	assert (g.c_extern_darwin_x64_symbol('stat') or { '' }) == '_stat$INODE64'
+	g.output_cross_c = false
+	g.set_target(pref.target_from('ios', 'arm64') or { panic(err) })
+	assert g.c_extern_darwin_x64_symbol('stat') == none
+}
+
+// The table is checked against the installed SDK: its headers have to link every
+// available function to the listed symbol on x86_64.
+fn test_x86_64_sdk_symbol_table_matches_the_installed_sdk() {
+	$if !macos {
+		return
+	}
+	dir := os.join_path(os.vtmp_dir(), 'darwin_x64_sdk_${os.getpid()}')
+	os.mkdir_all(dir)!
+	defer { os.rmdir_all(dir) or {} }
+	// Query the compiler's SDK, which may differ from the running macOS version.
+	version_source := os.join_path(dir, 'sdk_version.c')
+	os.write_file(version_source, '#include <AvailabilityMacros.h>\nV_DARWIN_SDK_MAX __MAC_OS_X_VERSION_MAX_ALLOWED\n')!
+	version := cmdexec.run('cc', ['-arch', 'x86_64', '-E', '-P', version_source])
+	assert version.exit_code == 0, version.output
+	assert version.output.contains('V_DARWIN_SDK_MAX '), version.output
+	sdk_version := version.output.all_after('V_DARWIN_SDK_MAX ').trim_space().int()
+	assert sdk_version > 0, version.output
+	mut sdk_symbols := map[string]string{}
+	for name, symbol in c_darwin_x64_sdk_symbols {
+		// These dirent APIs were added in the macOS 26.4 SDK. Older SDKs still
+		// validate every other entry instead of failing on undeclared names.
+		if sdk_version < 260400 && name in ['fdscandir', 'fdscandir_b', 'scandirat', 'scandirat_b'] {
+			continue
+		}
+		sdk_symbols[name] = symbol
+	}
+	mut code := ''
+	for header in ['dirent.h', 'fts.h', 'ftw.h', 'glob.h', 'stdlib.h', 'syslog.h', 'unistd.h',
+		'sys/mount.h', 'sys/select.h', 'sys/stat.h'] {
+		code += '#include <${header}>\n'
+	}
+	code += 'void* v_sdk_symbols[] = {\n'
+	for name, _ in sdk_symbols {
+		code += '\t(void*)&${name},\n'
+	}
+	code += '};\n'
+	source := os.join_path(dir, 'sdk.c')
+	object := os.join_path(dir, 'sdk.o')
+	os.write_file(source, code)!
+	build := cmdexec.run('cc', ['-arch', 'x86_64', '-w', '-c', '-o', object, source])
+	assert build.exit_code == 0, build.output
+	result := cmdexec.run('nm', ['-u', object])
+	assert result.exit_code == 0, result.output
+	symbols := result.output.split_into_lines().map(it.trim_space())
+	for name, symbol in sdk_symbols {
+		assert symbol in symbols, '${name}: ${symbols}'
+	}
+}
+
+fn test_freestanding_threads_use_canonical_kernel_runtime() {
+	for target in ['linux:amd64', 'linux:arm64', 'macos:amd64'] {
+		for preamble in ['system', 'headerless', 'target'] {
+			mut g := FlatGen.new()
+			parts := target.split(':')
+			g.target = pref.target_from(parts[0], parts[1]) or { panic(err) }
+			g.compile_defines = ['freestanding']
+			g.needs_thread_runtime = true
+			match preamble {
+				'system' { g.system_libc_preamble() }
+				'headerless' { g.headerless_thread_runtime() }
+				else { g.target_libc_thread_runtime() }
+			}
+			code := g.sb.str()
+			assert code.contains('v_bare_thread_create(start, arg,'), preamble
+			assert code.contains('v_bare_thread_join(thread.handle)'), preamble
+			assert code.contains('v_bare_thread_detach(thread.handle)'), preamble
+			assert !code.contains('pthread_create'), preamble
+			assert !code.contains('return (void*)0;'), preamble
+		}
+	}
+}
+
+fn test_freestanding_macos_arm_and_shared_host_keep_real_pthreads() {
+	for target in ['macos:amd64:shared', 'linux:amd64:shared', 'macos:arm64:standalone'] {
+		parts := target.split(':')
+		mut g := FlatGen.new()
+		g.target = pref.target_from(parts[0], parts[1]) or { panic(err) }
+		g.compile_defines = ['freestanding']
+		if parts[2] == 'shared' { g.compile_defines << 'v_bare_no_startup' }
+		g.needs_thread_runtime = true
+		g.system_libc_preamble()
+		code := g.sb.str()
+		assert code.contains('pthread_create(&result.handle,'), target
+		assert code.contains('pthread_join(thread.handle,'), target
+		assert !code.contains('v_bare_thread_create'), target
+	}
+}
+
+fn test_unsupported_freestanding_thread_runtime_is_consistent_and_keeps_vinix() {
+	for preamble in ['system', 'headerless', 'target'] {
+		for target in ['freebsd', 'linux'] {
+			mut g := FlatGen.new()
+			g.target = pref.target_from(target, if target == 'linux' { 'riscv64' } else { 'amd64' }) or { panic(err) }
+			g.compile_defines = ['freestanding']
+			g.needs_thread_runtime = true
+			match preamble {
+				'system' { g.system_libc_preamble() }
+				'headerless' { g.headerless_thread_runtime() }
+				else { g.target_libc_thread_runtime() }
+			}
+			code := g.sb.str()
+			assert code.contains('#error "V spawn is unsupported'), '${target}: ${preamble}'
+			assert !code.contains('pthread_create'), '${target}: ${preamble}'
+		}
+	}
+	mut kernel := FlatGen.new()
+	kernel.target = pref.target_from('vinix', 'amd64') or { panic(err) }
+	kernel.compile_defines = ['freestanding']
+	assert !kernel.unsupported_freestanding_threads()
+}
+
+fn test_preamble_defines_c23_null_pointer_macro() {
+	mut g := FlatGen.new()
+	g.a = &flat.FlatAst{}
+	g.target = pref.host_target()
+	g.preamble()
+	c_code := g.sb.str()
+	assert c_code.contains('#define V_NULL nullptr'), c_code
+	assert c_code.contains('#define V_NULL ((void*)0)'), c_code
+	assert c_code.contains('#define V_NULL 0'), c_code
+	assert c_code.contains('__cplusplus >= 201103L'), c_code
+	assert c_code.contains('__STDC_VERSION__ >= 202311L'), c_code
+}
+
+fn test_preamble_defines_version_keyed_compat_macros() {
+	mut g := FlatGen.new()
+	g.a = &flat.FlatAst{}
+	g.target = pref.host_target()
+	g.preamble()
+	c_code := g.sb.str()
+	assert c_code.contains('#define V_ALIGNOF(x) _Alignof(x)'), c_code
+	assert c_code.contains('#define V_ALIGNOF(x) alignof(x)'), c_code
+	assert c_code.contains('#define V_ALIGNOF(x) __alignof(x)'), c_code
+	assert c_code.contains('#define V_ALIGNOF(x) __alignof__(x)'), c_code
+	assert c_code.contains('__STDC_VERSION__ >= 201112L'), c_code
+	assert c_code.contains('#define inline'), c_code
+	assert c_code.contains('#define V_WEAK __attribute__((weak))'), c_code
+	assert c_code.contains('#define V_NOINLINE __attribute__((noinline))'), c_code
+	assert c_code.contains('#define V_WEAK') && c_code.contains('#define V_NOINLINE'), c_code
+}
+
+fn test_preamble_thread_local_macro_preserves_compiler_fallbacks() {
+	mut g := FlatGen.new()
+	g.a = &flat.FlatAst{}
+	g.target = pref.host_target()
+	g.preamble()
+	c_code := g.sb.str()
+	assert c_code.contains('#define V_THREAD_LOCAL thread_local'), c_code
+	assert c_code.contains('#define V_THREAD_LOCAL __declspec(thread)'), c_code
+	assert c_code.contains('#define V_THREAD_LOCAL _Thread_local'), c_code
+	assert c_code.contains('#define V_THREAD_LOCAL __thread'), c_code
+	assert c_code.contains('!defined(__TINYC__)'), c_code
+}
+
+fn test_alignment_macro_preserves_gnu_preferred_alignment() {
+	mut g := FlatGen.new()
+	g.a = &flat.FlatAst{}
+	g.target = pref.host_target()
+	g.preamble()
+	block := g.sb.str().all_after('#if !defined(V_ALIGNOF)').all_before('#if !defined(V_WEAK)')
+	assert block.index('#define V_ALIGNOF(x) __alignof__(x)')? < block.index('#define V_ALIGNOF(x) _Alignof(x)')?
+	assert block.contains('#if defined(__GNUC__) || defined(__clang__)'), block
 }

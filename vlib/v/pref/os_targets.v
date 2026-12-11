@@ -38,9 +38,10 @@ pub fn host_os_name() string {
 // https://github.com/vlang/v/issues/29744 .
 const first_tcc_unloadable_darwin_release = 27
 
-// host_rejects_tcc_executables reports whether executables that TCC links for this
-// machine can start with corrupted global variables, so V must not pick TCC by
-// itself. An explicit `-cc tcc` is still honored.
+// host_rejects_tcc_executables reports whether this Darwin release was affected
+// by the historical TinyCC Mach-O zero-fill bug. Retained for compatibility;
+// compiler selection no longer consults this version check. Fixed TCC bundles
+// can run on these releases.
 pub fn host_rejects_tcc_executables() bool {
 	$if macos {
 		return darwin_release_rejects_tcc_executables(os.uname().release)
@@ -96,7 +97,8 @@ fn os_is_bsd_target(this_os string) bool {
 // They take precedence over known_arch_names when a suffix is read, because `wasm` spells
 // both a backend and an architecture and AGENTS.md documents `*.wasm.v` as the WASM backend
 // split. Reading it as an architecture instead both hides the file from `-b wasm` and makes
-// every native host skip it as foreign.
+// every native host skip it as foreign. `arm64` is deliberately absent: `foo_test.arm64.v`
+// names an architecture, while the native backend is spelled `native` in a file name.
 pub const known_backend_suffixes = ['c', 'js', 'native', 'wasm']
 
 // suffix_is_backend_name reports whether a `.<name>.v` suffix names a backend.

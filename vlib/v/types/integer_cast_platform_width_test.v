@@ -1,6 +1,5 @@
 module types
 
-import os
 import v.parser
 import v.pref
 
@@ -10,13 +9,10 @@ struct IntegerCastDiagnostics {
 }
 
 fn check_integer_cast_platform_source(source string) IntegerCastDiagnostics {
-	path := os.join_path(os.vtmp_dir(), 'integer_cast_platform_${os.getpid()}.v')
-	os.write_file(path, source) or { panic(err) }
-	defer {
-		os.rm(path) or {}
-	}
+	path := 'integer_cast_platform.v'
 	mut p := parser.Parser.new(pref.new_preferences())
-	mut a := p.parse_file(path)
+	p.keep_source_texts = true
+	mut a := p.parse_text(path, source)
 	mut tc := TypeChecker.new(a)
 	tc.collect(a)
 	tc.diagnostic_files[path] = true
@@ -87,5 +83,25 @@ fn test_int_literal_cast_overflow_warnings_follow_the_target_width() {
 			assert result.warnings.len == 1, '${bits}: ${literal}: ${result.warnings}'
 			assert result.warnings[0].msg == 'value `${literal}` overflows `int`, this will be considered hard error soon'
 		}
+	}
+}
+
+fn test_platform_integer_shifts_use_target_width_and_preserve_c_int_width() {
+	saved_bits := platform_int_bits()
+	defer { set_platform_int_bits(saved_bits) }
+	for bits in [32, 64] {
+		set_platform_int_bits(bits)
+		for typ in ['int', 'uint', 'Count'] {
+			valid := check_integer_cast_platform_source('type Count = int
+fn main() { _ = ${typ}(1) << ${bits - 1} }')
+			assert valid.errors.len == 0, valid.errors.str()
+			invalid := check_integer_cast_platform_source('type Count = int
+fn main() { _ = ${typ}(1) << ${bits} }')
+			assert invalid.errors.any(it.msg.contains('maximum: ${bits - 1} bits')), invalid.errors.str()
+		}
+		translated := check_integer_cast_platform_source('@[translated]
+module main
+fn main() { _ = int(1) << 32 }')
+		assert translated.errors.any(it.msg.contains('maximum: 31 bits')), translated.errors.str()
 	}
 }

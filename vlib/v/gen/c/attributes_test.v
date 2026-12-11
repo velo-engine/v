@@ -1,5 +1,7 @@
 module c
 
+import os
+import v.cmdexec
 import v.flat
 import v.token
 import v.types
@@ -35,8 +37,8 @@ fn test_noinline_attribute_is_preserved_for_generic_specialization() {
 
 	assert g.fn_decl_c_attribute(template_id) == ''
 	assert g.fn_decl_c_attribute(specialization_id) == ''
-	assert g.fn_decl_inlining_prefix(template_id) == '__attribute__((noinline)) '
-	assert g.fn_decl_inlining_prefix(specialization_id) == '__attribute__((noinline)) '
+	assert g.fn_decl_inlining_prefix(template_id) == 'V_NOINLINE '
+	assert g.fn_decl_inlining_prefix(specialization_id) == 'V_NOINLINE '
 
 	g.ccompiler = 'msvc'
 	assert g.fn_decl_c_attribute(specialization_id) == ''
@@ -72,8 +74,7 @@ fn test_naked_attribute_is_emitted_for_every_c_compiler_but_msvc() {
 
 	assert g.fn_decl_naked_prefix(naked) == '__attribute__((naked)) '
 	assert g.fn_decl_naked_prefix(ordinary) == ''
-	// The attribute belongs before the declarator, so it must not also join the
-	// `_constructor`/`_destructor` group that is written after the parameter list.
+	// Body generation tracks the naked prefix separately from lifecycle attributes.
 	assert g.fn_decl_c_attribute(naked) == ''
 
 	g.ccompiler = 'clang'
@@ -82,4 +83,67 @@ fn test_naked_attribute_is_emitted_for_every_c_compiler_but_msvc() {
 	// no inline assembly for a naked body to hold in the first place.
 	g.ccompiler = 'msvc'
 	assert g.fn_decl_naked_prefix(naked) == ''
+}
+
+fn test_constructor_and_destructor_attributes_precede_function_declarators() {
+	mut g := cgen_attribute_test_gen()
+	pos := token.new_span(1, 20, 40)
+	source := g.a.add_node(flat.Node{ kind: .fn_decl, value: 'hook', pos: pos })
+	specialized := g.a.add_node(flat.Node{ kind: .fn_decl, value: 'hook_T_int', pos: pos })
+	g.a.specialized_fn_nodes[int(specialized)] = true
+	for attrs in [['_constructor'], ['_destructor'], ['_constructor', '_destructor']] {
+		g.decl_attrs[int(source)] = attrs
+		g.decl_attrs_by_source_position[flat_fn_source_position_key(g.a.nodes[int(source)])] = attrs
+		expected := '__attribute__((${attrs.map(it.trim_left('_')).join(', ')})) '
+		for compiler in ['gcc', 'clang', 'tcc'] {
+			g.ccompiler = compiler
+			assert g.fn_decl_c_attribute(source) == expected
+			assert g.fn_decl_c_attribute(specialized) == expected
+			assert g.fn_decl_c_attribute(flat.empty_node) == ''
+		}
+		g.ccompiler = 'msvc'
+		assert g.fn_decl_c_attribute(source) == ''
+		assert g.fn_decl_c_attribute(specialized) == ''
+	}
+}
+
+fn test_exported_constructor_and_destructor_compile_and_run() {
+	root := os.join_path(os.vtmp_dir(), 'cgen_lifecycle_attributes_${os.getpid()}')
+	module_dir := os.join_path(root, 'policyhost')
+	os.mkdir_all(module_dir)!
+	defer { os.rmdir_all(root) or {} }
+	source_path := os.join_path(root, 'main.v')
+	program := os.join_path(root, 'program')
+	c_path := '${program}.c'
+	os.write_file(source_path, 'import policyhost
+fn main() { policyhost.run() }
+')!
+	os.write_file(os.join_path(module_dir, 'core.c.v'), "module policyhost
+fn C.puts(&char) int
+@[export: 'remember_environment'; _constructor]
+fn remember_caller_environment() { C.puts(c'constructor') }
+@[export: 'release_environment'; _destructor]
+fn release_caller_environment() { C.puts(c'destructor') }
+pub fn run() { C.puts(c'main') }
+")!
+	// Name a GCC-style compiler: `-cc msvc`, which the MSVC CI jobs pass in VFLAGS,
+	// writes no lifecycle attributes.
+	compiler := os.find_abs_path_of_executable('gcc') or {
+		os.find_abs_path_of_executable('clang') or { '' }
+	}
+	result := if compiler.len > 0 {
+		cmdexec.run(@VEXE, ['-gc', 'none', '-cc', compiler, '-b', 'c', '-o', program, 'run',
+			source_path])
+	} else {
+		cmdexec.run(@VEXE, ['-gc', 'none', '-cc', 'gcc', '-o', c_path, source_path])
+	}
+	assert result.exit_code == 0, result.output
+	source := os.read_file(c_path)!
+	assert source.contains('__attribute__((constructor)) void policyhost__remember_caller_environment(void) {')
+	assert source.contains('__attribute__((destructor)) void policyhost__release_caller_environment(void) {')
+	assert !source.contains('(void) __attribute__((constructor)) {')
+	assert !source.contains('(void) __attribute__((destructor)) {')
+	if compiler.len > 0 {
+		assert result.output == 'constructor\nmain\ndestructor\n'
+	}
 }

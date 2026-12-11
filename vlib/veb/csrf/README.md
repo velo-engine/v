@@ -20,7 +20,7 @@ isn't vulnerable to CSRF-attacks.
 
 To enable CSRF-protection for your veb app you must embed the `CsrfContext` struct
 on your `Context` struct. You must also provide configuration options
-(see [configuration & security](#configuration--security-considerations)).
+(see [configuration and security](#configuration-and-security-considerations)).
 
 **Example:**
 
@@ -158,12 +158,14 @@ fn (app &App) index(mut ctx) veb.Result {
 
 ### Clearing the anti-CSRF token
 
-If you want to remove the anti-CSRF token and the cookie header you can call `clear_csrf_token`
+To clear the anti-CSRF cookie, call `clear_csrf_token` with the user context.
+The cookie expires immediately with `Max-Age=0`, using `ctx.config.cookie_name`
+and `ctx.config.cookie_path` to match the original cookie.
 
 **Example:**
 
 ```v ignore
-ctx.clear_csrf_token()
+ctx.clear_csrf_token(mut ctx)
 ```
 
 ## How it works
@@ -184,7 +186,7 @@ See [client side CSRF][client-side-csrf] for more information.
 
 This is a high level overview of the implementation.
 
-## Configuration & Security Considerations
+## Configuration and Security Considerations
 
 ### The secret key
 

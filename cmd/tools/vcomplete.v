@@ -40,6 +40,7 @@
 module main
 
 import os
+import v.pref
 
 const auto_complete_shells = ['bash', 'fish', 'zsh', 'powershell'] // list of supported shells
 
@@ -119,6 +120,7 @@ const auto_complete_commands = [
 	'tool',
 	'tracev',
 	'up',
+	'verify',
 	'watch',
 	'where',
 	'wipe-cache',
@@ -143,7 +145,6 @@ const auto_complete_commands = [
 	'version',
 	'run',
 	'build',
-	'build-module',
 	'missdoc',
 	'mod',
 ]
@@ -158,6 +159,7 @@ const auto_complete_flags = [
 	'-arch',
 	'-assert',
 	'-show-timings',
+	'-show-instructions',
 	'-show-asserts',
 	'-check-syntax',
 	'-check',
@@ -242,7 +244,6 @@ const auto_complete_flags = [
 	'-dump-files',
 	'-dump-defines',
 	'-experimental',
-	'-usecache',
 	'-use-os-system-to-run',
 	'-macosx-version-min',
 	'-nocache',
@@ -272,6 +273,11 @@ const auto_complete_flags = [
 	'-thread-stack-size',
 	'-cc',
 	'-c++',
+	'-std',
+	'-c-extensions',
+	'-cxx-std',
+	'-error-c-std-downgrade',
+	'-strict-c',
 	'-checker-match-exhaustive-cutoff-limit',
 	'-o',
 	'-output',
@@ -286,7 +292,6 @@ const auto_complete_flags = [
 	'-cmain',
 	'-line-info',
 	'-check-unused-fn-args',
-	'-check-return',
 	'-use-coroutines',
 ]
 const auto_complete_flags_cover = [
@@ -566,6 +571,25 @@ fn nearest_path_or_root(path string) string {
 	return fixed_path
 }
 
+fn completing_command(parts []string) bool {
+	mut i := 1
+	for i < parts.len - 1 {
+		part := parts[i]
+		if part == '--' {
+			return false
+		}
+		if part.starts_with('-') {
+			i += if pref.option_may_consume_value(part) { 2 } else { 1 }
+		} else if part == 'help' || part == '' {
+			i++
+		} else {
+			return false
+		}
+	}
+	// An option value is completed as a path, even when it matches a command prefix.
+	return i == parts.len - 1
+}
+
 // auto_complete_request returns a list of completions resolved from a full argument list.
 fn auto_complete_request(args []string) []string {
 	// Using space will ensure a uniform input in cases where the shell
@@ -667,7 +691,7 @@ fn auto_complete_request(args []string) []string {
 			if list.len == 1 && part == list[0] {
 				list.clear()
 			}
-		} else {
+		} else if completing_command(parts) {
 			match part {
 				'help' { // 'v help <tab>' -> top level commands except "help".
 					list = auto_complete_commands.filter(it != part && it != 'complete')

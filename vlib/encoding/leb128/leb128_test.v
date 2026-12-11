@@ -1,5 +1,4 @@
 import encoding.leb128
-import encoding.hex
 
 struct PairU {
 	value   u64
@@ -12,21 +11,42 @@ struct PairI {
 }
 
 fn test_basic() {
-	assert leb128.encode_u64(624485) == [u8(0xe5), 0x8e, 0x26]
-	uval, ulen := leb128.decode_u64([u8(0xe5), 0x8e, 0x26])
+	unsigned_bytes := [u8(0xe5), 0x8e, 0x26]
+	assert leb128.encode_u64(624485) == unsigned_bytes
+	uval, ulen := leb128.decode_u64(unsigned_bytes)
 	assert uval == 624485, 'val, _ := leb128.decode_u64([u8(0xe5), 0x8e, 0x26]) == 624486'
 	assert ulen == 3, '_, len := leb128.decode_u64([u8(0xe5), 0x8e, 0x26]) == 3'
-	assert leb128.encode_i64(-123456) == [u8(0xc0), 0xbb, 0x78]
-	sval, slen := leb128.decode_i64([u8(0xc0), 0xbb, 0x78])
+	signed_bytes := [u8(0xc0), 0xbb, 0x78]
+	assert leb128.encode_i64(-123456) == signed_bytes
+	sval, slen := leb128.decode_i64(signed_bytes)
 	assert sval == -123456, 'val, _ := leb128.decode_i64([u8(0xc0), 0xbb, 0x78]) == -123456'
 	assert slen == 3, '_, len := leb128.decode_i64([u8(0xc0), 0xbb, 0x78]) == 3'
 }
 
+// Compare the encoded bytes with the lowercase hexadecimal fixture in place.
+fn matches_leb128_hex(bytes []u8, expected string) bool {
+	if expected.len != bytes.len * 2 {
+		return false
+	}
+	digits := '0123456789abcdef'
+	// The length check guarantees two expected digits per byte, and each nibble is in 0..15.
+	data := unsafe { &u8(bytes.data) }
+	for i in 0 .. bytes.len {
+		b := unsafe { data[i] }
+		matches := unsafe {
+			expected.str[2 * i] == digits.str[b >> 4] && expected.str[2 * i + 1] == digits.str[b & 0x0f]
+		}
+		if !matches {
+			return false
+		}
+	}
+	return true
+}
+
 fn test_unsigned_data() {
 	for x in unsigned_data {
-		assert leb128.encode_u64(x.value).hex() == x.encoded, 'leb128.encode_u64( ${x.value} )  == ${x.encoded}'
-		bytes := hex.decode(x.encoded)!
-		// eprintln('>> bytes: ${bytes} | pair: ${x}')
+		bytes := leb128.encode_u64(x.value)
+		assert matches_leb128_hex(bytes, x.encoded), 'leb128.encode_u64(${x.value}): expected ${x.encoded}, got ${bytes.hex()}'
 		val, len := leb128.decode_u64(bytes)
 		assert val == x.value, 'val, _ := leb128.decode_u64( ${x.encoded} ) == ${x.value}'
 		assert len == bytes.len, '_, len := leb128.decode_u64( ${x.encoded} ) = ${bytes.len}'
@@ -35,9 +55,8 @@ fn test_unsigned_data() {
 
 fn test_signed_data() {
 	for x in signed_data {
-		assert leb128.encode_i64(x.value).hex() == x.encoded, 'k: ${x.value} | v: ${x.encoded}'
-		bytes := hex.decode(x.encoded)!
-		// eprintln('>> bytes: ${bytes} | pair: ${x}')
+		bytes := leb128.encode_i64(x.value)
+		assert matches_leb128_hex(bytes, x.encoded), 'leb128.encode_i64(${x.value}): expected ${x.encoded}, got ${bytes.hex()}'
 		val, len := leb128.decode_i64(bytes)
 		assert val == x.value, 'val, _ := leb128.decode_i64( ${x.encoded} ) == ${x.value}'
 		assert len == bytes.len, '_, len := leb128.decode_i64( ${x.encoded} ) == ${x.value}'
@@ -2097,3 +2116,89 @@ const signed_data = [
 	PairI{-7772703118602814481, 'eff7eeb89ff6f390947f'},
 	PairI{-4518171459184852569, 'a783eaa7f0df8ea641'},
 ]
+
+fn test_decode_malformed_input() {
+	// a buffer whose continuation bits never end is truncated, not a zero
+	mut v, mut n := leb128.decode_u64([u8(0x80), 0x80, 0x80])
+	assert v == 0
+	assert n == 0
+	// an empty buffer holds no varint at all
+	v, n = leb128.decode_u64([]u8{})
+	assert v == 0
+	assert n == 0
+	// ten groups with a value past bit 63 do not fit in a u64
+	v, n = leb128.decode_u64([u8(0xff), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x02])
+	assert v == 0
+	assert n == -10
+	// the one exactly representable ten group value still decodes
+	v, n = leb128.decode_u64([u8(0xff), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])
+	assert v == 18446744073709551615
+	assert n == 10
+	// an eleventh group overflows too
+	overlong := [u8(0x80), 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]
+	v, n = leb128.decode_u64(overlong)
+	assert v == 0
+	assert n == -10
+	// u32 twins
+	truncated := [u8(0x80), 0x80]
+	mut v32, mut n32 := leb128.decode_u32(truncated)
+	assert v32 == 0
+	assert n32 == 0
+	v32, n32 = leb128.decode_u32([u8(0xff), 0xff, 0xff, 0xff, 0x0f])
+	assert v32 == 4294967295
+	assert n32 == 5
+	v32, n32 = leb128.decode_u32([u8(0xff), 0xff, 0xff, 0xff, 0x10])
+	assert v32 == 0
+	assert n32 == -5
+	// signed forms report the same way
+	mut sv, mut sn := leb128.decode_i64(truncated)
+	assert sv == 0
+	assert sn == 0
+	// ten terminating groups with the top bits set are a valid negative
+	sv, sn = leb128.decode_i64([u8(0xff), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f])
+	assert sv == -1
+	assert sn == 10
+	// an eleventh group overflows
+	sv, sn = leb128.decode_i64(overlong)
+	assert sv == 0
+	assert sn == -10
+	mut sv32, mut sn32 := leb128.decode_i32([u8(0x80)])
+	assert sv32 == 0
+	assert sn32 == 0
+	// well formed values keep their value and length
+	v, n = leb128.decode_u64([u8(0xe5), 0x8e, 0x26])
+	assert v == 624485
+	assert n == 3
+	sv, sn = leb128.decode_i64([u8(0xc0), 0xbb, 0x78])
+	assert sv == -123456
+	assert sn == 3
+}
+
+fn test_signed_terminal_payload_bits() {
+	mut bytes32 := []u8{len: 5, init: u8(0x80)}
+	mut bytes64 := []u8{len: 10, init: u8(0x80)}
+	for terminal in 0 .. 128 {
+		bytes32[4] = u8(terminal)
+		value32, used32 := leb128.decode_i32(bytes32)
+		if terminal <= 7 || terminal >= 0x78 {
+			assert used32 == 5
+			decoded, count := leb128.decode_i32(leb128.encode_i32(value32))
+			assert decoded == value32
+			assert count > 0
+		} else {
+			assert value32 == 0
+			assert used32 == -5
+		}
+		bytes64[9] = u8(terminal)
+		value64, used64 := leb128.decode_i64(bytes64)
+		if terminal == 0 || terminal == 0x7f {
+			assert used64 == 10
+			decoded, count := leb128.decode_i64(leb128.encode_i64(value64))
+			assert decoded == value64
+			assert count > 0
+		} else {
+			assert value64 == 0
+			assert used64 == -10
+		}
+	}
+}

@@ -29,7 +29,12 @@ pub fn run_in(program string, args []string, work_folder string) os.Result {
 // is reported instead of hanging the compiler forever. The deadline also covers
 // output pipes inherited by descendants after the direct child has exited.
 pub fn run_with_timeout(program string, args []string, timeout_ms i64) os.Result {
-	return run_in_mode(program, args, '', false, timeout_ms)
+	return run_in_with_timeout(program, args, '', timeout_ms)
+}
+
+// run_in_with_timeout runs a bounded command in work_folder and drains both output pipes.
+pub fn run_in_with_timeout(program string, args []string, work_folder string, timeout_ms i64) os.Result {
+	return run_in_mode(program, args, work_folder, false, timeout_ms)
 }
 
 // resolve_program returns the executable to hand to os.Process, or none when
@@ -43,7 +48,8 @@ fn resolve_program(program string) ?string {
 		// lpApplicationName; only the separate command-line buffer goes through
 		// ExpandEnvironmentStringsW. Expand `%NAME%` here, both to probe the
 		// real path and to launch it.
-		return windows_resolve_program(expand_windows_env_vars(program))
+		exe := windows_resolve_program(expand_windows_env_vars(program)) or { return none }
+		return windows_extended_length_path(exe)
 	} $else {
 		if os.is_executable(program) {
 			// Pin the file checked above before Process can interpret a bare name
@@ -108,6 +114,77 @@ fn windows_resolve_program(program string) ?string {
 	return os.find_abs_path_of_executable(program) or { return none }
 }
 
+// windows_extended_length_path returns `path` in the `\\?\` form once it reaches MAX_PATH
+// UTF-16 units, the form CreateProcessW can start past that length: `\\?\C:\...` for a
+// drive path and `\\?\UNC\server\share\...` for a UNC path, normalized first, since Windows
+// takes a `\\?\` path literally. Shorter paths, paths that already use a `\\?\` or `\\.\`
+// prefix, and paths that are not fully qualified (relative, `C:dir`, `\dir`) are returned
+// unchanged.
+fn windows_extended_length_path(path string) string {
+	$if !windows {
+		return path
+	}
+	return windows_extended_length_path_for(path)
+}
+
+// windows_extended_length_path_for is windows_extended_length_path without the host check,
+// so that it can be tested on any host.
+fn windows_extended_length_path_for(path string) string {
+	p := path.replace('/', '\\')
+	if windows_utf16_len(p) < 260 || p.starts_with('\\\\?\\') || p.starts_with('\\\\.\\') {
+		return path
+	}
+	if p.len >= 3 && p[0].is_letter() && p[1] == `:` && p[2] == `\\` {
+		return '\\\\?\\' + windows_normalize_path(p)
+	}
+	if p.starts_with('\\\\') && p.len > 2 && p[2] != `\\` {
+		return '\\\\?\\UNC\\' + windows_normalize_path(p)[2..]
+	}
+	return path
+}
+
+// windows_normalize_path resolves the `.` and `..` parts of the fully qualified Windows
+// path `p` and drops repeated separators, as Windows does for a path without `\\?\`.
+// The drive (`C:`) or the `\\server\share` of a UNC path is kept as the root.
+fn windows_normalize_path(p string) string {
+	unc := p.starts_with('\\\\')
+	parts := p.trim_left('\\').split('\\')
+	root_len := if unc { 2 } else { 1 }
+	if parts.len < root_len {
+		return p
+	}
+	mut kept := parts[..root_len].clone()
+	for part in parts[root_len..] {
+		if part == '' || part == '.' {
+			continue
+		}
+		if part == '..' {
+			if kept.len > root_len {
+				kept.delete_last()
+			}
+			continue
+		}
+		kept << part
+	}
+	normalized := kept.join('\\')
+	return if unc {
+		'\\\\' + normalized
+	} else if kept.len == root_len {
+		normalized + '\\'
+	} else {
+		normalized
+	}
+}
+
+// windows_utf16_len returns the length of `s` in UTF-16 code units, the unit of MAX_PATH.
+fn windows_utf16_len(s string) int {
+	mut n := 0
+	for r in s.runes() {
+		n += if u32(r) > 0xFFFF { 2 } else { 1 }
+	}
+	return n
+}
+
 // windows_resolve_executable_path returns the candidate CreateProcessW would
 // load, appending the implicit extensions when the path carries none. Every
 // branch errs towards letting the launch proceed: this check only exists to
@@ -169,11 +246,37 @@ fn expand_windows_env_vars(text string) string {
 }
 
 fn run_in_mode(program string, args []string, work_folder string, merge_output bool, timeout_ms i64) os.Result {
+	return run_in_mode_with_env(program, args, work_folder, merge_output, timeout_ms,
+		map[string]string{})
+}
+
+// run_in_mode_with_env is run_in_mode for a child that gets the variables of `env`
+// on top of the environment of this process.
+fn run_in_mode_with_env(program string, args []string, work_folder string, merge_output bool, timeout_ms i64, env map[string]string) os.Result {
+	result, _ := run_in_mode_with_env_timed(program, args, work_folder, merge_output, timeout_ms,
+		env, true)
+	return result
+}
+
+// run_merged_timed is run_in_merged, bounded like run_with_timeout, that also reports whether
+// the deadline was hit. A caller that names the failure itself (`v test`) passes
+// `announce: false`, to keep this module from printing its own line about the kill.
+pub fn run_merged_timed(program string, args []string, timeout_ms i64, announce bool) (os.Result, bool) {
+	return run_merged_timed_with_env(program, args, timeout_ms, map[string]string{}, announce)
+}
+
+// run_merged_timed_with_env is run_merged_timed for a child that gets the variables of `env`
+// on top of the environment of this process.
+pub fn run_merged_timed_with_env(program string, args []string, timeout_ms i64, env map[string]string, announce bool) (os.Result, bool) {
+	return run_in_mode_with_env_timed(program, args, '', true, timeout_ms, env, announce)
+}
+
+fn run_in_mode_with_env_timed(program string, args []string, work_folder string, merge_output bool, timeout_ms i64, env map[string]string, announce bool) (os.Result, bool) {
 	executable := resolve_program(program) or {
 		return os.Result{
 			exit_code: 1
 			output:    'os: failed to find executable `${program}`\n'
-		}
+		}, false
 	}
 	mut process := os.new_process(executable)
 	process.set_args(args)
@@ -186,6 +289,13 @@ fn run_in_mode(program string, args []string, work_folder string, merge_output b
 	}
 	if work_folder.len > 0 {
 		process.set_work_folder(work_folder)
+	}
+	if env.len > 0 {
+		mut child_env := os.environ()
+		for name, value in env {
+			child_env[name] = value
+		}
+		process.set_environment(child_env)
 	}
 	if timeout_ms > 0 {
 		// A bounded run must be able to take down everything the command
@@ -202,9 +312,30 @@ fn run_in_mode(program string, args []string, work_folder string, merge_output b
 	} else {
 		process.set_redirect_stdio()
 	}
+	// A tool that is cancelled ends its bounded runs, which its own signal does not reach
+	// (see bounded_runs.v). The run counts as this thread's from before the fork until it has
+	// been waited for and closed, so that a cancellation at any moment of that waits for it,
+	// and only this thread touches its process.
+	bounded := timeout_ms > 0
+	if bounded {
+		begin_bounded_run()
+		if bounded_runs_cancelled() != 0 {
+			end_bounded_run()
+			return os.Result{
+				exit_code: 1
+				output:    'V: `${display(program, args)}` was not started: the run was cancelled\n'
+			}, false
+		}
+	}
+	defer {
+		if bounded {
+			end_bounded_run()
+		}
+	}
 	process.run()
 	mut output := strings.new_builder(1024)
 	mut timed_out := false
+	mut cancelled := false
 	mut stdout_done := false
 	mut stderr_done := merge_output
 	sw := time.new_stopwatch()
@@ -227,8 +358,39 @@ fn run_in_mode(program string, args []string, work_folder string, merge_output b
 		// draining both: slurping stdout first can deadlock on a full stderr
 		// pipe, even for an unbounded run. For bounded runs, deferring the reap
 		// also reserves the leader PID until a possible process-group kill.
-		if stdout_done && stderr_done && !process.is_alive() {
-			break
+		if stdout_done && stderr_done {
+			if !bounded {
+				if !process.is_alive() {
+					break
+				}
+			} else {
+				// How a bounded run ends is decided here, in this order: the leader is seen to
+				// have ended WITHOUT being reaped, and the cancellation is read after that. A
+				// cancellation recorded before the leader ended is therefore always seen, and
+				// the group is ended while the leader's pid is still its own: a descendant that
+				// holds neither pipe (so the output is at its end) does not outlive a tool that
+				// was cancelled. is_alive() reaps on POSIX, and the pid of a reaped leader must
+				// not be signalled, so it is not asked on this path. A cancellation recorded
+				// after the read below finds a run that had ended by itself before it.
+				ended := leader_has_ended(mut process)
+				if ended != 0 && bounded_runs_cancelled() != 0 {
+					cancelled = true
+					process.signal_pgkill()
+					process.signal_kill()
+					if process.status == .aborted {
+						process.status = .running
+					}
+					break
+				}
+				if ended == 1 {
+					break
+				}
+				// -1: it cannot be told without reaping (no waitid/WNOWAIT here); the
+				// cancellation was read first, and the leader is asked as before
+				if ended == -1 && !process.is_alive() {
+					break
+				}
+			}
 		}
 		// The deadline is checked on every iteration, not only when nothing was
 		// read: a child that keeps writing must hit the bound just the same.
@@ -249,13 +411,26 @@ fn run_in_mode(program string, args []string, work_folder string, merge_output b
 			}
 			break
 		}
+		if bounded && bounded_runs_cancelled() != 0 {
+			// The tool is being cancelled: end the run as at the deadline. What it had
+			// written is not waited for.
+			cancelled = true
+			process.signal_pgkill()
+			process.signal_kill()
+			if process.status == .aborted {
+				process.status = .running
+			}
+			break
+		}
 		if stdout.len == 0 && stderr.len == 0 {
 			time.sleep(time.millisecond)
 		}
 	}
 	process.wait()
 	if timed_out {
-		eprintln('V: `${display(program, args)}` did not finish within ${timeout_ms}ms, the child process was killed')
+		if announce {
+			eprintln('V: `${display(program, args)}` did not finish within ${timeout_ms}ms, the child process was killed')
+		}
 		// Never wait for EOF after the deadline: a descendant that escaped
 		// the group kill may still own a writer. Collect what is already
 		// buffered instead.
@@ -275,7 +450,7 @@ fn run_in_mode(program string, args []string, work_folder string, merge_output b
 		output.write_string(': ')
 		output.writeln(program)
 	}
-	exit_code := if timed_out {
+	exit_code := if timed_out || cancelled {
 		if process.code > 0 { process.code } else { 1 }
 	} else if process.code >= 0 {
 		process.code
@@ -291,13 +466,20 @@ fn run_in_mode(program string, args []string, work_folder string, merge_output b
 	return os.Result{
 		exit_code: exit_code
 		output:    output_text
-	}
+	}, timed_out
 }
 
 // run_in_merged executes a command with an exact argument vector and captures
 // both stdout and stderr. Standard input is empty, as with run.
 pub fn run_in_merged(program string, args []string, work_folder string) os.Result {
 	return run_in_mode(program, args, work_folder, true, no_timeout)
+}
+
+// run_in_merged_with_env is run_in_merged for a command that gets the variables
+// of `env` on top of the environment of this process, as `LC_ALL` for a tool whose
+// messages are read.
+pub fn run_in_merged_with_env(program string, args []string, work_folder string, env map[string]string) os.Result {
+	return run_in_mode_with_env(program, args, work_folder, true, no_timeout, env)
 }
 
 // split_args parses a directive or tool response into literal argv elements.

@@ -120,7 +120,8 @@ fn test_fmt_joined_backend_options() {
 }
 
 fn test_fmt_accepts_semantic_duplicate_operator_and_recursive_alias() {
-	for source in [
+	mut paths := []string{}
+	for i, source in [
 		'struct Number {}\nfn (n Number) + (other Number) Number { return n }\nfn (n Number) + (other Number) Number { return n }\n',
 		'type Node = Node\n',
 		'type Maybe = int | none\n',
@@ -140,24 +141,23 @@ fn test_fmt_accepts_semantic_duplicate_operator_and_recursive_alias() {
 		'fn main() { select { else {} else {} } }\n',
 		'fn main() { unsafe { unsafe { println(1) } } }\n',
 	] {
-		path := os.join_path(vfmt_test_tdir, 'semantic_editing_buffer.v')
+		path := os.join_path(vfmt_test_tdir, 'semantic_editing_buffer_${i}.v')
 		os.write_file(path, source)!
-		res := os.exec([vexe, 'fmt', path])
-		assert res.exit_code == 0, res.output
+		paths << path
 	}
+	res := os.exec([vexe, 'fmt', ...paths])
+	assert res.exit_code == 0, res.output
 }
 
 fn test_fmt_preserves_assembly_compatibility() {
+	mut fixtures := []VfmtWriteFixture{}
+	for i, assembly in ['asm arm64 intel { nop }', 'asm amd64 raw { "nop" }', 'asm goto arm64 { nop }'] {
+		fixtures << VfmtWriteFixture{'assembly_compatibility_${i}', 'fn main() { ${assembly} }\n', [
+			assembly,
+		]}
+	}
 	for options in ['', '-b=wasm', '-b=arm64', '-b=eval'] {
-		for assembly in ['asm arm64 intel { nop }', 'asm amd64 raw { "nop" }', 'asm goto arm64 { nop }'] {
-			source := 'fn main() { ${assembly} }\n'
-			res, formatted := run_vfmt_write('assembly_compatibility', source, options)
-			assert res.exit_code == 0, res.output
-			assert formatted.contains(assembly), formatted
-			second, twice := run_vfmt_write('assembly_compatibility_twice', formatted, options)
-			assert second.exit_code == 0, second.output
-			assert twice == formatted
-		}
+		check_vfmt_write_batch(fixtures, options)!
 	}
 }
 
@@ -213,6 +213,60 @@ fn test_fmt_preserves_multiple_attribute_groups() {
 	res, unchanged := run_vfmt_write('invalid_attribute_group', invalid, '')
 	assert res.exit_code != 0, res.output
 	assert unchanged == invalid
+}
+
+fn test_fmt_preserves_schema_calls_on_fields_and_enum_values() {
+	source := "@[attribute]
+struct SingleTag {
+	value string
+	active bool
+}
+
+@[attribute; repeatable]
+struct Tag {
+	value string
+	active bool
+}
+
+struct Entry {
+	item int @[SingleTag('field', active: true); Tag('first', active: true); Tag('second', active: false)]
+}
+
+enum Status {
+	ready @[SingleTag('enum', active: false); Tag('first', active: false); Tag('second', active: true)]
+}
+
+fn main() {
+	mut tags := []string{}
+	\$for field in Entry.fields {
+		\$for attr in field.attributes {
+			\$if attr is SingleTag || attr is Tag {
+				tags << '\${attr.value}/\${attr.active}'
+			}
+		}
+	}
+	\$for value in Status.values {
+		\$for attr in value.attributes {
+			\$if attr is SingleTag || attr is Tag {
+				tags << '\${attr.value}/\${attr.active}'
+			}
+		}
+	}
+	assert tags == ['field/true', 'first/true', 'second/false', 'enum/false', 'first/false', 'second/true']
+}
+"
+	path := os.join_path(vfmt_test_tdir, 'member_schema_calls.v')
+	os.write_file(path, source)!
+	before := os.exec([vexe, 'run', path])
+	assert before.exit_code == 0, before.output
+	formatted := os.exec([vexe, 'fmt', '-w', path])
+	assert formatted.exit_code == 0, formatted.output
+	after := os.exec([vexe, 'run', path])
+	assert after.exit_code == 0, after.output
+	once := os.read_file(path)!
+	twice := os.exec([vexe, 'fmt', '-w', path])
+	assert twice.exit_code == 0, twice.output
+	assert os.read_file(path)! == once
 }
 
 fn test_fmt_preserves_duplicate_deprecated_message_arguments() {
@@ -370,6 +424,7 @@ fn test_fmt_preserves_qualified_receiver_and_inclusive_range_syntax() {
 }
 
 fn test_fmt_preserves_semantic_signature_and_collection_restrictions() {
+	mut fixtures := []VfmtWriteFixture{}
 	for source, expected in {
 		'fn f(value array) {}':                               'value array'
 		'fn f(value map) {}':                                 'value map'
@@ -402,13 +457,9 @@ fn test_fmt_preserves_semantic_signature_and_collection_restrictions() {
 		'fn main() { values := chan !int{}; _ = values }':    'chan !int{}'
 		'fn main() { values := [2]int{len: 2}; _ = values }': '[2]int{len: 2}'
 	} {
-		res, formatted := run_vfmt_write('semantic_types', source + '\n', '')
-		assert res.exit_code == 0, res.output
-		assert formatted.contains(expected), formatted
-		second, formatted_twice := run_vfmt_write('semantic_types_twice', formatted, '')
-		assert second.exit_code == 0, second.output
-		assert formatted_twice == formatted
+		fixtures << VfmtWriteFixture{'semantic_types_${fixtures.len}', source + '\n', [expected]}
 	}
+	check_vfmt_write_batch(fixtures, '')!
 }
 
 fn test_fmt_uses_v3_formatter() {
@@ -491,6 +542,40 @@ fn run_vfmt_write(name string, source string, extra_args string) (os.Result, str
 	return res, formatted
 }
 
+struct VfmtWriteFixture {
+	name     string
+	source   string
+	expected []string
+}
+
+fn check_vfmt_write_batch(fixtures []VfmtWriteFixture, options string) ! {
+	mut paths := []string{cap: fixtures.len}
+	for fixture in fixtures {
+		path := os.join_path(vfmt_test_tdir, '${fixture.name}.v')
+		os.mkdir_all(os.dir(path))!
+		os.write_file(path, fixture.source)!
+		paths << path
+	}
+	args := [vexe, 'fmt', '-w', ...os.split_args(options)!, ...paths]
+	first := os.exec(args)
+	assert first.exit_code == 0, first.output
+	mut formatted := []string{cap: fixtures.len}
+	for i, path in paths {
+		assert first.output.contains(os.real_path(path)), first.output
+		output := os.read_file(path)!
+		for expected in fixtures[i].expected {
+			assert output.contains(expected), '${path}: expected ${expected}\n${output}'
+		}
+		formatted << output
+	}
+	second := os.exec(args)
+	assert second.exit_code == 0, second.output
+	for i, path in paths {
+		assert second.output.contains(os.real_path(path)), second.output
+		assert os.read_file(path)! == formatted[i], '${path} changed on the second pass'
+	}
+}
+
 fn test_fmt_preserves_comments_with_v3() {
 	source := '// vfmt off\nfn main(){println("keep this") }\n// vfmt on\nfn format_me(){println("yes")}\n'
 	res, formatted := run_vfmt_write('comments', source, '')
@@ -501,6 +586,93 @@ fn test_fmt_preserves_comments_with_v3() {
 	assert formatted.contains('// vfmt on')
 	assert formatted.contains('println("keep this")')
 	assert formatted.contains("fn format_me() { println('yes') }"), formatted
+}
+
+fn test_fmt_preserves_vfmt_directives_before_default_attributes() {
+	source := 'struct Directives {\n\ta int = 1 // vfmt off\n\t@[a]\n\t// vfmt on\n\tb int = 2 @[b]\n}\n'
+	res, formatted := run_vfmt_write('field_attribute_vfmt_directives', source, '')
+	assert res.exit_code == 0, res.output
+	assert formatted == source, formatted
+	assert formatted.count('@[a]') == 1, formatted
+	second_res, twice := run_vfmt_write('field_attribute_vfmt_directives_twice', formatted,
+		'')
+	assert second_res.exit_code == 0, second_res.output
+	assert twice == formatted, twice
+}
+
+fn test_fmt_preserves_first_field_attributes_crossing_directives() {
+	for i, declaration in ['a   int', 'a, b   int'] {
+		source := 'struct First {\n\t@[required]\n\t// vfmt off\n\t${declaration}\n\t// vfmt on\n\tc int @[c]\n}\n'
+		res, formatted := run_vfmt_write('first_field_directive_attrs_${i}', source, '')
+		assert res.exit_code == 0, res.output
+		assert formatted == source, formatted
+		assert formatted.count('@[required]') == 1, formatted
+		second_res, twice := run_vfmt_write('first_field_directive_attrs_${i}_twice', formatted,
+			'')
+		assert second_res.exit_code == 0, second_res.output
+		assert twice == formatted
+	}
+}
+
+fn test_fmt_normalizes_crlf_before_first_field_directives() {
+	for i, declaration in ['a   int', 'a, b   int'] {
+		want := 'struct First {\n\t@[required]\n\t// vfmt off\n\t${declaration}\n\t// vfmt on\n\tc int @[c]\n}\n'
+		res, formatted := run_vfmt_write('first_field_directive_crlf_${i}', want.replace('\n',
+			'\r\n'), '')
+		assert res.exit_code == 0, res.output
+		assert formatted == want, formatted
+		assert !formatted.contains('\r'), formatted
+		second_res, twice := run_vfmt_write('first_field_directive_crlf_${i}_twice', formatted,
+			'')
+		assert second_res.exit_code == 0, second_res.output
+		assert twice == formatted
+	}
+}
+
+fn test_fmt_preserves_directive_attributes_after_comptime_members() {
+	source := 'struct After {\n\t\$if linux {\n\t}\n\t@[required]\n\t// vfmt off\n\ta, b   int\n\t// vfmt on\n\tc int @[c]\n}\n'
+	for i, line_ending in ['\n', '\r\n'] {
+		res, formatted := run_vfmt_write('directive_attrs_after_comptime_${i}', source.replace('\n',
+			line_ending), '')
+		assert res.exit_code == 0, res.output
+		assert formatted == source, formatted
+		second_res, twice := run_vfmt_write('directive_attrs_after_comptime_${i}_twice', formatted,
+			'')
+		assert second_res.exit_code == 0, second_res.output
+		assert twice == formatted
+	}
+}
+
+fn test_fmt_keeps_header_line_comments_separate_from_directive_attributes() {
+	source := 'struct First\n\t// header\n{ @[required]\n\t// vfmt off\n\ta, b   int\n\t// vfmt on\n\tc int @[c]\n}\n'
+	for i, line_ending in ['\n', '\r\n'] {
+		res, formatted := run_vfmt_write('header_line_comment_directive_attrs_${i}', source.replace('\n',
+			line_ending), '')
+		assert res.exit_code == 0, res.output
+		assert formatted.split_into_lines().filter(it.trim_space() == '@[required]').len == 1, formatted
+		assert !formatted.contains('// header\n\n'), formatted
+		second_res, twice := run_vfmt_write('header_line_comment_directive_attrs_${i}_twice', formatted,
+			'')
+		assert second_res.exit_code == 0, second_res.output
+		assert twice == formatted
+	}
+}
+
+fn test_fmt_formats_enabled_leading_attributes_after_vfmt_on() {
+	declarations := ['@[a] value   int=1+2', '@[a] x, y   int']
+	formatted_fields := ['value int = 1 + 2 @[a]', 'x int @[a]\n\ty int @[a]']
+	for i, declaration in declarations {
+		source := 'struct Completed {\n\tbefore int\n\t// vfmt off\n\t// vfmt on\n\t${declaration}\n}\n'
+		want := 'struct Completed {\n\tbefore int\n\t// vfmt off\n\t// vfmt on\n\t${formatted_fields[i]}\n}\n'
+		res, formatted := run_vfmt_write('completed_directive_leading_attrs_${i}', source,
+			'')
+		assert res.exit_code == 0, res.output
+		assert formatted == want, formatted
+		second_res, twice := run_vfmt_write('completed_directive_leading_attrs_${i}_twice',
+			formatted, '')
+		assert second_res.exit_code == 0, second_res.output
+		assert twice == formatted, twice
+	}
 }
 
 fn test_fmt_keeps_regular_comments_attached_with_v3() {
@@ -1021,6 +1193,20 @@ fn test_fmt_preserves_and_wraps_array_layout_with_v3() {
 	assert wrapped_twice == wrapped
 }
 
+fn test_fmt_keeps_no_trailing_comma_for_comma_less_array_with_v3() {
+	source := "const values = [
+	'x'
+	'y'
+]
+"
+	res, formatted := run_vfmt_write('comma_less_array_layout', source, '')
+	assert res.exit_code == 0, res.output
+	assert formatted == source, formatted
+	second_res, formatted_twice := run_vfmt_write('comma_less_array_layout_twice', formatted, '')
+	assert second_res.exit_code == 0, second_res.output
+	assert formatted_twice == formatted
+}
+
 fn test_fmt_preserves_multiline_map_layout_with_v3() {
 	source := "numbers := {'one': 1, 'twentytwo': 22}\n"
 	res, formatted := run_vfmt_write('multiline_map_layout', source, '')
@@ -1080,16 +1266,16 @@ fn test_fmt_preserves_inclusive_match_ranges_with_v3() {
 }
 
 fn test_fmt_preserves_lifetime_annotations_with_v3() {
-	source := 'interface Reader {\n\tread[^a](value &^a string) &^a string\n}\n\nstruct Borrowed[^a, T] {\n\tvalue &^a T\n}\n\nfn Borrowed.new[^a, T](value &^a T) Borrowed[^a, T] {\n\treturn Borrowed[^a, T]{\n\t\tvalue: value\n\t}\n}\n\nfn (borrowed &^a Borrowed[^a, T]) get[^a]() &^a T {\n\treturn borrowed.value\n}\n'
+	source := "interface Reader {\n\tread['a](value &'a string) &'a string\n}\n\nstruct Borrowed['a, T] {\n\tvalue &'a T\n}\n\nfn Borrowed.new['a, T](value &'a T) Borrowed['a, T] {\n\treturn Borrowed['a, T]{\n\t\tvalue: value\n\t}\n}\n\nfn (borrowed &'a Borrowed['a, T]) get['a]() &'a T {\n\treturn borrowed.value\n}\n"
 	res, formatted := run_vfmt_write('lifetime_annotations', source, '')
 
 	assert res.exit_code == 0, res.output
-	assert formatted.contains('read[^a](value &^a string) &^a string'), formatted
-	assert formatted.contains('struct Borrowed[^a, T]'), formatted
-	assert formatted.contains('value &^a T'), formatted
-	assert formatted.contains('fn Borrowed.new[^a, T](value &^a T) Borrowed[^a, T]'), formatted
-	assert formatted.contains('return Borrowed[^a, T]{'), formatted
-	assert formatted.contains('fn (borrowed &^a Borrowed[^a, T]) get[^a]() &^a T'), formatted
+	assert formatted.contains("read['a](value &'a string) &'a string"), formatted
+	assert formatted.contains("struct Borrowed['a, T]"), formatted
+	assert formatted.contains("value &'a T"), formatted
+	assert formatted.contains("fn Borrowed.new['a, T](value &'a T) Borrowed['a, T]"), formatted
+	assert formatted.contains("return Borrowed['a, T]{"), formatted
+	assert formatted.contains("fn (borrowed &'a Borrowed['a, T]) get['a]() &'a T"), formatted
 	second_res, formatted_twice := run_vfmt_write('lifetime_annotations_twice', formatted, '')
 	assert second_res.exit_code == 0, second_res.output
 	assert formatted_twice == formatted
@@ -1127,11 +1313,11 @@ fn test_fmt_preserves_legacy_dollar_builtins_with_v3() {
 }
 
 fn test_fmt_preserves_bodyless_function_prefixes_with_v3() {
-	source := 'fn plain(value usize) usize\nfn C.c_call(value int) int\nfn JS.js_call(value int) int\n'
+	source := 'fn plain(value uint) uint\nfn C.c_call(value int) int\nfn JS.js_call(value int) int\n'
 	res, formatted := run_vfmt_write('bodyless_function_prefixes', source, '')
 
 	assert res.exit_code == 0, res.output
-	assert formatted.contains('fn plain(value usize) usize'), formatted
+	assert formatted.contains('fn plain(value uint) uint'), formatted
 	assert formatted.contains('fn C.c_call(value int) int'), formatted
 	assert formatted.contains('fn JS.js_call(value int) int'), formatted
 	assert !formatted.contains('fn C.plain'), formatted
@@ -1854,6 +2040,27 @@ fn test_fmt_preserves_json_migration_options_with_v3() {
 	assert kept.contains('json.encode(')
 }
 
+fn test_fmt_keeps_json_migration_specific_to_each_file_in_a_batch() {
+	first := os.join_path(vfmt_test_tdir, 'batch_json_first.v')
+	fixture := os.join_path(vfmt_test_tdir, 'batch_json_fixture.vv')
+	last := os.join_path(vfmt_test_tdir, 'batch_json_last.v')
+	source := 'import json\n\nfn main() { println(json.encode(1)) }\n'
+	os.write_file(first, source)!
+	os.write_file(fixture, source)!
+	os.write_file(last, source)!
+
+	list := os.exec([vexe, 'fmt', '-inprocess', '-l', first, fixture, last])
+	assert list.exit_code == 0, list.output
+	assert list.output.split_into_lines() == [
+		'File needs formatting: ${os.real_path(first)}',
+		'File needs formatting: ${os.real_path(last)}',
+	]
+
+	keep := os.exec([vexe, 'fmt', '-inprocess', '-l', '-no-migrate-json2', first, fixture, last])
+	assert keep.exit_code == 0, keep.output
+	assert keep.output == ''
+}
+
 fn test_fmt_preserves_for_in_binder_mutability_with_v3() {
 	source := 'fn loops(mut values []int) {
 	for mut index, _ in values {
@@ -1930,6 +2137,66 @@ struct Hex2 {
 	assert res.exit_code == 0, res.output
 	assert formatted == source, formatted
 	second_res, formatted_twice := run_vfmt_write('selective_import_and_field_layout_twice', formatted, '')
+	assert second_res.exit_code == 0, second_res.output
+	assert formatted_twice == formatted
+}
+
+fn test_fmt_ends_comment_groups_at_wrapping_attributed_defaults() {
+	field_name := 'extremely_long_field_name_with_many_characters_to_move_default_values_right'
+	source := 'struct Comments { a usize = 1 /* a */ @[x]; ${field_name} []int = [1, 2, 3] /* middle */ @[long]; c usize = 2 /* c */ @[x]; d usize = 3 /* d */ @[xx] }'
+	res, formatted := run_vfmt_write('wrapped_default_comment_groups', source, '')
+	assert res.exit_code == 0, res.output
+	assert formatted.contains('[]int = [\n'), formatted
+	assert formatted.contains('@[x]  /* c */\n'), formatted
+	assert formatted.contains('@[xx] /* d */\n'), formatted
+	second_res, twice := run_vfmt_write('wrapped_default_comment_groups_twice', formatted, '')
+	assert second_res.exit_code == 0, second_res.output
+	assert twice == formatted
+}
+
+fn test_fmt_aligns_attributes_across_mixed_volatile_fields() {
+	source := 'type MyAlias = int\n\nstruct Mixed {\n\tvolatile a MyAlias @[a]\n\tb MyAlias = 0 @[b]\n}\n'
+	want := 'type MyAlias = int\n\nstruct Mixed {\n\tvolatile a MyAlias @[a]\n\tb MyAlias = 0      @[b]\n}\n'
+	res, formatted := run_vfmt_write('mixed_volatile_field_attributes', source, '')
+	assert res.exit_code == 0, res.output
+	assert formatted == want, formatted
+	second_res, twice := run_vfmt_write('mixed_volatile_field_attributes_twice', formatted, '')
+	assert second_res.exit_code == 0, second_res.output
+	assert twice == formatted
+}
+
+fn test_fmt_aligns_struct_field_attributes_with_defaults() {
+	source := 'struct ConfigSearch {
+pub mut:
+    show_help bool   @[long: help; short: h]
+    local     bool   @[long: local; short: l]
+    remote    bool   @[long: remote; short: r]
+    aur       bool   @[long: aur; short: a]
+    quiet     bool   @[long: quiet; short: q]
+    verbose   bool   @[long: verbose; short: v]
+    fuzzy     bool   @[long: fuzzy; short: f]
+    thold     f64 = 0.9   @[long: thold; short: t]
+    query     string @[tail]
+}
+'
+	expected := 'struct ConfigSearch {
+pub mut:
+	show_help bool      @[long: help; short: h]
+	local     bool      @[long: local; short: l]
+	remote    bool      @[long: remote; short: r]
+	aur       bool      @[long: aur; short: a]
+	quiet     bool      @[long: quiet; short: q]
+	verbose   bool      @[long: verbose; short: v]
+	fuzzy     bool      @[long: fuzzy; short: f]
+	thold     f64 = 0.9 @[long: thold; short: t]
+	query     string    @[tail]
+}
+'
+	res, formatted := run_vfmt_write('struct_field_attribute_alignment', source, '')
+	assert res.exit_code == 0, res.output
+	assert formatted == expected, formatted
+	second_res, formatted_twice :=
+		run_vfmt_write('struct_field_attribute_alignment_twice', formatted, '')
 	assert second_res.exit_code == 0, second_res.output
 	assert formatted_twice == formatted
 }
@@ -2076,6 +2343,7 @@ fn test_fmt_demangles_function_local_aggregate_types_with_v3() {
 }
 
 fn test_fmt_preserves_contextual_range_embed_and_position_restrictions() {
+	mut fixtures := []VfmtWriteFixture{}
 	for source, expected in {
 		'fn main() { value := [2]field.typ{} }':                  '[2]field.typ{}'
 		'fn f[T]() { if T is int { println(1) } }':               'if T is int'
@@ -2088,19 +2356,15 @@ fn test_fmt_preserves_contextual_range_embed_and_position_restrictions() {
 		'fn f(x int) { match x { 0 .. 3 {} else {} } }':          '0 .. 3'
 		'struct Holder { pkg.lower }':                            'pkg.lower'
 	} {
-		res, formatted := run_vfmt_write('match_range_embed', source + '\n', '')
-		assert res.exit_code == 0, res.output
-		assert formatted.contains(expected), formatted
-		second, twice := run_vfmt_write('match_range_embed_twice', formatted, '')
-		assert second.exit_code == 0, second.output
-		assert twice == formatted
+		fixtures << VfmtWriteFixture{'match_range_embed_${fixtures.len}', source + '\n', [expected]}
 	}
+	check_vfmt_write_batch(fixtures, '')!
 }
 
 fn test_fmt_preserves_lowercase_struct_literals_before_and_after_declarations() {
 	declaration := 'struct lower_rec {\nmut:\n count int\n}\n'
 	function := 'fn make() lower_rec {\n mut r := lower_rec{count: 2}\n return r\n}\n'
-	mut case_index := 0
+	mut fixtures := []VfmtWriteFixture{}
 	for declaration_first in [true, false] {
 		source := if declaration_first { declaration + function } else { function + declaration }
 		conditional_declaration := '@[if windows]\n' + declaration
@@ -2114,15 +2378,8 @@ fn test_fmt_preserves_lowercase_struct_literals_before_and_after_declarations() 
 			for prefix in ['', '@[generated]\nmodule main\n'] {
 				// Generated modules scan sibling files. Isolate each variant so a
 				// preceding active declaration cannot hide an inactive-branch failure.
-				case_dir := 'lowercase_struct_literal_${case_index}'
-				case_index++
-				os.mkdir_all(os.join_path(vfmt_test_tdir, case_dir))!
-				res, formatted := run_vfmt_write('${case_dir}/first', prefix + variant, '')
-				assert res.exit_code == 0, res.output
-				assert formatted.contains('mut r := lower_rec{ count: 2 }'), formatted
-				second, twice := run_vfmt_write('${case_dir}/second', formatted, '')
-				assert second.exit_code == 0, second.output
-				assert twice == formatted
+				fixtures << VfmtWriteFixture{'lowercase_struct_literal_${fixtures.len}/literal', prefix +
+					variant, ['mut r := lower_rec{ count: 2 }']}
 			}
 		}
 	}
@@ -2131,18 +2388,12 @@ fn test_fmt_preserves_lowercase_struct_literals_before_and_after_declarations() 
 	assembly_source := 'const lower_rec = true\nfn check() {\n asm amd64 {\n .type lower_rec, @function\n }\n if lower_rec{ println("yes") }\n}\n'
 	for prefix in ['', '@[generated]\nmodule main\n'] {
 		for negative in [shadow_source, text_source, assembly_source] {
-			case_dir := 'lowercase_value_${case_index}'
-			case_index++
-			os.mkdir_all(os.join_path(vfmt_test_tdir, case_dir))!
-			res, formatted := run_vfmt_write('${case_dir}/value', prefix + negative, '')
-			assert res.exit_code == 0, res.output
-			assert formatted.contains("if lower_rec { println('yes') }"), formatted
+			mut expected := ["if lower_rec { println('yes') }"]
 			if negative == assembly_source {
-				assert formatted.contains('.type lower_rec, @function'), formatted
+				expected << '.type lower_rec, @function'
 			}
-			second, twice := run_vfmt_write('${case_dir}/second', formatted, '')
-			assert second.exit_code == 0, second.output
-			assert twice == formatted
+			fixtures << VfmtWriteFixture{'lowercase_value_${fixtures.len}/value', prefix + negative, expected}
 		}
 	}
+	check_vfmt_write_batch(fixtures, '')!
 }

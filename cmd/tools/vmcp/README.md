@@ -1,7 +1,8 @@
 # V MCP tool server
 
 `v mcp serve` exposes compiler tools over MCP stdio. `--read-only` omits the three
-editing tools; `v mcp tools` prints the available catalog.
+editing tools; `v mcp tools` prints the available catalog. `v mcp fs` serves any
+directory over MCP instead.
 
 Tool argument schemas are JSON objects. Their descriptions preserve quotes,
 backslashes and line breaks using JSON string escaping, so `tools/list` can be
@@ -11,6 +12,10 @@ Tests limit raw catalogue strings to 12,000 bytes and the complete `tools/list`
 stdio response, including its newline, to 13,000 bytes. These are byte budgets;
 token counts depend on the client's model.
 
+Integer arguments retain the precision of their JSON number text, including at
+the signed `int` bounds. Fractions truncate toward zero; numbers outside the
+integer range after truncation use the argument's default.
+
 Paths stay inside the selected workspace even when an editing request creates a
 new file. Existing symlink parents are resolved before the boundary is checked;
 dangling symlinks are refused.
@@ -18,6 +23,12 @@ dangling symlinks are refused.
 AST renderings over 400,000 bytes return `ast: null`, the original byte count,
 `truncated: true`, the limit and reduction hints. Incomplete JSON trees are never
 returned; smaller trees keep their normal AST object.
+
+`v_stdlib_doc` module listings accept `limit` (default 100) and `offset` (default 0).
+Nonpositive limits use the default; negative offsets start at zero. An offset past
+the last symbol returns an empty page. `symbol_count` remains the total, while
+`returned` and `truncated` describe the page. Queries for a specific member return
+that member in full. `v_files` defaults to 500 entries and caps explicit limits at 2000.
 
 Compiler flags for `v_run`, `v_check` and `v_test_run` are placed before the
 command and target. Program arguments keep their original boundaries, including
@@ -28,6 +39,21 @@ Their stdin is the null device: interactive reads receive EOF. Launch failures
 return an error without terminating the server, and inaccessible workspaces are
 refused before a POSIX child is started.
 
+`v_check`, `v_test_run` and `v_run` accept `max_diagnostics`, defaulting to 100.
+Zero and negative values use that default. Responses keep the first diagnostics
+and report `diagnostics_omitted` plus a hint when the array is shortened.
+`error_count` and `warning_count` describe all parsed diagnostics, including the
+omitted ones. `v_run` still returns its program output with the existing line limit.
+
+`v_check` runs the compiler with `-json-errors`. Each diagnostic keeps the span the
+compiler reported (`end_line`, `end_column`), its `label` when it says more than the
+kind (`builder error`), its `details` and its `called_from` call sites. `kind` is
+the compiler's severity, so a `builder error` counts in `error_count`. Output that
+no diagnostic accounts for, like a compiler crash, is returned as `output`.
+`-json-errors` also turns off the automatic retry with the compatibility compiler,
+so `v_check` reports a failure of the default compiler as it is. `v_test_run` and
+`v_run` still read the text form.
+
 `v_format` returns parser diagnostics for malformed source and leaves the file
 untouched, including when `write: true` is requested.
 
@@ -36,6 +62,48 @@ field also updates values initialized with that field name.
 
 Every installed help text is listed as a readable `v://help/<topic>` resource.
 The `v://help/{topic}` template describes those same registered topics.
+
+The skills bundled with the compiler are published through the MCP Skills
+extension: `skills/list` enumerates them, and every skill file is readable as a
+`skill://<name>/<path>` resource. `resources/directory/read` lists a skill
+directory's direct children.
+
+## Serving a directory
+
+`v mcp fs` serves any directory over MCP with the tools and resources of
+`mcp.filesystem`. It is read-only by default (`read_file`, `list_directory`,
+`directory_tree`, `search_files`, `get_file_info`); `--read-write` adds the tools
+that change files (`write_file`, `edit_file`, `create_directory`, `move_file`).
+`--root <dir>` selects the tree (default: the current directory) and
+`--http <addr>` serves Streamable HTTP instead of stdio. Every request path is
+confined to the root, including through symlinks.
+
+## Querying and materializing a server
+
+`mount`, `ls`, `cat`, `search` and `call` connect to one MCP server for each
+invocation. Select an HTTP endpoint with `--http URL`, or launch a stdio server
+with `--stdio -- CMD ARGS...`. Put every client option and positional argument
+before `--stdio --`; everything after the delimiter belongs to the server.
+
+```sh
+v mcp ls tools --stdio -- v mcp serve --read-only
+v mcp cat resources/v/version --stdio -- v mcp serve --read-only
+v mcp search language --resources --stdio -- v mcp serve --read-only
+v mcp call --tool v_project_info --json '{}' --stdio -- v mcp serve --read-only
+v mcp mount --dir ./mcp-view --stdio -- v mcp serve --read-only
+```
+
+`ls` lists a projected directory (the root by default), and `cat` prints a
+projected file. `search` matches catalog names and descriptions; combine
+`--tools`, `--resources` and `--skills` to restrict the namespaces.
+`call --tool NAME` invokes the original tool name. Use `--json` for a JSON
+object, including numbers and booleans, or repeat `--arg KEY=VALUE` for string
+arguments. Choose one argument form.
+
+`mount` writes a snapshot into `--dir` (default `.mcpfs`), including a
+`.mcpfs.json` manifest that maps local files to MCP resources and tools. It
+exits after copying; it does not keep a live operating-system mount. Resource
+files that cannot be read are reported as skipped.
 
 ## Registering with a coding agent
 
@@ -70,6 +138,7 @@ scope restrictions and identifies files that the installer will not create.
 | VS Code | `<config>/Code/User/mcp.json` | `.vscode/mcp.json` | `servers` |
 | Zed | `<zed>/settings.json` | not handled | `context_servers` |
 | Gemini CLI | `~/.gemini/settings.json` | `.gemini/settings.json` | `mcpServers` |
+| Antigravity | `~/.gemini/config/mcp_config.json` | `.agents/mcp_config.json` | `mcpServers` |
 
 `<config>` is the platform config directory: `%APPDATA%` on Windows,
 `~/Library/Application Support` on macOS, and `$XDG_CONFIG_HOME` (default

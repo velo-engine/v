@@ -86,7 +86,7 @@ fn main() {
 
 fn test_runtime_helpers_keep_generated_flag_enum_support() {
 	mut a := flat.FlatAst.new()
-	a.add_node(flat.Node{ kind: .enum_decl, value: 'Flags', typ: 'flag' })
+	a.add_node(flat.Node{ kind: .enum_decl, value: 'Flags', typ: flat.source_type_id('flag') })
 	mut tc := types.TypeChecker.new(&a)
 	mut scan := RuntimeHelpersScan{}
 	mut used := map[string]bool{}
@@ -107,6 +107,34 @@ fn main() {
 	used := mark_used(a, tc)
 	assert used['sync.new_channel_st']
 	assert used['sync.Channel.closed_error']
+}
+
+fn test_channel_helpers_follow_reached_generic_type_arguments() {
+	for type_arg in ['int', 'chan int'] {
+		for reached in [false, true] {
+			call := if reached { 'extra()' } else { '' }
+			a, tc := checked_runtime_helper_source('module main
+struct Holder[T] {
+	v T
+}
+fn mk[T]() Holder[T] {
+	return Holder[T]{}
+}
+fn extra() {
+	q := mk[${type_arg}]()
+	println(typeof(q).name)
+}
+fn main() {
+	println("chan int")
+	${call}
+}
+')
+			used := mark_used(a, tc)
+			needs_channel := reached && type_arg == 'chan int'
+			assert used['sync.new_channel_st'] == needs_channel
+			assert used['sync.Channel.closed_error'] == needs_channel
+		}
+	}
 }
 
 fn test_float_helpers_follow_reachable_stringification() {
@@ -150,6 +178,7 @@ type Number = f64
 struct Item {
 	value f64
 }
+
 fn main() {
 	${body}
 }
@@ -162,6 +191,34 @@ fn main() {
 		} else {
 			assert used['strconv__f64_to_str_l'], body
 		}
+	}
+}
+
+fn test_native_test_helpers_follow_tests_and_suite_hooks() {
+	for reached in [false, true] {
+		call := if reached { 'extra()' } else { '' }
+		a, tc := checked_runtime_helper_source('module main
+fn extra() {
+	println(u128(1))
+}
+fn testsuite_begin() {
+	println(f64(1.25))
+}
+fn test_native() {
+	${call}
+	assert 7 * 6 == 42
+}
+fn main() {}
+')
+		files := a.nodes.filter(it.kind == .file).map(it.value)
+		used, _ := mark_used_for_native_tests_with_generic_usage(a, tc, files)
+		assert used['test_native']
+		assert used['testsuite_begin']
+		assert used['f64.str']
+		assert used['u128.str'] == reached
+		assert used['extra'] == reached
+		conservative := mark_used_for_tests(a, tc, files)
+		assert conservative['u128.str']
 	}
 }
 
@@ -391,13 +448,13 @@ fn main() { values := [1, 2, 3]; assert values[0] == 1 }
 	a.nodes << flat.Node{
 		kind:  .import_decl
 		value: 'builtin.closure'
-		typ:   '__v3_builtin_closure_runtime'
+		typ:   flat.source_type_id('__v3_builtin_closure_runtime')
 	}
 	used := mark_used(a, tc)
 	assert !used['closure.closure_init']
 	full, _ := mark_used_with_generic_usage_full_runtime(a, tc)
 	assert full['closure.closure_init']
-	a.nodes[a.nodes.len - 1].typ = 'closure'
+	a.nodes[a.nodes.len - 1].typ = flat.source_type_id('closure')
 	explicit := mark_used(a, tc)
 	assert explicit['closure.closure_init']
 }
@@ -436,7 +493,7 @@ fn main() { value := ${source}; assert value == Choice.first }
 		a.nodes << flat.Node{
 			kind:  .import_decl
 			value: 'builtin.closure'
-			typ:   '__v3_builtin_closure_runtime'
+			typ:   flat.source_type_id('__v3_builtin_closure_runtime')
 		}
 		used := mark_used(a, tc)
 		assert !used['closure.closure_init'], source
@@ -461,7 +518,7 @@ fn main() {
 	a.nodes << flat.Node{
 		kind:  .import_decl
 		value: 'builtin.closure'
-		typ:   '__v3_builtin_closure_runtime'
+		typ:   flat.source_type_id('__v3_builtin_closure_runtime')
 	}
 	used := mark_used(a, tc)
 	assert used['AliasChoice.number']
@@ -486,7 +543,7 @@ fn main() {
 		a.nodes << flat.Node{
 			kind:  .import_decl
 			value: 'builtin.closure'
-			typ:   '__v3_builtin_closure_runtime'
+			typ:   flat.source_type_id('__v3_builtin_closure_runtime')
 		}
 		used := mark_used(a, tc)
 		for helper in ['closure.closure_init', 'closure.closure_create_with_data',
@@ -510,7 +567,7 @@ fn main() { item := Item{ number: 3 }; ${source} }
 		a.nodes << flat.Node{
 			kind:  .import_decl
 			value: 'builtin.closure'
-			typ:   '__v3_builtin_closure_runtime'
+			typ:   flat.source_type_id('__v3_builtin_closure_runtime')
 		}
 		used := mark_used(a, tc)
 		assert used['Item.value'], source
@@ -544,7 +601,7 @@ fn main() { values := [1, 2, 3]; assert values[0] == 1; ${call} }
 		mut a := p.parse_files([path, main_path])
 		for mut node in a.nodes {
 			if node.kind == .import_decl && node.value == 'builtin.closure' {
-				node.typ = '__v3_builtin_closure_runtime'
+				node.typ = flat.source_type_id('__v3_builtin_closure_runtime')
 			}
 		}
 		mut tc := types.TypeChecker.new(a)
@@ -610,23 +667,23 @@ ${body}
 		tc.fn_ret_types['math.sin'] = types.Type(types.f64_)
 		tc.fn_ret_types['math.small'] = types.Type(types.f32_)
 		tc.fn_ret_types['math.values'] = types.Type(types.Array{ elem_type: types.Type(types.f64_) })
-		tc.type_aliases['dep.Number'] = 'f64'
-		tc.type_alias_modules['dep.Number'] = 'dep'
-		tc.type_aliases['other.Number'] = 'int'
-		tc.type_alias_modules['other.Number'] = 'other'
+		tc.type_aliases.set(flat.source_type_id('dep.Number'), 'f64')
+		tc.type_alias_modules[flat.source_type_id('dep.Number')] = 'dep'
+		tc.type_aliases.set(flat.source_type_id('other.Number'), 'int')
+		tc.type_alias_modules[flat.source_type_id('other.Number')] = 'other'
 		tc.fn_ret_types['math.alias_value'] = types.Type(types.Alias{
-			name:      'dep.Number'
+			name_id:   flat.source_type_id('dep.Number')
 			base_type: types.Type(types.f64_)
 		})
 		tc.cur_module = 'unrelated'
 		tc.cur_file = 'unrelated.v'
 		tc.register_file_import('dep', 'other')
-		assert types.unalias_type(tc.parse_type('dep.Number')) == types.Type(types.int_)
-		assert types.unalias_type(tc.parse_canonical_type('dep.Number')) == types.Type(types.f64_)
+		assert *types.unalias_type(tc.parse_type(flat.source_type_id('dep.Number'))) == types.Type(types.int_)
+		assert *types.unalias_type(tc.parse_canonical_type(flat.source_type_id('dep.Number'))) == types.Type(types.f64_)
 		collector := CallCollector{ a: a, tc: &tc }
 		mut calls := []string{}
 		mut local_values := map[string]bool{}
-		mut local_types := map[string]string{}
+		mut local_types := flat.TypeTextBindings.from_names({})
 		for file in a.nodes {
 			if file.kind != .file { continue }
 			for i in 0 .. file.children_count {
@@ -669,23 +726,23 @@ fn main() {}
 ')
 	mut used := map[string]bool{}
 	mut queue := []string{}
-	mut processed := map[string]bool{}
-	assert !enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut processed)
-	assert processed.len == 0
+	mut scan := InterfaceDispatchScan{}
+	assert !enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut scan)
+	assert scan.processed.len == 0
 	used['Reader.first'] = true
-	assert enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut processed)
+	assert enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut scan)
 	assert used['Item.first']
 	assert !used['Item.second']
-	assert processed['Reader.first']
-	assert !processed['Reader.second']
+	assert scan.processed['Reader.first']
+	assert !scan.processed['Reader.second']
 	first_len := queue.len
-	assert !enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut processed)
+	assert !enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut scan)
 	assert queue.len == first_len
 	// A later body can introduce a second abstract dispatch after the first one was cached.
 	used['Reader.second'] = true
-	enqueue_ierror_equality_dispatch_helpers(tc, mut used, mut queue, mut processed)
+	enqueue_ierror_equality_dispatch_helpers(tc, mut used, mut queue, mut scan)
 	assert used['Item.second']
-	assert processed['Reader.second']
+	assert scan.processed['Reader.second']
 }
 
 fn test_interface_dispatch_cache_keeps_implicit_stringification_dependencies() {
@@ -705,16 +762,16 @@ fn main() {
 ')
 	mut used := map[string]bool{}
 	mut queue := []string{}
-	mut processed := map[string]bool{}
-	enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut processed)
-	assert !processed['Printable.str']
+	mut scan := InterfaceDispatchScan{}
+	enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut scan)
+	assert !scan.processed['Printable.str']
 	used['Printable.str'] = true
-	enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut processed)
-	assert processed['Printable.str']
+	enqueue_used_interface_dispatch_implementers(tc, mut used, mut queue, mut scan)
+	assert scan.processed['Printable.str']
 	assert used['f64.str']
 	assert used['strconv__f64_to_str_l']
 	first_len := queue.len
-	enqueue_ierror_equality_dispatch_helpers(tc, mut used, mut queue, mut processed)
+	enqueue_ierror_equality_dispatch_helpers(tc, mut used, mut queue, mut scan)
 	assert queue.len == first_len
 }
 
@@ -940,6 +997,106 @@ ${call}
 			assert cached['data_to_hex_string']
 			tested := mark_used_for_tests(a, tc, ['main.v'])
 			assert tested[helper]
+		}
+	}
+}
+
+fn test_user_join_path_does_not_keep_os_join_helper() {
+	a, tc := checked_runtime_helper_source("module main
+import os
+fn join_path(a string, b string) string { return a + b }
+fn main() { println(join_path('a', 'b')) }
+")
+	used := mark_used(a, tc)
+	// The qualified helper is a conservative runtime seed; source-call detection
+	// must not add the unqualified helper for this unrelated function.
+	assert !used['join_path_single']
+	full, _ := mark_used_with_generic_usage_full_runtime(a, tc)
+	assert !full['join_path_single']
+}
+
+fn test_generated_enum_str_does_not_retain_unrelated_methods() {
+	for custom in [false, true] {
+		method := if custom { 'fn (value Kind) str() string { return "first" }' } else { '' }
+		a, tc := checked_runtime_helper_source('module main
+enum Kind { first second }
+struct Other {}
+fn (value Other) str() string { return "unrelated" }
+${method}
+fn main() {
+	value := Kind.first
+	assert value.str() == "first"
+}
+')
+		used := mark_used(a, tc)
+		assert used['Kind__autostr'] == !custom
+		assert used['Kind.str'] == custom
+		assert !used['Other.str']
+	}
+}
+
+fn test_implicit_interface_str_keeps_shared_recursive_payload_dependencies() {
+	for body in ['println(item.str())', 'println(item)', 'println("\${item}")'] {
+		a, tc := checked_runtime_helper_source('module main
+interface Printable {
+	kind int
+	str() string
+}
+struct CommonLeaf {}
+fn common_format() string { return "common" }
+fn (value CommonLeaf) str() string { return common_format() }
+struct Shared {
+	next &Shared = unsafe { nil }
+	leaf CommonLeaf
+}
+type Payload = Shared
+struct LeftLeaf {}
+fn left_format() string { return "left" }
+fn (value LeftLeaf) str() string { return left_format() }
+struct RightLeaf {}
+fn right_format() string { return "right" }
+fn (value RightLeaf) str() string { return right_format() }
+struct HiddenLeaf {
+	value f64
+}
+fn hidden_format() string { return "hidden" }
+fn (value HiddenLeaf) str() string { return hidden_format() }
+struct Explicit {
+	kind int
+	payload Payload
+	leaf HiddenLeaf
+}
+fn explicit_format() string { return "explicit" }
+fn (value Explicit) str() string { return explicit_format() }
+struct Left {
+	kind int
+	payload Payload
+	leaf LeftLeaf
+}
+struct Right {
+	kind int
+	payload Payload
+	leaf RightLeaf
+}
+fn main() {
+	items := [Printable(Explicit{}), Printable(Left{}), Printable(Right{})]
+	for item in items {
+		${body}
+	}
+}
+')
+		// Each pass must retain both implementers' distinct dependencies after
+		// encountering their common recursive payload, without expanding an
+		// implementer that supplies its own formatter.
+		for _ in 0 .. 2 {
+			used := mark_used(a, tc)
+			for helper in ['CommonLeaf.str', 'common_format', 'LeftLeaf.str', 'left_format',
+				'RightLeaf.str', 'right_format', 'Explicit.str', 'explicit_format'] {
+				assert used[helper], '${body}: ${helper}'
+			}
+			assert !used['HiddenLeaf.str'], body
+			assert !used['hidden_format'], body
+			assert !used['f64.str'], body
 		}
 	}
 }

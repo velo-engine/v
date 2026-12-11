@@ -3,6 +3,12 @@ module websocket
 import net
 import net.http
 
+fn (ws &Client) has_socket() bool {
+	return rlock ws.client_state {
+		!ws.client_state.transport_closed && (ws.transport != none || !isnil(ws.conn))
+	}
+}
+
 // socket_read reads from socket into the provided buffer
 fn (mut ws Client) socket_read(mut buffer []u8) !int {
 	return ws.socket_read_ptr(buffer.data, buffer.len)
@@ -11,7 +17,7 @@ fn (mut ws Client) socket_read(mut buffer []u8) !int {
 // socket_read_ptr reads ahead, retaining unused bytes for the next frame field.
 // Like the frame parser, the buffer belongs to the connection's single reader.
 fn (mut ws Client) socket_read_ptr(buf_ptr &u8, len int) !int {
-	if ws.get_state() in [.closed, .closing] || ws.conn.sock.handle <= 1 {
+	if ws.get_state() in [.closed, .closing] || !ws.has_socket() {
 		return error('socket_read_ptr: trying to read a closed socket')
 	}
 	if len <= 0 {
@@ -38,6 +44,10 @@ fn (mut ws Client) socket_read_ptr(buf_ptr &u8, len int) !int {
 }
 
 fn (mut ws Client) socket_read_unbuffered(buf_ptr &u8, len int) !int {
+	if mut transport := ws.transport {
+		mut buf := unsafe { buf_ptr.vbytes(len) }
+		return transport.read(mut buf)
+	}
 	if ws.is_ssl {
 		return ws.ssl_conn.socket_read_into_ptr(buf_ptr, len)
 	}
@@ -48,8 +58,11 @@ fn (mut ws Client) socket_read_unbuffered(buf_ptr &u8, len int) !int {
 fn (mut ws Client) socket_write(bytes []u8) !int {
 	// Serialize complete frames/batches, including control frames from listen().
 	lock ws.write_lock {
-		if ws.get_state() == .closed || ws.conn.sock.handle <= 1 {
+		if ws.get_state() == .closed || !ws.has_socket() {
 			return error('socket_write: trying to write on a closed socket')
+		}
+		if mut transport := ws.transport {
+			return transport.write(bytes)
 		}
 		if ws.is_ssl {
 			return ws.ssl_conn.write(bytes)
@@ -60,12 +73,32 @@ fn (mut ws Client) socket_write(bytes []u8) !int {
 	}
 }
 
-// shutdown_socket shuts down the socket properly when connection is closed
+// interrupt_read wakes the reader without releasing its descriptor or TLS state.
+fn (mut ws Client) interrupt_read() {
+	if ws.transport != none {
+		// Custom transports own their cancellation policy: close must wake read.
+		ws.shutdown_socket() or {}
+	} else if !isnil(ws.conn) {
+		net.shutdown(ws.conn.sock.handle)
+	}
+}
+
+// shutdown_socket releases the socket after its reader and writers have stopped.
 fn (mut ws Client) shutdown_socket() ! {
 	ws.debug_log('shutting down socket')
-	if ws.is_ssl {
+	already_closed := lock ws.client_state {
+		closed := ws.client_state.transport_closed
+		ws.client_state.transport_closed = true
+		closed
+	}
+	if already_closed {
+		return
+	}
+	if mut transport := ws.transport {
+		transport.close()!
+	} else if ws.is_ssl {
 		ws.ssl_conn.shutdown()!
-	} else {
+	} else if !isnil(ws.conn) {
 		ws.conn.close()!
 	}
 }
@@ -78,17 +111,24 @@ fn (mut ws Client) dial_socket() !&net.TcpConn {
 	} else {
 		http.dial_tcp_via_proxy(ws.proxy_url, tcp_address)!
 	}
-	optval := int(1)
-	t.sock.set_option_int(.keep_alive, optval)!
+	return ws.configure_socket(mut t)
+}
+
+// configure_socket takes ownership of a connected TCP candidate, including
+// option/TLS setup failures before Client.conn can be assigned.
+fn (mut ws Client) configure_socket(mut t net.TcpConn) !&net.TcpConn {
+	mut transferred := false
+	defer {
+		if !transferred { t.close() or {} }
+	}
+	t.sock.set_option_int(.keep_alive, 1)!
 	t.set_read_timeout(ws.read_timeout)
 	t.set_write_timeout(ws.write_timeout)
 	if ws.is_ssl {
-		ws.ssl_conn.connect(mut t, ws.uri.hostname) or {
-			// The TcpConn is not the client's yet, so nothing else can close it: a failed TLS
-			// handshake would otherwise leak the connected socket, and the peer's half of it.
-			t.close() or {}
-			return err
-		}
+		ws.ssl_conn.connect(mut t, ws.uri.hostname)!
+		// SSLConn.connect borrows TCP; a WebSocket owns it until shutdown.
+		ws.ssl_conn.owns_socket = true
 	}
-	return t
+	transferred = true
+	return unsafe { &t }
 }

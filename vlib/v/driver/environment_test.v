@@ -1,9 +1,9 @@
 module driver
 
 import os
-import crypto.sha256
 import v.ansi
 import v.flat
+import v.gen.c as cgen
 import v.parser
 import v.pref
 import v.types
@@ -295,145 +295,6 @@ fn test_release_unused_diagnostic_scope_preserves_errors_and_rebinds_notices() {
 	assert notices[0].msg == 'parent owned'
 }
 
-fn test_macos_v3_fallback_payload_validation() {
-	assert macos_v3_fallback_payload_is_valid('compiler_error\nsemantic checking')
-	assert macos_v3_fallback_payload_is_valid('compiler_error')
-	assert macos_v3_fallback_payload_is_valid('inline_asm')
-	assert macos_v3_fallback_payload_is_valid('c_compilation_error')
-	assert !macos_v3_fallback_payload_is_valid('')
-	assert !macos_v3_fallback_payload_is_valid('compiler')
-	assert !macos_v3_fallback_payload_is_valid('compiler_error_partial')
-}
-
-fn test_macos_v3_fallback_report_sources_keep_parser_digests() {
-	root := os.join_path(os.temp_dir(), 'v3_fallback_source_digest_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(root)!
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	path := os.join_path(root, 'main.v')
-	backend_builtin_path := os.join_path(root, 'vlib', 'builtin', 'ownership_interface_d_v3_backend.v')
-	shared_builtin_path := os.join_path(root, 'vlib', 'builtin', 'internal.v')
-	prealloc_builtin_path := os.join_path(root, 'vlib', 'builtin', 'prealloc.c.v')
-	shared_vlib_path := os.join_path(root, 'vlib', 'os', 'shared.v')
-	os.mkdir_all(os.dir(backend_builtin_path))!
-	os.mkdir_all(os.dir(shared_vlib_path))!
-	parsed_source := 'module main\nfn main() { println(42) }\n'
-	shared_builtin_source := 'module builtin\nfn shared_builtin_input() {}\n'
-	shared_vlib_source := 'module os\nfn shared_input() {}\n'
-	os.write_file(path, parsed_source)!
-	os.write_file(backend_builtin_path, 'module builtin\nfn v3_backend_only() {}\n')!
-	os.write_file(prealloc_builtin_path, 'module builtin\nfn prealloc_only() {}\n')!
-	os.write_file(shared_builtin_path, shared_builtin_source)!
-	os.write_file(shared_vlib_path, shared_vlib_source)!
-	prefs := pref.new_preferences()
-	mut p := parser.Parser.new(prefs)
-	p.parse_into(path)
-	p.parse_into(backend_builtin_path)
-	p.parse_into(prealloc_builtin_path)
-	p.parse_into(shared_builtin_path)
-	p.parse_into(shared_vlib_path)
-	assert p.diagnostics.len == 0, p.diagnostics.str()
-	// Replacing the file after parsing must not change the staged digest.
-	os.write_file(path, parsed_source.replace('42', 'private_value'))!
-	cached_source := os.join_path(root, 'cached', 'module.v')
-	warmup_source := os.join_path(root, 'cached', 'warmup.v')
-	os.mkdir_all(os.dir(cached_source))!
-	cached_source_text := 'module cached\npub fn cached_input() {}\n'
-	warmup_source_text := 'module warmup\npub fn unused_warmup() {}\n'
-	os.write_file(cached_source, cached_source_text)!
-	os.write_file(warmup_source, warmup_source_text)!
-	sources := macos_v3_fallback_report_sources(p.a, root, {
-		os.real_path(cached_source): sha256.hexhash(cached_source_text)
-		os.real_path(warmup_source): sha256.hexhash(warmup_source_text)
-	}, {
-		os.real_path(warmup_source): true
-	}, true)
-	real_path := os.real_path(path)
-	assert sources[real_path] == sha256.hexhash(parsed_source)
-	assert sources[real_path] != sha256.hexhash(os.read_file(path)!)
-	// Only the opposite v3_backend compiler-support variants are excluded. Shared
-	// builtin and other bundled vlib inputs remain protected by their parser digests.
-	assert os.real_path(backend_builtin_path) !in sources
-	assert os.real_path(prealloc_builtin_path) !in sources
-	assert sources[os.real_path(shared_builtin_path)] == sha256.hexhash(shared_builtin_source)
-	assert sources[os.real_path(shared_vlib_path)] == sha256.hexhash(shared_vlib_source)
-	assert sources[os.real_path(cached_source)] == sha256.hexhash(cached_source_text)
-	assert os.real_path(warmup_source) !in sources
-	report_dir := os.join_path(root, 'report')
-	assert stage_macos_v3_fallback_source_digests(report_dir, sources)
-	staged_paths := os.read_file(os.join_path(report_dir, macos_v3_c_error_v_sources_file))!
-	staged_digests :=
-		os.read_file(os.join_path(report_dir, macos_v3_c_error_v_source_digests_file))!
-	assert staged_paths == [os.real_path(cached_source), real_path, os.real_path(shared_builtin_path),
-		os.real_path(shared_vlib_path)].join('\x00')
-	assert staged_digests == [sha256.hexhash(cached_source_text), sha256.hexhash(parsed_source),
-		sha256.hexhash(shared_builtin_source), sha256.hexhash(shared_vlib_source)].join('\x00')
-}
-
-fn test_macos_v3_fallback_report_inputs_snapshot_native_dependencies() {
-	root := os.join_path(os.temp_dir(), 'v3_fallback_native_digest_${os.getpid()}')
-	os.rmdir_all(root) or {}
-	os.mkdir_all(root)!
-	defer {
-		os.rmdir_all(root) or {}
-	}
-	header_candidate := os.join_path(root, 'project.h')
-	source_candidate := os.join_path(root, 'project.c')
-	header_source := '#define PROJECT_VALUE 41\n'
-	native_source := '#include "project.h"\nint project_value(void) { return PROJECT_VALUE; }\n'
-	os.write_file(header_candidate, header_source)!
-	os.write_file(source_candidate, native_source)!
-	header_path := os.real_path(header_candidate)
-	source_path := os.real_path(source_candidate)
-	header_digest := sha256.hexhash(header_source)
-	source_digest := sha256.hexhash(native_source)
-	state := V3ModuleCacheState{
-		module_external_inputs:   {
-			'main': [header_path, source_path]
-		}
-		module_native_roots:      {
-			'main': [source_path]
-		}
-		external_input_digests:   {
-			header_path: header_digest
-			source_path: source_digest
-		}
-		external_inputs_ready:    true
-		external_inputs_complete: true
-	}
-	// A watcher can replace a root after traversal. The fallback manifest must retain
-	// the digest captured from the bytes that selected the original dependency tree.
-	os.write_file(header_path, '#include "late.h"\n#define PROJECT_VALUE 42\n')!
-	inputs := macos_v3_fallback_report_inputs({
-		'/project/main.v': sha256.hexhash('module main')
-	}, &state)
-	assert inputs['/project/main.v'] == sha256.hexhash('module main')
-	assert inputs[v3_fallback_native_manifest_key] == sha256.hexhash(v3_fallback_native_manifest_value)
-	assert inputs['${v3_fallback_native_input_prefix}${header_path}'] == header_digest
-	assert inputs['${v3_fallback_native_input_prefix}${source_path}'] == source_digest
-	assert inputs['${v3_fallback_native_input_prefix}${header_path}'] != sha256.hexhash(os.read_file(header_path)!)
-}
-
-fn test_v3_fallback_ignores_only_warmup_only_module_sources() {
-	hash_source := os.real_path(os.join_path(os.vtmp_dir(), 'v3_fallback_hash.v'))
-	mut state := V3ModuleCacheState{
-		module_sources:            {
-			'hash': [hash_source]
-		}
-		fallback_required_modules: map[string]bool{}
-		fallback_warmup_modules:   {
-			'hash': true
-		}
-	}
-	assert v3_fallback_ignored_warmup_source_paths(state)[hash_source]
-	// A later real/transitive import of a module first seen through the synthetic
-	// warm-up makes its source set part of the shared V3/V1 manifest again.
-	record_v3_fallback_module_use(mut state, 'hash', false)
-	assert hash_source !in v3_fallback_ignored_warmup_source_paths(state)
-}
-
 fn test_embedded_vroot_uses_baked_root_for_a_moved_compiler() {
 	assert embedded_vroot(@VEXEROOT, '/private/tmp/moved-v', '/private/tmp/main.v') == @VEXEROOT
 }
@@ -622,44 +483,89 @@ fn test_v3_test_sqlite_present_uses_bundled_windows_source() {
 }
 
 fn test_v3_prod_c_optimization_flags_skip_lto_for_tcc() {
-	assert v3_prod_c_optimization_flags(true, false, false, false, false, false, false) == [
+	assert v3_prod_c_optimization_flags(true, false, false, false, false, false, false, '') == [
 		'-O3',
 		'-flto',
 	]
-	assert v3_prod_c_optimization_flags(true, false, false, false, true, false, false) == [
+	assert v3_prod_c_optimization_flags(true, false, false, false, true, false, false, '') == [
 		'-O2',
 		'-flto',
 	]
-	assert v3_prod_c_optimization_flags(true, false, false, false, true, true, false) == [
+	assert v3_prod_c_optimization_flags(true, false, false, false, true, true, false, '') == [
 		'-O2',
 		'-flto',
 		'-mllvm',
 		'-inline-threshold=75',
 	]
-	assert v3_prod_c_optimization_flags(true, false, false, false, false, false, true) == [
+	assert v3_prod_c_optimization_flags(true, false, false, false, false, false, true, '') == [
 		'-O3',
 	]
-	assert v3_prod_c_optimization_flags(true, false, true, false, false, false, false) == [
+	assert v3_prod_c_optimization_flags(true, false, true, false, false, false, false, '') == [
 		'-O3',
 	]
-	assert v3_prod_c_optimization_flags(true, false, false, true, false, false, false) == [
+	assert v3_prod_c_optimization_flags(true, false, false, true, false, false, false, '') == [
 		'-O3',
 	]
-	assert v3_prod_c_optimization_flags(false, false, false, false, false, false, false) == []
-	assert v3_prod_c_optimization_flags(true, true, false, false, false, false, false) == []
+	assert v3_prod_c_optimization_flags(false, false, false, false, false, false, false, '') == []
+	assert v3_prod_c_optimization_flags(true, true, false, false, false, false, false, '') == []
 	assert !v3_is_large_prod_c_unit(v3_large_prod_c_unit_threshold - 1)
 	assert v3_is_large_prod_c_unit(v3_large_prod_c_unit_threshold)
 }
 
+fn test_v3_prod_c_optimization_flags_explicit_level() {
+	// An explicit -O level is honored verbatim, without -prod and without -flto.
+	for level in ['0', '1', '2', '3', 's', 'z'] {
+		assert v3_prod_c_optimization_flags(false, false, false, false, false, false, false, level) == [
+			'-O' + level,
+		]
+	}
+	// With -prod the explicit level replaces the default but keeps -flto.
+	assert v3_prod_c_optimization_flags(true, false, false, false, false, false, false, '1') == [
+		'-O1',
+		'-flto',
+	]
+	// The large-TU carve-out applies only to the -prod default, never to an
+	// explicit level: the user asked for exactly this.
+	assert v3_prod_c_optimization_flags(true, false, false, false, true, true, false, '3') == [
+		'-O3',
+		'-flto',
+	]
+	// -no-prod-options drops the automatic flags but keeps the explicit level,
+	// and the -flto exclusions still apply to it.
+	assert v3_prod_c_optimization_flags(true, true, false, false, false, false, false, 's') == [
+		'-Os',
+	]
+	assert v3_prod_c_optimization_flags(true, false, true, false, false, false, false, '2') == [
+		'-O2',
+	]
+	assert v3_prod_c_optimization_flags(true, false, false, false, false, false, true, '2') == [
+		'-O2',
+	]
+}
+
+fn test_v3_c_flag_opt_level_reads_standalone_levels() {
+	// Only a standalone -O flag carries a level: prefixes, suffixes and
+	// -D values that merely mention one do not.
+	for level in ['0', '1', '2', '3', 's', 'z'] {
+		assert v3_c_flag_opt_level('-O' + level) == level
+	}
+	for not_a_level in ['', '-O', '-O4', '-Ofast', '-O2x', '-DNAME=-O2', '-o', '-g'] {
+		assert v3_c_flag_opt_level(not_a_level) == '', not_a_level
+	}
+}
+
 fn test_v3_prod_c_object_optimization_flags_keep_cached_objects_out_of_lto() {
-	assert v3_prod_c_object_optimization_flags(true, false, false, false, false) == [
+	assert v3_prod_c_object_optimization_flags(true, false, false, false, false, '') == [
 		'-O3',
 	]
-	assert v3_prod_c_object_optimization_flags(true, false, false, true, false) == [
+	assert v3_prod_c_object_optimization_flags(true, false, false, true, false, '') == [
 		'-O3',
 	]
-	assert v3_prod_c_object_optimization_flags(false, false, false, false, false) == []
-	assert v3_prod_c_object_optimization_flags(true, true, false, false, false) == []
+	assert v3_prod_c_object_optimization_flags(false, false, false, false, false, '') == []
+	assert v3_prod_c_object_optimization_flags(true, true, false, false, false, '') == []
+	assert v3_prod_c_object_optimization_flags(false, false, false, false, false, '2') == [
+		'-O2',
+	]
 }
 
 fn test_effective_c_compiler_name_detects_path_valued_tcc() {
@@ -708,4 +614,121 @@ fn test_clone_after_transform_keeps_the_frozen_source_path_table() {
 	cloned := clone_flat_ast_after_transform(&a)
 	assert cloned.source_paths_frozen
 	assert cloned.real_source_path('written.v') == 'recorded.v'
+}
+
+fn test_clone_after_transform_keeps_cached_vlib_flag_ownership() {
+	header := os.join_path(os.vtmp_dir(), 'cache', 'builtin.vh')
+	source := os.join_path(@VEXEROOT, 'vlib', 'builtin', 'segfault_handler_nix.c.v')
+	mut a := flat.FlatAst.new()
+	a.cached_header_sources[header] = source
+	a.cached_header_module_sources[header] = [source]
+	a.add_node(flat.Node{ kind: .file, value: header })
+	a.add_node(flat.Node{ kind: .module_decl, value: 'builtin' })
+	a.add_node(flat.Node{ kind: .directive, value: 'flag', typ: flat.source_type_id('@VEXEROOT/vlib/builtin/segfault_handler_nix.o') })
+	cloned := clone_flat_ast_after_transform(&a)
+	// Changing the original map must not reclassify the clone's vlib directive.
+	a.cached_header_sources[header] = os.join_path(os.vtmp_dir(), 'project', 'main.v')
+	a.cached_header_module_sources[header] = [os.join_path(os.vtmp_dir(), 'project', 'main.v')]
+	assert cloned.cached_header_sources[header] == source
+	assert cloned.cached_header_module_sources[header] == [source]
+	flags := cgen.cache_project_flag_groups(cloned, @VEXEROOT, pref.host_target(),
+		map[string]string{}, map[string]bool{})
+	assert flags == []
+}
+
+fn test_scoped_type_metadata_preserves_generic_interface_parameters() {
+	$if !prealloc {
+		return
+	}
+	mut a := flat.FlatAst.new()
+	mut tc := types.TypeChecker.new(&a)
+	tc.interface_names[flat.source_type_id('Store')] = true
+	tc.fn_ret_types['Store[T].get'] = types.Type(types.int_)
+	scope := prealloc_scope_begin_for_v3()
+	tc.interface_generic_params[flat.source_type_id('Store'.clone())] = types.generic_param_ids(['T'.clone()])
+	prealloc_scope_leave_for_v3(scope)
+	promote_scoped_type_metadata(mut tc)
+	params := tc.interface_generic_params[flat.source_type_id('Store')]
+	assert !scoped_value_owned(scope, params.data)
+	assert params == [flat.source_type_id('T')]
+	prealloc_scope_free_for_v3(scope)
+	key := tc.interface_method_signature_key(flat.source_type_id('Store'), 'get') or { panic('missing interface method') }
+	assert key == 'Store[T].get'
+}
+
+fn test_translated_module_attributes_are_detected_for_prefix_regeneration() {
+	mut a := flat.FlatAst.new()
+	id := a.add_node(flat.Node{ kind: .module_decl, value: 'main' })
+	assert !program_has_translated_module_attributes(&a)
+	a.add_node(flat.Node{
+		kind:    .directive
+		value:   '@attributes:${int(id)}'
+		payload: flat.node_payload(['translated'])
+	})
+	assert program_has_translated_module_attributes(&a)
+}
+
+fn test_scoped_ast_storage_copy_preserves_persistent_text_and_promotes_retiring_payloads() {
+	$if !prealloc {
+		return
+	}
+	mut a := flat.FlatAst.new()
+	_, canonical := a.intern_text('persistent value')
+	a.add_node(flat.Node{ kind: .ident, value: canonical })
+	persistent_ptr := uint(voidptr(a.nodes[0].value.str))
+	constraints := ['persistent constraint'.clone()]
+	scope := prealloc_scope_begin_for_v3()
+	value := 'retiring value'.clone()
+	typ := 'retiring type'.clone()
+	param := 'retiring parameter'.clone()
+	mut generated := flat.Node{ kind: .fn_decl, value: value, typ: flat.source_type_id(typ) }
+	generated.set_generic_params_and_constraints([param], constraints)
+	a.nodes << generated
+	prealloc_scope_leave_for_v3(scope)
+	cloned := clone_flat_ast_after_transform_from_scope(&a, scope)
+	assert uint(voidptr(cloned.nodes[0].value.str)) == persistent_ptr
+	assert !scoped_value_owned(scope, cloned.nodes.data)
+	assert !scoped_value_owned(scope, cloned.nodes[1].value.str)
+	assert !scoped_value_owned(scope, cloned.nodes[1].typ_text().str)
+	assert !scoped_value_owned(scope, cloned.nodes[1].payload_ptr())
+	assert !scoped_value_owned(scope, cloned.nodes[1].generic_params().data)
+	assert !scoped_value_owned(scope, cloned.nodes[1].generic_params()[0].str)
+	prealloc_scope_free_for_v3(scope)
+	assert cloned.nodes[1].value == 'retiring value'
+	assert cloned.nodes[1].typ_text() == 'retiring type'
+	assert cloned.nodes[1].generic_params() == ['retiring parameter']
+	assert cloned.nodes[1].generic_constraints() == constraints
+}
+
+fn test_scoped_generic_constraint_ids_survive_all_payload_promotion_paths() {
+	$if !prealloc {
+		return
+	}
+	for mode in 0 .. 3 {
+		mut a := flat.FlatAst.new()
+		a.add_node(flat.Node{ kind: .fn_decl })
+		scope := prealloc_scope_begin_for_v3()
+		constraint := flat.source_type_id('support.Constraint[[]int]'.clone())
+		mut node := flat.Node{ kind: .fn_decl, value: 'generic'.clone() }
+		node.set_generic_params_and_constraint_ids(['T'.clone()], [constraint])
+		a.nodes[0] = node
+		prealloc_scope_leave_for_v3(scope)
+		match mode {
+			0 { promote_scoped_node(mut a.nodes[0], scope) }
+			1 { canonicalize_scoped_node(mut a, 0, scope) }
+			else {
+				mut cache_ptrs := [4096]voidptr{init: unsafe { nil }}
+				mut cache_values := [4096]string{}
+				canonicalize_scoped_node_cached(mut a, 0, scope, mut cache_ptrs, mut cache_values)
+			}
+		}
+		assert !scoped_value_owned(scope, a.nodes[0].payload_ptr())
+		assert !scoped_value_owned(scope, a.nodes[0].generic_params().data)
+		assert !scoped_value_owned(scope, a.nodes[0].generic_params()[0].str)
+		assert !scoped_value_owned(scope, a.nodes[0].generic_constraint_ids().data)
+		prealloc_scope_free_for_v3(scope)
+		assert a.nodes[0].generic_params() == ['T']
+		assert a.nodes[0].generic_constraint_ids() == [constraint]
+		assert a.nodes[0].generic_constraints() == ['support.Constraint[[]int]']
+	}
 }

@@ -4,7 +4,6 @@
 module arm64
 
 import os
-import time
 
 // C.open declares the C open symbol used by arm64.
 fn C.open(charptr, int, ...int) int
@@ -50,7 +49,22 @@ const cs_page_size_arm64 = 16384 // Code signing page size for ARM64 macOS
 
 const cs_page_shift_arm64 = 14 // log2(16384)
 
-const o_wronly_creat_trunc = $if linux { 0x241 } $else { 0x601 }
+// The output file is created through the C library's open(), and the create and
+// truncate bits are laid out differently per platform: the BSD family (and so
+// macOS, the only target this linker was built for) uses 0x200/0x400, Linux
+// 0x40/0x200 and MSVCRT 0x100/0x200. One constant only ever suits one of them;
+// the others silently fail to create the file. MSVCRT also needs binary mode
+// to preserve instruction bytes, including bytes equal to a newline.
+const o_wronly_creat_trunc = $if windows {
+	0x8301
+} $else $if linux {
+	0x241
+} $else {
+	0x601
+}
+
+// MSVCRT accepts read/write permission bits, without POSIX executable bits.
+const output_file_permissions = $if windows { 0o600 } $else { 0o755 }
 
 // ARM64 page size on macOS
 const page_size = 0x4000 // 16KB
@@ -102,7 +116,7 @@ const force_external_syms = ['_malloc', '_free', '_calloc', '_realloc', '_exit',
 	'_unsetenv', '_sysconf', '_uname', '_gethostname', '_pthread_mutex_init', '_pthread_mutex_lock',
 	'_pthread_mutex_trylock', '_pthread_mutex_unlock', '_pthread_mutex_destroy', '_pthread_self',
 	'_pthread_create', '_pthread_join', '_pthread_detach', '_pthread_attr_init', '_pthread_attr_setstacksize',
-	'_pthread_attr_destroy', '_pthread_key_create', '_pthread_key_delete', '_pthread_getspecific',
+	'_pthread_attr_destroy', '_pthread_attr_set_qos_class_np', '_pthread_key_create', '_pthread_key_delete', '_pthread_getspecific',
 	'_pthread_setspecific', '_pthread_rwlockattr_init', '_pthread_rwlockattr_setpshared',
 	'_pthread_rwlockattr_destroy', '_pthread_rwlock_init', '_pthread_rwlock_rdlock',
 	'_pthread_rwlock_wrlock', '_pthread_rwlock_tryrdlock',
@@ -170,6 +184,10 @@ pub struct Linker {
 	// Frameworks to link (e.g. ['Metal', 'Cocoa', 'QuartzCore'])
 pub mut:
 	frameworks []string
+	// freestanding keeps the program's own definitions of libc-named symbols
+	// (the `-freestanding` runtime's malloc/free/memcpy/exit/...) instead of
+	// forcing them to libSystem.
+	freestanding bool
 
 	// Output buffer
 mut:
@@ -205,6 +223,31 @@ mut:
 
 	// Code start offset (after header + load commands)
 	code_start int
+
+	// force_external_syms entries that a freestanding program defines itself
+	local_runtime_syms map[string]bool
+}
+
+// is_forced_external reports whether `name` must bind to libSystem even when the
+// object defines it. Hosted V wrappers (malloc, free, exit) call the libc symbol
+// of the same name, so the import keeps them from recursing; a freestanding
+// runtime supplies those bodies itself, and its definitions win.
+fn (l &Linker) is_forced_external(name string) bool {
+	return name in force_external_syms && name !in l.local_runtime_syms
+}
+
+// collect_local_runtime_syms records the force_external_syms entries that a
+// freestanding object defines in one of its sections.
+fn (mut l Linker) collect_local_runtime_syms() {
+	if !l.freestanding {
+		return
+	}
+	for sym in l.macho.symbols {
+		// N_SECT (0x0E) means the symbol is defined in a section
+		if (sym.type_ & 0x0E) == 0x0E && sym.name in force_external_syms {
+			l.local_runtime_syms[sym.name] = true
+		}
+	}
 }
 
 // new creates a Linker value for arm64.
@@ -227,16 +270,15 @@ pub fn (mut l Linker) link(output_path string, entry_name string) {
 	// Pre-allocate buffer with estimated size to avoid reallocations
 	estimated_size := l.macho.text_data.len + l.macho.str_data.len + l.macho.data_data.len + 0x10000
 	l.buf = []u8{cap: estimated_size}
-	mut t := time.now()
-	mut t_total := time.now()
 
+	l.collect_local_runtime_syms()
 	// First pass: collect all defined symbols (except external ones)
 	mut defined_syms := map[string]bool{}
 	for sym in l.macho.symbols {
 		// N_SECT (0x0E) means symbol is defined in a section
 		if (sym.type_ & 0x0E) == 0x0E {
 			// Don't track external symbols as defined - they should come from libc
-			if sym.name !in force_external_syms {
+			if !l.is_forced_external(sym.name) {
 				defined_syms[sym.name] = true
 			}
 		}
@@ -252,7 +294,7 @@ pub fn (mut l Linker) link(output_path string, entry_name string) {
 	// are intentionally left out so they keep resolving to their local definition.
 	for sym in l.macho.symbols {
 		is_undefined_extern := sym.type_ == 0x01 && sym.name !in defined_syms
-		if (sym.name in force_external_syms || is_undefined_extern) && sym.name !in l.extern_syms {
+		if (l.is_forced_external(sym.name) || is_undefined_extern) && sym.name !in l.extern_syms {
 			l.extern_syms << sym.name
 			l.sym_to_got[sym.name] = l.extern_syms.len - 1
 		}
@@ -413,7 +455,7 @@ pub fn (mut l Linker) link(output_path string, entry_name string) {
 			// Skip undefined symbols
 			continue
 		}
-		if sym.name in force_external_syms {
+		if l.is_forced_external(sym.name) {
 			continue
 		}
 
@@ -485,17 +527,11 @@ pub fn (mut l Linker) link(output_path string, entry_name string) {
 	// Patch LINKEDIT segment with actual values (including signature)
 	l.patch_linkedit(linkedit_start, bind_off, l.linkedit_size)
 
-	println('  headers+cmds: ${time.since(t)}')
-	t = time.now()
-
 	// Pad to code start (after header + load commands)
 	l.pad_to(l.code_start)
 
 	// Write text section with relocations applied
 	l.write_text_with_relocations()
-
-	println('  text+relocs: ${time.since(t)}')
-	t = time.now()
 
 	// Write cstring section
 	l.buf << l.macho.str_data
@@ -530,9 +566,6 @@ pub fn (mut l Linker) link(output_path string, entry_name string) {
 	// Align code signature start in LINKEDIT.
 	l.write_zeros(cs_pad)
 
-	println('  padding+data: ${time.since(t)}')
-	t = time.now()
-
 	// Generate and write code signature (ad-hoc signing)
 	signature := l.generate_code_signature(ident)
 	l.buf << signature
@@ -544,27 +577,35 @@ pub fn (mut l Linker) link(output_path string, entry_name string) {
 		write_u32_le_at(mut l.buf, codesig_cmd_start + 12, u32(actual_cs_size))
 	}
 
-	println('  codesign: ${time.since(t)}')
-	t = time.now()
-
 	tmp_output_path := '${output_path}.tmp.${os.getpid()}'
 	if !write_file_array_raw(tmp_output_path, l.buf) {
 		panic('failed to write output file')
 	}
-	if C.chmod(&char(tmp_output_path.str), 0o755) != 0 {
+	if C.chmod(&char(tmp_output_path.str), output_file_permissions) != 0 {
 		panic('failed to chmod output file')
 	}
-	if C.rename(&char(tmp_output_path.str), &char(output_path.str)) != 0 {
+	if !replace_output_file(tmp_output_path, output_path) {
 		panic('failed to rename output file')
 	}
+}
 
-	println('  file write: ${time.since(t)}')
-	println('  TOTAL linker: ${time.since(t_total)}')
+// replace_output_file publishes the completed output using the host rename semantics.
+fn replace_output_file(tmp_output_path string, output_path string) bool {
+	if C.rename(&char(tmp_output_path.str), &char(output_path.str)) == 0 {
+		return true
+	}
+	$if windows {
+		// MSVCRT rename cannot replace an existing destination. POSIX rename
+		// already can, so its failure must preserve the previous output.
+		C.remove(&char(output_path.str))
+		return C.rename(&char(tmp_output_path.str), &char(output_path.str)) == 0
+	}
+	return false
 }
 
 // write_file_array_raw writes file array raw output for arm64.
 fn write_file_array_raw(path string, data []u8) bool {
-	fd := C.open(&char(path.str), o_wronly_creat_trunc, 0o755)
+	fd := C.open(&char(path.str), o_wronly_creat_trunc, output_file_permissions)
 	if fd < 0 {
 		return false
 	}
@@ -1143,7 +1184,7 @@ fn (mut l Linker) write_text_with_relocations() {
 		// N_SECT (0x0E) means symbol is defined in a section
 		if (sym.type_ & 0x0E) == 0x0E {
 			// Skip external symbols - they should always resolve to libc
-			is_external := sym.name in force_external_syms
+			is_external := l.is_forced_external(sym.name)
 			if sym.sect == 1 {
 				// Text section symbol (code)
 				addr := code_vmaddr + sym.value
@@ -1211,6 +1252,11 @@ fn (mut l Linker) write_text_with_relocations() {
 					exit(1)
 				}
 				rel := i64(sym_addr) - i64(pc)
+				if rel < -(i64(1) << 27) || rel >= (i64(1) << 27) {
+					// Larger programs never reach here: the driver links them externally.
+					eprintln('LINKER: `${sym_name}` is out of `bl` range')
+					exit(1)
+				}
 				imm26 := (rel >> 2) & 0x3FFFFFF
 				instr := read_u32_le(text, r.addr)
 				new_instr := (instr & 0xFC000000) | u32(imm26)

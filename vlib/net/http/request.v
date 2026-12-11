@@ -12,17 +12,58 @@ import time
 
 pub type RequestRedirectFn = fn (request &Request, nredirects int, new_url string) !
 
+// A callback abort is application control flow, not a failed transport that
+// can be replayed. Keep its original error until Request.do returns it.
+const progress_callback_error_code = -20015
+
+struct ProgressCallbackError {
+	cause IError @[required]
+}
+
+fn (err ProgressCallbackError) msg() string { return err.cause.msg() }
+
+fn (_ ProgressCallbackError) code() int { return progress_callback_error_code }
+
 pub type RequestProgressFn = fn (request &Request, chunk []u8, read_so_far u64) !
 
 pub type RequestProgressBodyFn = fn (request &Request, chunk []u8, body_read_so_far u64, body_expected_size u64, status_code int) !
 
 pub type RequestFinishFn = fn (request &Request, final_size u64) !
 
+// RequestBodyLimitError is returned when a declared Content-Length exceeds the configured limit.
+pub struct RequestBodyLimitError {
+	Error
+}
+
+// msg returns why a declared request body exceeds the configured limit.
+pub fn (_ RequestBodyLimitError) msg() string {
+	return 'request body exceeds the configured limit'
+}
+
+// RequestHeaderLimitError is returned when an HTTP/1 request head exceeds its byte limit.
+pub struct RequestHeaderLimitError {
+	Error
+}
+
+pub fn (_ RequestHeaderLimitError) msg() string {
+	return 'request head exceeds the configured limit'
+}
+
+struct RequestFramingError {
+	Error
+}
+
+fn (_ RequestFramingError) msg() string {
+	return 'invalid or unsupported request body framing'
+}
+
 // Request holds information about an HTTP request (either received by
 // a server or to be sent by a client)
 pub struct Request {
 mut:
 	cookies map[string]string
+	// ReverseProxy preserves the upstream representation and its encoding headers.
+	raw_response_body bool
 pub mut:
 	version    Version = .v1_1
 	method     Method  = .get
@@ -52,18 +93,17 @@ pub mut:
 	remote_addr string
 	user_ptr    voidptr
 	proxy       &HttpProxy = unsafe { nil }
-	// NOT implemented for ssl connections
-	// time = -1 for no timeout
+	// Read and write timeouts are independent on HTTP and HTTPS connections.
 	read_timeout  i64 = 30 * time.second
 	write_timeout i64 = 30 * time.second
 
-	validate                 bool // when true, certificate failures will stop further processing
+	validate                 bool = true // abort on an invalid certificate; false skips it, except HTTP/3 which always verifies
 	verify                   string
 	cert                     string
 	cert_key                 string
 	in_memory_verification   bool // if true, verify, cert, and cert_key are read from memory, not from a file
 	allow_redirect           bool = true // whether to allow redirect
-	max_retries              int  = 5    // maximum number of retries required when an underlying socket error occurs
+	max_retries              int  = 5    // outer attempt limit, including the initial attempt; 0 makes one attempt without retrying
 	enable_http2             bool // opt in to HTTP/2 for HTTPS: advertise ALPN `h2, http/1.1` and use HTTP/2 if selected. HTTP/1.1 is the default. Ignored for plain http://. Progress callbacks and receive limits work on HTTP/2; on_progress fires per DATA frame payload.
 	enable_http3             bool // when true and the URL is https, use HTTP/3 (QUIC over UDP) for this request instead of the TCP-based HTTP/1.1/2 path. **Requires building with `-d http3`**: the QUIC/TLS/QPACK stack is compiled only on demand so ordinary net.http and veb builds do not pay its compile-time cost -- without the flag, an enable_http3 request fails fast with a "not compiled in" error. Opt-in only (default false) and, unlike enable_http2, never automatically probed: UDP has no fast-fail signal the way a closed TCP port does, so there is no automatic fallback to HTTP/1.1/2 if the h3 attempt fails or times out -- that decision is the caller's. Ignored for plain http://. req.cert/req.cert_key (mutual TLS) are not supported by this v1 HTTP/3 client; setting either alongside enable_http3 fails the request immediately rather than silently ignoring them. req.validate is also not honorable yet: net.quic's client TLS stack has no skip-verification mode at all (v1 limitation, unlike the h1/h2 ssl.SSLConn path), so certificate validation is always enforced regardless of this flag. **req.verify is effectively REQUIRED for HTTP/3 today**: net.quic's TLS 1.3 stack has no OS/default trust-store fallback of any kind (unlike the h1/h2 ssl.SSLConn path, which uses the platform's own trust store when req.verify is empty) -- leaving req.verify unset means every h3 request fails certificate verification against every real server, since there are no trust anchors to validate against at all. on_progress / on_progress_body / stop_copying_limit / stop_receiving_limit are not honored on the HTTP/3 path (see H3ClientRequest's own scope note).
 	disable_connection_reuse bool // opt out of the shared connection pool: open a fresh connection for this request, send `Connection: close`, and close the connection after the response (the pre-pooling behavior)
@@ -73,8 +113,9 @@ pub mut:
 	on_progress_body RequestProgressBodyFn = unsafe { nil }
 	on_finish        RequestFinishFn       = unsafe { nil }
 
-	stop_copying_limit   i64 = -1 // positive limits cap body bytes copied to the response. Progress callbacks continue until the full response is read
-	stop_receiving_limit i64 = -1 // after this many bytes are received, break out of the loop that reads the response, effectively stopping the request early. No more on_progress callbacks will be fired. The on_finish callback will fire.
+	stop_copying_limit           i64 = -1 // positive limits cap body bytes copied to the response. Progress callbacks continue until the full response is read
+	stop_receiving_limit         i64 = -1 // after this many bytes are received, break out of the loop that reads the response, effectively stopping the request early. No more on_progress callbacks will be fired. The on_finish callback will fire.
+	max_total_decompressed_bytes i64 = default_max_total_decompressed_bytes // cumulative decoded-byte limit; per-stage array ceilings still apply
 }
 
 @[manualfree]
@@ -85,37 +126,37 @@ fn (mut req Request) free() {
 		for i := 0; i < req.header.cur_pos; i++ {
 			mut key := req.header.data[i].key
 			mut value := req.header.data[i].value
-			key_ptr := u64(usize(key.str))
+			key_ptr := u64(uint(key.str))
 			if key_ptr !in freed_ptrs {
 				key.free()
 				freed_ptrs[key_ptr] = true
 			}
-			value_ptr := u64(usize(value.str))
+			value_ptr := u64(uint(value.str))
 			if value_ptr !in freed_ptrs {
 				value.free()
 				freed_ptrs[value_ptr] = true
 			}
 		}
 		mut host := req.host
-		host_ptr := u64(usize(host.str))
+		host_ptr := u64(uint(host.str))
 		if host_ptr !in freed_ptrs {
 			host.free()
 			freed_ptrs[host_ptr] = true
 		}
 		mut data := req.data
-		data_ptr := u64(usize(data.str))
+		data_ptr := u64(uint(data.str))
 		if data_ptr !in freed_ptrs {
 			data.free()
 			freed_ptrs[data_ptr] = true
 		}
 		mut url := req.url
-		url_ptr := u64(usize(url.str))
+		url_ptr := u64(uint(url.str))
 		if url_ptr !in freed_ptrs {
 			url.free()
 			freed_ptrs[url_ptr] = true
 		}
 		mut user_agent := req.user_agent
-		user_agent_ptr := u64(usize(user_agent.str))
+		user_agent_ptr := u64(uint(user_agent.str))
 		if user_agent_ptr !in freed_ptrs {
 			user_agent.free()
 			freed_ptrs[user_agent_ptr] = true
@@ -125,25 +166,25 @@ fn (mut req Request) free() {
 		// there is no port to strip. The freed_ptrs guard is what keeps that
 		// from being a double free, here as for every other field.
 		mut remote_addr := req.remote_addr
-		remote_addr_ptr := u64(usize(remote_addr.str))
+		remote_addr_ptr := u64(uint(remote_addr.str))
 		if remote_addr_ptr !in freed_ptrs {
 			remote_addr.free()
 			freed_ptrs[remote_addr_ptr] = true
 		}
 		mut verify := req.verify
-		verify_ptr := u64(usize(verify.str))
+		verify_ptr := u64(uint(verify.str))
 		if verify_ptr !in freed_ptrs {
 			verify.free()
 			freed_ptrs[verify_ptr] = true
 		}
 		mut cert := req.cert
-		cert_ptr := u64(usize(cert.str))
+		cert_ptr := u64(uint(cert.str))
 		if cert_ptr !in freed_ptrs {
 			cert.free()
 			freed_ptrs[cert_ptr] = true
 		}
 		mut cert_key := req.cert_key
-		cert_key_ptr := u64(usize(cert_key.str))
+		cert_key_ptr := u64(uint(cert_key.str))
 		if cert_key_ptr !in freed_ptrs {
 			cert_key.free()
 			freed_ptrs[cert_key_ptr] = true
@@ -160,12 +201,14 @@ pub fn (mut req Request) reset() {
 
 // add_header adds the key and value of an HTTP request header
 // To add a custom header, use add_custom_header
+// CR, LF and NUL in the value are replaced by a space, see `Header.add`
 pub fn (mut req Request) add_header(key CommonHeader, val string) {
 	req.header.add(key, val)
 }
 
 // add_custom_header adds the key and value of an HTTP request header
 // This method may fail if the key contains characters that are not permitted
+// or the value contains CR, LF or NUL
 pub fn (mut req Request) add_custom_header(key string, val string) ! {
 	return req.header.add_custom(key, val)
 }
@@ -214,7 +257,9 @@ fn (mut req Request) set_remote_addr(addr string) {
 	}
 }
 
-// add_cookie adds a cookie to the request.
+// add_cookie adds a cookie to the request. The name and value are stored as given,
+// and `Request.cookie` returns them unchanged. They are sanitized when the request
+// is sent: see `cookie_header_value` for what is written to the Cookie header.
 pub fn (mut req Request) add_cookie(c Cookie) {
 	req.cookies[c.name] = c.value
 }
@@ -236,20 +281,42 @@ pub fn (req &Request) cookie(name string) ?Cookie {
 
 // cookie_header_value returns the value net.http sends in the Cookie header,
 // combining request cookies and explicit Cookie field values.
+//
+// A request cookie (from `add_cookie`, or from `cookies` of `http.fetch`) is written
+// as one `name=value` pair. Its value goes through `sanitize_cookie_value`, which
+// removes control characters, quotes, semicolons, backslashes and non-ASCII bytes.
+// A cookie whose name is empty, or contains `;`, `=`, a space, a control character
+// or a non-ASCII byte, is left out: rewriting the name would send another cookie.
+// Explicit Cookie field values of the header are appended unchanged.
 pub fn (req &Request) cookie_header_value() string {
 	return req.cookie_header_value_with_header(req.header)
 }
 
+// cookie_header_value_with_header is the only place that turns `req.cookies` into
+// header text. The HTTP/1.1, HTTP/2 and HTTP/3 clients and net.http.signature all
+// take the value from here, so what it sanitizes is sanitized for all of them.
 fn (req &Request) cookie_header_value_with_header(header Header) string {
 	mut parts := []string{cap: req.cookies.len + header.values(.cookie).len}
 	for key, value in req.cookies {
-		parts << '${key}=${value}'
+		if !is_request_cookie_name_writable(key) {
+			continue
+		}
+		parts << '${key}=${sanitize_cookie_value(value)}'
 	}
 	parts << header.values(.cookie)
 	return parts.join('; ')
 }
 
+// is_request_cookie_name_writable reports whether `name` can be the name of a
+// `name=value` pair in a Cookie header. It has to be a valid cookie name, and it
+// must not contain `;` or `=` whatever else `is_cookie_name_valid` lets through:
+// a reader ends the pair at the first `;` and the name at the first `=`.
+fn is_request_cookie_name_writable(name string) bool {
+	return is_cookie_name_valid(name) && !name.contains_any(';=')
+}
+
 // do will send the HTTP request and returns `http.Response` as soon as the response is received
+// It returns a `HeaderValueError` if `user_agent` contains CR, LF or NUL
 pub fn (req &Request) do() !Response {
 	mut rurl := urllib.parse(req.url) or { return error('http.Request.do: invalid url ${req.url}') }
 	mut resp := Response{}
@@ -257,11 +324,17 @@ pub fn (req &Request) do() !Response {
 	mut data := req.data
 	mut header := req.header
 	mut nredirects := 0
+	// user_agent is sent as a field value by every protocol version, and it
+	// is not stored in a Header, which keeps CR, LF and NUL out of its values.
+	check_header_value('User-Agent', req.user_agent)!
 	for {
 		if nredirects == max_redirects {
 			return error('http.request.do: maximum number of redirects reached (${max_redirects})')
 		}
-		qresp := req.method_and_url_to_response(method, rurl, data, header)!
+		qresp := req.method_and_url_to_response(method, rurl, data, header) or {
+			if err is ProgressCallbackError { return err.cause }
+			return err
+		}
 		resp = qresp
 		if !req.allow_redirect {
 			break
@@ -273,6 +346,10 @@ pub fn (req &Request) do() !Response {
 		}
 		// follow any redirects
 		mut redirect_url := resp.header.get(.location) or { '' }
+		if redirect_url.len == 0 {
+			// a 3xx without a Location header is terminal; hand the response back
+			break
+		}
 		mut qrurl := urllib.URL{}
 		if redirect_url.len > 0 && redirect_url[0] == `/` {
 			qrurl = rurl.parse(redirect_url) or {
@@ -287,11 +364,41 @@ pub fn (req &Request) do() !Response {
 		if req.on_redirect != unsafe { nil } {
 			req.on_redirect(req, nredirects, redirect_url)!
 		}
+		if !same_origin(rurl, qrurl) {
+			header.delete(.authorization)
+		}
 		method, data, header = redirected_request_parts(method, status, data, header)
 		rurl = qrurl
 		nredirects++
 	}
 	return resp
+}
+
+fn same_origin(first urllib.URL, second urllib.URL) bool {
+	return first.scheme.to_lower() == second.scheme.to_lower()
+		&& same_origin_hostname(first.hostname(), second.hostname())
+		&& effective_port(first) == effective_port(second)
+}
+
+fn same_origin_hostname(first string, second string) bool {
+	first_zone := first.index('%') or { return first.to_lower() == second.to_lower() }
+	second_zone := second.index('%') or { return false }
+	return first[..first_zone].to_lower() == second[..second_zone].to_lower()
+		&& first[first_zone..] == second[second_zone..]
+}
+
+fn effective_port(url urllib.URL) int {
+	port := url.port()
+	if port != '' {
+		return port.int()
+	}
+	if url.scheme == 'http' {
+		return 80
+	}
+	if url.scheme == 'https' {
+		return 443
+	}
+	return 0
 }
 
 fn redirected_request_parts(method Method, status Status, data string, header Header) (Method, string, Header) {
@@ -342,15 +449,15 @@ fn (req &Request) method_and_url_to_response(method Method, url urllib.URL, data
 			nport = 443
 		}
 	}
-	// println('fetch ${method}, ${scheme}, ${host_name}, ${nport}, ${path} ')
+	attempts := if req.max_retries > 1 { req.max_retries } else { 1 }
 	if req.proxy == unsafe { nil } && !req.disable_connection_reuse
 		&& (scheme == 'http' || scheme == 'https') {
 		// Default path: route through the shared connection-pooling Transport,
 		// which reuses keep-alive connections across requests to the same origin.
 		mut transport := default_transport()
-		for i in 0 .. req.max_retries {
+		for i in 0 .. attempts {
 			res := transport.round_trip(req, method, scheme, host_name, nport, path, data, header) or {
-				if i == req.max_retries - 1 || is_no_need_retry_error(err.code()) {
+				if i == attempts - 1 || is_no_need_retry_error(err.code()) {
 					return err
 				}
 				continue
@@ -359,11 +466,14 @@ fn (req &Request) method_and_url_to_response(method Method, url urllib.URL, data
 		}
 		return error('http.request.method_and_url_to_response: exhausted retries')
 	}
+	// Unlike the pooled transport, these paths do not distinguish pre-send
+	// errors from failures after the request may have reached the server.
+	unpooled_attempts := if transport_is_idempotent(method) { attempts } else { 1 }
 	if scheme == 'https' && req.proxy == unsafe { nil } {
 		// println('ssl_do( ${nport}, ${method}, ${host_name}, ${path} )')
-		for i in 0 .. req.max_retries {
+		for i in 0 .. unpooled_attempts {
 			res := req.ssl_do(nport, method, host_name, path, data, header) or {
-				if i == req.max_retries - 1 || is_no_need_retry_error(err.code()) {
+				if i == unpooled_attempts - 1 || is_no_need_retry_error(err.code()) {
 					return err
 				}
 				continue
@@ -372,9 +482,9 @@ fn (req &Request) method_and_url_to_response(method Method, url urllib.URL, data
 		}
 	} else if scheme == 'http' && req.proxy == unsafe { nil } {
 		// println('http_do( ${nport}, ${method}, ${host_name}, ${path} )')
-		for i in 0 .. req.max_retries {
+		for i in 0 .. unpooled_attempts {
 			res := req.http_do('${host_name}:${nport}', method, path, data, header) or {
-				if i == req.max_retries - 1 || is_no_need_retry_error(err.code()) {
+				if i == unpooled_attempts - 1 || is_no_need_retry_error(err.code()) {
 					return err
 				}
 				continue
@@ -382,9 +492,9 @@ fn (req &Request) method_and_url_to_response(method Method, url urllib.URL, data
 			return res
 		}
 	} else if req.proxy != unsafe { nil } {
-		for i in 0 .. req.max_retries {
+		for i in 0 .. unpooled_attempts {
 			res := req.proxy.http_do(url, method, path, req, data, header) or {
-				if i == req.max_retries - 1 || is_no_need_retry_error(err.code()) {
+				if i == unpooled_attempts - 1 || is_no_need_retry_error(err.code()) {
 					return err
 				}
 				continue
@@ -494,6 +604,7 @@ fn (req &Request) http_do(host string, method Method, path string, data string, 
 	host_name, port := net.split_address(host)!
 	s := req.build_request_headers_with(method, host_name, port, 80, path, data, header)!
 	mut client := net.dial_tcp(host)!
+	defer { client.close() or {} }
 	client.set_read_timeout(req.read_timeout)
 	client.set_write_timeout(req.write_timeout)
 	// TODO: this really needs to be exposed somehow
@@ -504,7 +615,6 @@ fn (req &Request) http_do(host string, method Method, path string, data string, 
 		eprintln('')
 	}
 	response_data := req.read_all_from_client_connection(client)!
-	client.close()!
 	response_text := response_data.data.bytestr()
 	$if trace_http_response ? {
 		eprint('< ')
@@ -676,11 +786,13 @@ fn chunked_hex_value(ch u8) u8 {
 }
 
 struct ReceivedResponseInfo {
-	headers_end         int = -1
-	is_chunked_transfer bool
-	has_truncated_body  bool
-	body_is_dechunked   bool
-	stop_copying_limit  i64 = -1
+	raw_body                     bool
+	headers_end                  int = -1
+	is_chunked_transfer          bool
+	has_truncated_body           bool
+	body_is_dechunked            bool
+	stop_copying_limit           i64 = -1
+	max_total_decompressed_bytes i64 = default_max_total_decompressed_bytes
 	// reusable is true when the read loop terminated via precise response
 	// framing (Content-Length satisfied, chunked transfer complete, or a
 	// no-body status), meaning the connection holds no response leftovers and
@@ -691,14 +803,31 @@ struct ReceivedResponseInfo {
 
 fn parse_received_response(response_text string, info ReceivedResponseInfo) !Response {
 	mut response := if info.body_is_dechunked {
-		parse_response(response_text[..info.headers_end])!
+		parse_response_with_options(response_text[..info.headers_end],
+			raw_body:                     info.raw_body
+			headers_only:                 true
+			max_total_decompressed_bytes: info.max_total_decompressed_bytes
+			stop_copying_limit:           info.stop_copying_limit
+			input_truncated:              info.has_truncated_body
+		)!
 	} else {
-		parse_response(response_text)!
+		parse_response_with_options(response_text,
+			raw_body:                     info.raw_body
+			max_total_decompressed_bytes: info.max_total_decompressed_bytes
+			stop_copying_limit:           info.stop_copying_limit
+			input_truncated:              info.has_truncated_body
+		)!
 	}
 	if info.body_is_dechunked {
 		// Chunk framing is already removed, but Content-Encoding still applies.
-		response.body = decode_response_body(response_text[info.headers_end..],
-			response.header.get(.content_encoding) or { '' })
+		body := response_text[info.headers_end..]
+		response.body = if info.raw_body {
+			body
+		} else {
+			decode_response_body(body, response.header.get(.content_encoding) or { '' },
+				info.max_total_decompressed_bytes, info.stop_copying_limit,
+				info.has_truncated_body)!
+		}
 	}
 	// A complete compressed body can expand beyond the copying limit.
 	if info.stop_copying_limit > 0 && response.body.len > info.stop_copying_limit {
@@ -744,22 +873,31 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 	mut status_code := -1
 	mut has_truncated_body := false
 	mut framed_complete := false
+	// The bytes read past any interim responses are this loop's first input.
+	pending, pending_eof := req.read_past_interim_responses(con, receive_chunk_cb, bp)!
+	mut pending_pos := 0
 	for {
 		readcounter++
-		len := receive_chunk_cb(con, bp, bufsize) or {
-			if err is io.Eof {
-				body_so_far := if headers_end >= 0 && old_len > body_pos {
-					old_len - body_pos
-				} else {
-					u64(0)
-				}
-				if !response_has_no_body(req.method, status_code) {
-					validate_received_response_completion(has_content_length, expected_size,
-						body_so_far, is_chunked_transfer, chunked_body_tracker.complete)!
-				}
-				break
+		mut len := 0
+		mut at_eof := false
+		if pending_pos < pending.len {
+			len = if pending.len - pending_pos < bufsize {
+				pending.len - pending_pos
+			} else {
+				bufsize
 			}
-			return err
+			unsafe { vmemcpy(bp, &pending[pending_pos], len) }
+			pending_pos += len
+		} else if pending_eof {
+			at_eof = true
+		} else {
+			len = receive_chunk_cb(con, bp, bufsize) or {
+				if err !is io.Eof {
+					return err
+				}
+				at_eof = true
+				0
+			}
 		}
 		$if debug_http ? {
 			eprintln('ssl_do, read ${readcounter:4d} | len: ${len}')
@@ -767,7 +905,7 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 			eprintln(unsafe { tos(bp, len) })
 			eprintln('-'.repeat(20))
 		}
-		if len <= 0 {
+		if at_eof || len <= 0 {
 			body_so_far := if headers_end >= 0 && old_len > body_pos {
 				old_len - body_pos
 			} else {
@@ -788,7 +926,7 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 			status_code = http_line.all_after(' ').all_before(' ').int()
 		}
 		if req.on_progress != unsafe { nil } {
-			req.on_progress(req, bchunk, u64(new_len))!
+			req.on_progress(req, bchunk, u64(new_len)) or { return ProgressCallbackError{ cause: err } }
 		}
 		if headers_end < 0 {
 			unsafe { header_buf.write_ptr(bp, len) }
@@ -849,10 +987,10 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 			progress_body_so_far = chunked_body_tracker.decoded_len
 			if req.on_progress_body != unsafe { nil } && dechunked.len > 0 {
 				req.on_progress_body(req, dechunked, progress_body_so_far, expected_size,
-					status_code)!
+					status_code) or { return ProgressCallbackError{ cause: err } }
 			}
 		} else if req.on_progress_body != unsafe { nil } {
-			req.on_progress_body(req, bchunk, progress_body_so_far, expected_size, status_code)!
+			req.on_progress_body(req, bchunk, progress_body_so_far, expected_size, status_code) or { return ProgressCallbackError{ cause: err } }
 		}
 		if headers_end < 0 || req.stop_copying_limit <= 0 {
 			unsafe { content.write_ptr(bp, len) }
@@ -899,18 +1037,77 @@ fn (req &Request) receive_all_data_from_cb_in_builder(mut content strings.Builde
 			break
 		}
 		if req.stop_receiving_limit > 0 && new_len > req.stop_receiving_limit {
+			has_truncated_body = true
 			break
 		}
 		old_len = new_len
 	}
 	return ReceivedResponseInfo{
-		headers_end:         headers_end
-		is_chunked_transfer: is_chunked_transfer
-		body_is_dechunked:   is_chunked_transfer && req.stop_copying_limit > 0
-		stop_copying_limit:  req.stop_copying_limit
-		has_truncated_body:  has_truncated_body
-		reusable:            framed_complete
+		raw_body:                     req.raw_response_body
+		headers_end:                  headers_end
+		is_chunked_transfer:          is_chunked_transfer
+		body_is_dechunked:            is_chunked_transfer && req.stop_copying_limit > 0
+		stop_copying_limit:           req.stop_copying_limit
+		max_total_decompressed_bytes: req.max_total_decompressed_bytes
+		has_truncated_body:           has_truncated_body
+		reusable:                     framed_complete
 	}
+}
+
+// read_past_interim_responses reads the start of a response and drops the
+// interim (1xx) responses that may precede the final one, such as `100
+// Continue` or `103 Early Hints` (RFC 9110 §15.2). `101 Switching Protocols`
+// is final: it ends HTTP/1.1 on the connection. It returns the bytes read
+// after the last interim response, which begin the final response, and
+// whether the connection ended. Interim responses are not passed to the
+// progress callbacks; more than `stop_receiving_limit` bytes of them is an
+// error.
+fn (req &Request) read_past_interim_responses(con voidptr, receive_chunk_cb FnReceiveChunk, bp &u8) !([]u8, bool) {
+	mut buf := []u8{}
+	mut dropped := i64(0)
+	for {
+		if buf.len >= interim_status_prefix_len {
+			if !starts_with_interim_status(buf) {
+				return buf, false
+			}
+			head_end := buf.bytestr().index_(headers_body_boundary)
+			if head_end >= 0 {
+				head_len := head_end + headers_body_boundary.len
+				dropped += head_len
+				buf = buf[head_len..].clone()
+				continue
+			}
+		}
+		if req.stop_receiving_limit > 0 && dropped + buf.len > req.stop_receiving_limit {
+			return error('http.request: the interim responses exceed stop_receiving_limit')
+		}
+		len := receive_chunk_cb(con, bp, bufsize) or {
+			if err is io.Eof {
+				return buf, true
+			}
+			return err
+		}
+		if len <= 0 {
+			return buf, true
+		}
+		unsafe { buf.push_many(bp, len) }
+	}
+	return buf, false
+}
+
+// interim_status_prefix_len is the length of `HTTP/1.1 1xx`, enough of a
+// status line to tell an interim response.
+const interim_status_prefix_len = 12
+
+// starts_with_interim_status reports whether buf begins with the status line
+// of an interim response: `HTTP/1.x 1xx`, other than 101.
+fn starts_with_interim_status(buf []u8) bool {
+	if buf.len < interim_status_prefix_len || buf[..7].bytestr() != 'HTTP/1.'
+		|| !buf[7].is_digit() || buf[8] != ` ` || buf[9] != `1` || !buf[10].is_digit()
+		|| !buf[11].is_digit() {
+		return false
+	}
+	return !(buf[10] == `0` && buf[11] == `1`)
 }
 
 fn read_from_tcp_connection_cb(con voidptr, buf &u8, bufsize int) !int {
@@ -941,34 +1138,148 @@ pub fn (req &Request) referer() string {
 // parse_request parses a raw HTTP request into a Request object.
 // See also: `parse_request_head`, which parses only the headers.
 pub fn parse_request(mut reader io.BufferedReader) !Request {
-	mut request := parse_request_head(mut reader)!
+	return parse_request_with_body_limit(mut reader, default_max_http1_request_body_size)
+}
 
-	// body
-	mut body := []u8{}
-	if length := request.header.get(.content_length) {
-		n := length.int()
-		if n > 0 {
-			body = []u8{len: n}
-			mut count := 0
-			for count < body.len {
-				count += reader.read(mut body[count..]) or { break }
-			}
-		}
+// parse_request_with_body_limit parses a request with an explicit Content-Length body limit.
+// A limit of 0 allows any body size; a negative limit returns an error.
+pub fn parse_request_with_body_limit(mut reader io.BufferedReader, max_body_size int) !Request {
+	if max_body_size < 0 {
+		return error('max_body_size must be 0 (unlimited) or a positive number of bytes')
+	}
+	mut request := parse_request_head(mut reader)!
+	return parse_request_body_with_limit(mut reader, mut request, max_body_size)
+}
+
+fn parse_request_with_body_limit_and_timeout(mut reader io.BufferedReader, max_body_size int, mut conn RequestReadDeadlineSetter, read_header_timeout time.Duration) !Request {
+	return parse_request_with_body_limit_and_deadline(mut reader, max_body_size, mut conn,
+		request_head_deadline(read_header_timeout))
+}
+
+fn parse_request_with_body_limit_and_deadline(mut reader io.BufferedReader, max_body_size int, mut conn RequestReadDeadlineSetter, deadline time.Time) !Request {
+	if max_body_size < 0 {
+		return error('max_body_size must be 0 (unlimited) or a positive number of bytes')
+	}
+	mut request := parse_request_head_with_deadline(mut reader, mut conn, deadline)!
+	return parse_request_body_with_limit(mut reader, mut request, max_body_size)
+}
+
+fn parse_request_body_with_limit(mut reader io.BufferedReader, mut request Request, max_body_size int) !Request {
+	if request.header.contains(.transfer_encoding) {
+		return RequestFramingError{}
 	}
 
-	request.data = body.bytestr()
+	length_values := request.header.values(.content_length)
+	mut body_size := -1
+	for value in length_values {
+		length := parse_request_content_length(value)!
+		if body_size >= 0 && length != body_size {
+			return RequestFramingError{}
+		}
+		body_size = length
+	}
+
+	if body_size > 0 {
+		if max_body_size > 0 && body_size > max_body_size {
+			return RequestBodyLimitError{}
+		}
+		mut body := []u8{len: body_size}
+		mut count := 0
+		for count < body.len {
+			count += reader.read(mut body[count..]) or { break }
+		}
+		request.data = body.bytestr()
+	}
 	return request
+}
+
+// RequestReadDeadlineSetter is implemented by stream connections that can
+// enforce an absolute read deadline.
+pub interface RequestReadDeadlineSetter {
+mut:
+	set_read_deadline(time.Time)
+}
+
+// parse_request_head_with_timeout parses an HTTP/1 request head with a total
+// deadline. A nonpositive timeout disables the deadline.
+pub fn parse_request_head_with_timeout(mut reader io.BufferedReader, mut conn RequestReadDeadlineSetter, read_header_timeout time.Duration) !Request {
+	return parse_request_head_with_deadline(mut reader, mut conn, request_head_deadline(read_header_timeout))
+}
+
+fn request_head_deadline(read_header_timeout time.Duration) time.Time {
+	if read_header_timeout > 0 && read_header_timeout != net.infinite_timeout {
+		return time.now().add(read_header_timeout)
+	}
+	return time.Time{}
+}
+
+fn parse_request_head_with_deadline(mut reader io.BufferedReader, mut conn RequestReadDeadlineSetter, deadline time.Time) !Request {
+	conn.set_read_deadline(deadline)
+	request := parse_request_head(mut reader) or {
+		conn.set_read_deadline(time.Time{})
+		return err
+	}
+	conn.set_read_deadline(time.Time{})
+	return request
+}
+
+// parse_request_content_length rejects signs, invalid characters, and integer overflow.
+fn parse_request_content_length(value string) !int {
+	trimmed := value.trim(' \t')
+	if trimmed.len == 0 {
+		return RequestFramingError{}
+	}
+	mut length := 0
+	for ch in trimmed {
+		if ch < `0` || ch > `9` {
+			return RequestFramingError{}
+		}
+		digit := int(ch - `0`)
+		if length > (max_int - digit) / 10 {
+			return RequestFramingError{}
+		}
+		length = length * 10 + digit
+	}
+	return length
 }
 
 // parse_request_head parses *only* the header of a raw HTTP request into a Request object
 pub fn parse_request_head(mut reader io.BufferedReader) !Request {
+	return parse_request_head_with_limit(mut reader, default_max_http1_request_head_size)
+}
+
+fn read_request_head_line_with_limit(mut reader io.BufferedReader, head_bytes int, max_head_size int) !string {
+	remaining := max_head_size - head_bytes
+	if remaining < 2 {
+		return RequestHeaderLimitError{}
+	}
+	max_line_len := if remaining > 2 { remaining - 2 } else { 1 }
+	line := reader.read_line(max_len: max_line_len) or {
+		if err is io.ReadLineLimitError {
+			return RequestHeaderLimitError{}
+		}
+		return err
+	}
+	if line.len + 2 > remaining {
+		return RequestHeaderLimitError{}
+	}
+	return line
+}
+
+fn parse_request_head_with_limit(mut reader io.BufferedReader, max_head_size int) !Request {
+	if max_head_size <= 0 {
+		return error('max_head_size must be a positive number of bytes')
+	}
+	mut head_bytes := 0
 	// request line
-	mut line := reader.read_line()!
+	mut line := read_request_head_line_with_limit(mut reader, head_bytes, max_head_size)!
+	head_bytes += line.len + 2
 	method, target, version := parse_request_line(line)!
 
 	// headers
 	mut header := new_header()
-	line = reader.read_line()!
+	line = read_request_head_line_with_limit(mut reader, head_bytes, max_head_size)!
+	head_bytes += line.len + 2
 	for line != '' {
 		// key, value := parse_header(line)!
 		mut pos := parse_header_fast(line)!
@@ -981,7 +1292,8 @@ pub fn parse_request_head(mut reader io.BufferedReader) !Request {
 		// Preserve present empty fields; signature verification distinguishes
 		// an empty field value from a missing field.
 		header.add_custom(key, value)!
-		line = reader.read_line()!
+		line = read_request_head_line_with_limit(mut reader, head_bytes, max_head_size)!
+		head_bytes += line.len + 2
 	}
 	// header.coerce(canonicalize: true)
 
@@ -1006,6 +1318,10 @@ pub fn parse_request_head_str(s string) !Request {
 	if pos0 == -1 {
 		return error('malformed request: no request line found')
 	}
+	mut head_bytes := pos0 + 1
+	if head_bytes > default_max_http1_request_head_size {
+		return RequestHeaderLimitError{}
+	}
 	line0 := s[..pos0].trim_space()
 	method, target, version := parse_request_line_fast(line0)!
 
@@ -1016,6 +1332,10 @@ pub fn parse_request_head_str(s string) !Request {
 		mut line_end := s.index_after_('\n', line_start)
 		if line_end == -1 {
 			line_end = s.len
+		}
+		head_bytes += line_end + 1 - line_start
+		if head_bytes > default_max_http1_request_head_size {
+			return RequestHeaderLimitError{}
 		}
 		mut line := s[line_start..line_end]
 		if line.len > 0 && line[line.len - 1] == `\r` {
@@ -1122,7 +1442,7 @@ fn parse_request_line(line string) !(Method, urllib.URL, Version) {
 	return method, target, version
 }
 
-// Parse URL encoded key=value&key=value forms
+// parse_form decodes URL-encoded key=value&key=value forms without detecting JSON bodies.
 //
 // FIXME: Some servers can require the
 // parameter in a specific order.
@@ -1131,24 +1451,20 @@ fn parse_request_line(line string) !(Method, urllib.URL, Version) {
 pub fn parse_form(body string) map[string]string {
 	mut form := map[string]string{}
 
-	if body.match_glob('{*}') {
-		form['json'] = body
-	} else {
-		words := body.split('&')
+	words := body.split('&')
 
-		for word in words {
-			kv := word.split_nth('=', 2)
-			if kv.len != 2 {
-				continue
-			}
-			key := urllib.query_unescape(kv[0]) or { continue }
-			val := urllib.query_unescape(kv[1]) or { continue }
-			form[key] = val
+	for word in words {
+		kv := word.split_nth('=', 2)
+		if kv.len != 2 {
+			continue
 		}
+		key := urllib.query_unescape(kv[0]) or { continue }
+		val := urllib.query_unescape(kv[1]) or { continue }
+		form[key] = val
 	}
 	return form
 	// }
-	// todo: parse form-data and application/json
+	// todo: parse form-data by application type; a JSON body is a caller concern
 	// ...
 }
 
@@ -1157,6 +1473,19 @@ pub:
 	filename     string
 	content_type string
 	data         string
+}
+
+// safe_filename extracts a safe bare file name from a multipart `filename`
+// value: only the final path component (after the last `/` or `\`) is kept,
+// and empty, `.`, `..`, or NUL-containing results are rejected. Use it before
+// trusting an uploaded file name for storage, and still validate the result
+// against the directory you write to. Rule ported from Tuntii/viltrum.
+pub fn safe_filename(name string) !string {
+	base := name.all_after_last('/').all_after_last('\\')
+	if base == '' || base == '.' || base == '..' || base.contains('\0') {
+		return error('unsafe file name: ${name}')
+	}
+	return base
 }
 
 pub struct UnexpectedExtraAttributeError {
@@ -1218,11 +1547,11 @@ mut:
 	end   int
 }
 
-// parse_multipart_form parses an http request body, given a boundary string
+// parse_multipart_form parses an http request body, given a boundary string.
 // For more details about multipart forms, see:
-//   https://datatracker.ietf.org/doc/html/rfc2183
-//   https://datatracker.ietf.org/doc/html/rfc2388
-//   https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Disposition
+// - https://datatracker.ietf.org/doc/html/rfc2183
+// - https://datatracker.ietf.org/doc/html/rfc2388
+// - https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Content-Disposition
 pub fn parse_multipart_form(body string, boundary string) (map[string]string, map[string][]FileData) {
 	// dump(body)
 	// dump(boundary)
@@ -1347,5 +1676,8 @@ fn is_no_need_retry_error(err_code int) bool {
 		net.err_connect_timed_out.code(),
 		net.err_timed_out_code,
 		transport_err_unsafe_retry,
+		progress_callback_error_code,
+		response_decompression_limit_error_code,
+		response_content_encoding_layer_limit_error_code,
 	]
 }

@@ -33,7 +33,7 @@ const meta_log_level_key = 'io.modelcontextprotocol/logLevel'
 // stateless_cacheable_methods are the methods whose results are CacheableResult
 // in 2026-07-28 and therefore carry `ttlMs` and `cacheScope`.
 const stateless_cacheable_methods = ['tools/list', 'prompts/list', 'resources/list', 'resources/read',
-	'resources/templates/list']
+	'resources/templates/list', 'skills/list', 'skills/get', 'resources/directory/read']
 // stateless_removed_methods are the methods that no longer exist in
 // 2026-07-28. A request declaring that revision gets `method_not_found`.
 const stateless_removed_methods = ['ping', 'logging/setLevel', 'resources/subscribe',
@@ -168,21 +168,21 @@ pub fn (ctx Context) take_input_response(key string) ?string {
 // `key`, if this request already carries one.
 pub fn (ctx Context) take_elicit_result(key string) ?ElicitResult {
 	raw := ctx.take_input_response(key) or { return none }
-	return json.decode[ElicitResult](raw) or { none }
+	return json.decode_standard[ElicitResult](raw) or { none }
 }
 
 // take_roots_result returns the roots answer the client supplied for `key`, if
 // this request already carries one.
 pub fn (ctx Context) take_roots_result(key string) ?ListRootsResult {
 	raw := ctx.take_input_response(key) or { return none }
-	return json.decode[ListRootsResult](raw) or { none }
+	return json.decode_standard[ListRootsResult](raw) or { none }
 }
 
 // take_sampling_result returns the sampling answer the client supplied for
 // `key`, if this request already carries one.
 pub fn (ctx Context) take_sampling_result(key string) ?CreateMessageResult {
 	raw := ctx.take_input_response(key) or { return none }
-	return json.decode[CreateMessageResult](raw) or { none }
+	return json.decode_standard[CreateMessageResult](raw) or { none }
 }
 
 // require_elicit signals that this request cannot finish without an
@@ -232,7 +232,7 @@ fn extract_input_responses(params string) map[string]string {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return responses
 	}
-	wrapper := json.decode[RetryParams](trimmed) or { return responses }
+	wrapper := json.decode_standard[RetryParams](trimmed) or { return responses }
 	for key, value in wrapper.input_responses {
 		responses[key] = json.encode(value)
 	}
@@ -245,7 +245,7 @@ fn extract_request_state(params string) string {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return ''
 	}
-	wrapper := json.decode[RetryParams](trimmed) or { return '' }
+	wrapper := json.decode_standard[RetryParams](trimmed) or { return '' }
 	return wrapper.request_state
 }
 
@@ -266,6 +266,17 @@ pub fn (ctx Context) notify_progress(progress f64, total f64, message string) {
 		return
 	}
 	ctx.server.notify_progress_for(ctx.session_id, ctx.progress_token, progress, total, message)
+}
+
+// list_roots asks the client of this context's session for its roots, as
+// `Server.list_roots` does. It blocks until the answer comes, so on stdio call
+// it from another thread, e.g. `spawn` it from a `NotificationHandler`.
+pub fn (ctx Context) list_roots(timeout time.Duration) !ListRootsResult {
+	if isnil(ctx.server) {
+		return error('mcp.Context.list_roots: no server')
+	}
+	mut server := ctx.server
+	return server.list_roots(ctx.session_id, timeout)
 }
 
 // ToolAnnotations exposes the optional behavioural hints described by the
@@ -302,10 +313,10 @@ pub:
 pub struct Tool {
 pub:
 	name          string
-	title         string                     @[omitempty]
-	description   string                     @[omitempty]
+	title         string @[omitempty]
+	description   string @[omitempty]
 	input_schema  string = default_tool_input_schema @[json: inputSchema; raw]
-	output_schema string                     @[json: outputSchema; omitempty; raw]
+	output_schema string @[json: outputSchema; omitempty; raw]
 	annotations   ToolAnnotations
 	icons         []Icon @[omitempty]
 	execution     ToolExecution
@@ -394,6 +405,14 @@ pub:
 // ToolHandler handles `tools/call` for a registered tool.
 pub type ToolHandler = fn (ctx Context, arguments string) !ToolResult
 
+// NotificationHandler is called for every notification a client sends, after
+// the server has handled it: `method` is its method and `params` its raw JSON
+// params, '' when it has none. It runs on the transport's read loop, so it
+// must not wait for the client: to ask the client something in response (e.g.
+// `list_roots` after `notifications/initialized` or
+// `notifications/roots/list_changed`), `spawn` the call.
+pub type NotificationHandler = fn (ctx Context, method string, params string)
+
 // ResourceHandler handles `resources/read` for a registered resource URI.
 pub type ResourceHandler = fn (ctx Context, uri string) !ReadResourceResult
 
@@ -447,16 +466,29 @@ pub:
 	capabilities string
 	instructions string
 	http_path    string = default_http_path
+	// max_stdio_frame_bytes limits inbound stdio bytes before the LF delimiter.
+	// Nonpositive values use the default.
+	max_stdio_frame_bytes int = default_max_stdio_frame_bytes
 	// enable_logging declares the `logging` capability and lets clients call
 	// `logging/setLevel`. Disabled by default — turn on when the server emits
 	// `notifications/message` payloads.
 	enable_logging bool
+	// enable_skills declares the MCP Skills extension and lets clients call
+	// `skills/list` and `skills/get`. Disabled by default.
+	enable_skills bool
+	// enable_directory_read declares the `directoryRead` setting of the
+	// Skills extension and lets clients call `resources/directory/read`.
+	// Disabled by default.
+	enable_directory_read bool
 	// allowed_origins lists the Origin header values accepted on Streamable
 	// HTTP. Use `*` to accept any origin (NOT recommended). When empty the
 	// server only accepts requests without an Origin header or from the
 	// loopback addresses (`http://localhost[:port]`, `http://127.0.0.1[:port]`,
 	// `http://[::1][:port]`, or the literal string `null`).
 	allowed_origins []string
+	// notification_handler, when set, is called for every notification a
+	// client sends (see `NotificationHandler`).
+	notification_handler NotificationHandler = unsafe { nil }
 }
 
 struct RegisteredTool {
@@ -551,9 +583,9 @@ pub:
 // ElicitSchema is the requested object schema sent to the client for elicitation.
 pub struct ElicitSchema {
 pub:
-	type_      string = 'object'  @[json: type]
-	properties string   @[raw]
-	required   []string @[omitempty]
+	type_      string = 'object' @[json: type]
+	properties string            @[raw]
+	required   []string          @[omitempty]
 }
 
 // ElicitParams are the typed parameters for elicitation/create. Set `mode`
@@ -625,6 +657,11 @@ mut:
 	// polling for a response that may take seconds to arrive. Kept outside
 	// `Session` to avoid V's pointer-in-shared-map access warnings.
 	response_signals map[string]&sync.Semaphore
+	// stdio_output is the output of the running stdio transport, if any. A
+	// message queued for the stdio session outside its read loop is written
+	// through it at once (`flush_stdio`). Kept in the shared state so that
+	// every copy of the Server sees it.
+	stdio_output &StdioOutput = unsafe { nil }
 }
 
 fn pending_signal_key(session_id string, request_id string) string {
@@ -757,8 +794,15 @@ mut:
 	capabilities_override string
 	instructions          string
 	http_path             string
+	max_stdio_frame_bytes int
 	allowed_origins       []string
 	enable_logging        bool
+	enable_skills         bool
+	enable_directory_read bool
+	notification_handler  NotificationHandler = unsafe { nil }
+	skills                map[string]RegisteredSkill
+	skill_uris            []string
+	skill_dirs            map[string]bool
 	http_server           &http.Server = unsafe { nil }
 	tools                 map[string]RegisteredTool
 	tool_names            []string
@@ -788,13 +832,19 @@ pub fn new_server(config ServerConfig) Server {
 		capabilities_override: config.capabilities.trim_space()
 		instructions:          config.instructions
 		http_path:             normalize_http_path(config.http_path)
+		max_stdio_frame_bytes: config.max_stdio_frame_bytes
 		allowed_origins:       config.allowed_origins.clone()
 		enable_logging:        config.enable_logging
+		enable_skills:         config.enable_skills
+		enable_directory_read: config.enable_directory_read
+		notification_handler:  config.notification_handler
 		tools:                 map[string]RegisteredTool{}
 		resources:             map[string]RegisteredResource{}
 		resource_templates:    map[string]ResourceTemplate{}
 		prompts:               map[string]RegisteredPrompt{}
 		completions:           map[string]RegisteredCompletion{}
+		skills:                map[string]RegisteredSkill{}
+		skill_dirs:            map[string]bool{}
 		state:                 ServerState{
 			sessions:             map[string]Session{}
 			listen_subscriptions: map[string]ListenSubscription{}
@@ -960,6 +1010,7 @@ pub fn (mut s Server) notify_log(level LogLevel, logger string, data_json string
 			s.state.sessions[id] = session
 		}
 	}
+	s.flush_stdio()
 }
 
 // list_roots issues `roots/list` to the session and waits for the response.
@@ -1029,6 +1080,7 @@ fn (mut s Server) send_server_request(session_id string, method string, params_j
 			s.state.sessions[session_id] = session
 		}
 	}
+	s.flush_stdio()
 	return s.wait_for_response(session_id, request_id_quoted, timeout)
 }
 
@@ -1117,6 +1169,7 @@ pub fn (mut s Server) notify_elicitation_complete(session_id string, elicitation
 			s.state.sessions[session_id] = session
 		}
 	}
+	s.flush_stdio()
 }
 
 // notify_resource_updated emits notifications/resources/updated to every
@@ -1140,6 +1193,7 @@ pub fn (mut s Server) notify_resource_updated(uri string) {
 	// In 2026-07-28 the opted-in resource subscriptions replace
 	// `resources/subscribe`, so a live listen stream carries this too.
 	s.fan_out_listen_notification('notifications/resources/updated', params, uri)
+	s.flush_stdio()
 }
 
 fn (mut s Server) subscribe(session_id string, uri string) {
@@ -1191,6 +1245,7 @@ fn (mut s Server) broadcast_notification(method string, params_json string) {
 	// Live 2026-07-28 listen subscriptions get the same notification, tagged
 	// per subscription and filtered by what they opted into.
 	s.fan_out_listen_notification(method, params_json, '')
+	s.flush_stdio()
 }
 
 fn (mut s Server) drain_session_notifications(session_id string) []string {
@@ -1610,60 +1665,176 @@ fn encode_prompt_message(message PromptMessage) string {
 }
 
 fn (mut s Server) serve_stdio_transport(mut reader io.Reader, mut writer io.Writer, session_id string, transport SessionTransport) ! {
-	mut buffer := ''
+	mut output := &StdioOutput{
+		writer: writer
+	}
+	s.set_stdio_output(output)
+	defer {
+		s.set_stdio_output(unsafe { nil })
+	}
+	// The client's requests and notifications are handled in order on a thread of
+	// their own, so that this loop goes on reading while a handler runs: a handler
+	// that asks the client (list_roots, sampling, elicitation) waits for an answer
+	// only this loop can read, and it delivers it.
+	work := chan string{cap: 64}
+	handler := spawn s.handle_stdio_messages(work, mut output, session_id, transport)
+	mut framer := new_stdio_framer(s.max_stdio_frame_bytes)
+	mut chunk := []u8{len: 4096}
 	for {
-		frame := try_extract_stdio_message(buffer) or {
-			if err.msg() != NoFrameError{}.msg() {
-				error_response := Response{
-					error: normalize_response_error(err)
-				}.encode()
-				writer.write(encode_stdio_message(error_response).bytes())!
+		message := framer.next() or {
+			error_response := Response{
+				error: normalize_response_error(err)
+			}.encode()
+			output.write(mut s, session_id, error_response) or {
+				work.close()
+				handler.wait()!
 				return err
-			}
-			FrameExtraction{}
-		}
-		if frame.message.len != 0 {
-			buffer = frame.remaining
-			dispatch_result := s.dispatch_message(frame.message, session_id, transport) or {
-				error_response := Response{
-					error: normalize_response_error(err)
-				}.encode()
-				writer.write(encode_stdio_message(error_response).bytes())!
-				continue
-			}
-			if dispatch_result.has_response {
-				writer.write(encode_stdio_message(dispatch_result.response).bytes())!
-			}
-			for notification in s.drain_session_notifications(session_id) {
-				writer.write(encode_stdio_message(notification).bytes())!
 			}
 			continue
 		}
-		mut chunk := []u8{len: 4096}
+		if message != '' {
+			if !s.deliver_stdio_response(message, session_id) {
+				work <- message
+			}
+			continue
+		}
 		bytes_read := reader.read(mut chunk) or {
+			work.close()
+			handler.wait()!
 			if err is os.Eof {
-				return s.finish_stdio_stream(mut writer)
+				return s.finish_stdio_stream(mut output)
 			}
 			if err is io.Eof {
-				return s.finish_stdio_stream(mut writer)
+				return s.finish_stdio_stream(mut output)
 			}
 			return err
 		}
 		if bytes_read == 0 {
-			return s.finish_stdio_stream(mut writer)
+			work.close()
+			handler.wait()!
+			return s.finish_stdio_stream(mut output)
 		}
-		buffer += chunk[..bytes_read].bytestr()
+		framer.chunk = chunk[..bytes_read]
 	}
+}
+
+// handle_stdio_messages handles the client's messages that serve_stdio_transport
+// reads, in the order it reads them, and writes the answers, until `work` is closed.
+// A failed write ends the transport: the rest are read and dropped, and the error is
+// returned.
+fn (mut s Server) handle_stdio_messages(work chan string, mut output StdioOutput, session_id string, transport SessionTransport) ! {
+	for {
+		message := <-work or { return }
+		dispatch_result := s.dispatch_message(message, session_id, transport) or {
+			error_response := Response{
+				error: normalize_response_error(err)
+			}.encode()
+			output.write(mut s, session_id, error_response) or {
+				drain_stdio_messages(work)
+				return err
+			}
+			continue
+		}
+		output.write(mut s, session_id, if dispatch_result.has_response {
+			dispatch_result.response
+		} else {
+			''
+		}) or {
+			drain_stdio_messages(work)
+			return err
+		}
+	}
+}
+
+// drain_stdio_messages reads `work` until it is closed, so that the read loop that
+// fills it never waits on a handler that has stopped.
+fn drain_stdio_messages(work chan string) {
+	for {
+		_ := <-work or { return }
+	}
+}
+
+// deliver_stdio_response delivers `raw` to the server request it answers, when it is
+// the client's answer to one, and reports whether it was. The read loop delivers it
+// itself, at once, as a handler may be waiting for it (handle_stdio_messages).
+fn (mut s Server) deliver_stdio_response(raw string, session_id string) bool {
+	trimmed := raw.trim_space()
+	if trimmed.len == 0 || trimmed[0] != `{` {
+		return false
+	}
+	envelope := decode_envelope(trimmed) or { return false }
+	if envelope.method.len != 0 || is_notification_id(envelope.id) {
+		return false
+	}
+	s.deliver_response(session_id, Response{
+		id:     envelope.id
+		result: envelope.result
+		error:  envelope.error
+	})
+	return true
 }
 
 // finish_stdio_stream closes the transport and terminates any listen stream
 // still open on it. A 2026-07-28 listen stream has no SubscriptionsListenResult
 // to send at this point - the channel itself is gone - so the spec's
 // `notifications/cancelled` is what the client sees.
-fn (mut s Server) finish_stdio_stream(mut writer io.Writer) ! {
-	for message in s.terminate_listen_subscriptions() {
-		writer.write(encode_stdio_message(message).bytes())!
+fn (mut s Server) finish_stdio_stream(mut output StdioOutput) ! {
+	output.mutex.lock()
+	defer {
+		output.mutex.unlock()
 	}
+	for message in s.terminate_listen_subscriptions() {
+		output.writer.write(encode_stdio_message(message).bytes())!
+	}
+}
+
+// StdioOutput is the output of a running stdio transport. Its read loop and
+// any other thread that sends the client a message (a server-initiated
+// request, a notification) write through it, one at a time.
+@[heap]
+struct StdioOutput {
+mut:
+	writer io.Writer
+	mutex  &sync.Mutex = sync.new_mutex()
+}
+
+// write writes `message`, unless it is empty, and then what is queued for the
+// session, in that order.
+fn (mut o StdioOutput) write(mut s Server, session_id string, message string) ! {
+	o.mutex.lock()
+	defer {
+		o.mutex.unlock()
+	}
+	if message != '' {
+		o.writer.write(encode_stdio_message(message).bytes())!
+	}
+	for queued in s.drain_session_notifications(session_id) {
+		o.writer.write(encode_stdio_message(queued).bytes())!
+	}
+}
+
+fn (mut s Server) set_stdio_output(output &StdioOutput) {
+	lock s.state {
+		s.state.stdio_output = output
+	}
+}
+
+// flush_stdio writes what is queued for the stdio session while a stdio
+// transport is running, so that a message queued outside its read loop goes
+// out now: otherwise it would wait until the read loop had answered the
+// client's next message, and a server-initiated request would wait for an
+// answer the client had not been asked for. A write error is left to the read
+// loop, whose next write meets it too.
+fn (s &Server) flush_stdio() {
+	mut output := unsafe { &StdioOutput(nil) }
+	rlock s.state {
+		output = s.state.stdio_output
+	}
+	if isnil(output) {
+		return
+	}
+	mut server := unsafe { s }
+	output.write(mut server, stdio_session_id, '') or {}
 }
 
 fn (mut s Server) dispatch_message(raw string, session_id string, transport SessionTransport) !DispatchResult {
@@ -1927,6 +2098,33 @@ fn (mut s Server) handle_request_impl(req Request, scope RequestScope) !HandledR
 		'resources/read' {
 			return s.handle_resources_read(req, ctx)
 		}
+		'resources/directory/read' {
+			if !s.enable_directory_read {
+				return ProtocolError{
+					response_error: method_not_found
+					request_id:     req.id
+				}
+			}
+			return s.handle_directory_read(req)
+		}
+		'skills/list' {
+			if !s.enable_skills {
+				return ProtocolError{
+					response_error: method_not_found
+					request_id:     req.id
+				}
+			}
+			return s.handle_skills_list(req)
+		}
+		'skills/get' {
+			if !s.enable_skills {
+				return ProtocolError{
+					response_error: method_not_found
+					request_id:     req.id
+				}
+			}
+			return s.handle_skills_get(req)
+		}
 		'resources/templates/list' {
 			return s.handle_resource_templates_list(req)
 		}
@@ -1983,7 +2181,7 @@ fn (mut s Server) handle_initialize(req Request, session_id string, transport Se
 	s.store_session(session)
 	result := InitializeResult{
 		protocol_version: s.protocol_version
-		capabilities:     s.capabilities_json()
+		capabilities:     s.capabilities_json(session.protocol_version)
 		server_info:      s.server_info
 		instructions:     s.instructions
 	}
@@ -2076,20 +2274,25 @@ fn (mut s Server) handle_resources_read(req Request, ctx Context) !HandledReques
 			request_id:     req.id
 		}
 	}
-	if params.uri !in s.resources {
-		return ProtocolError{
-			response_error: ResponseError{
-				code:    resource_not_found.code
-				message: 'Resource not found.'
-				data:    '{"uri":${json.encode(params.uri)}}'
+	if params.uri in s.resources {
+		entry := s.resources[params.uri]
+		if !isnil(entry.handler) {
+			result := entry.handler(ctx, params.uri) or { return err }
+			return HandledRequest{
+				response: response_with_json(req.id, encode_value(result))
 			}
-			request_id:     req.id
 		}
 	}
-	entry := s.resources[params.uri]
-	result := entry.handler(ctx, params.uri) or { return err }
-	return HandledRequest{
-		response: response_with_json(req.id, encode_value(result))
+	if skill_uri := s.skill_uri_for_resource(params.uri) {
+		return s.read_skill_resource(req, ctx, skill_uri, params.uri)
+	}
+	return ProtocolError{
+		response_error: ResponseError{
+			code:    resource_not_found.code
+			message: 'Resource not found.'
+			data:    '{"uri":${json.encode(params.uri)}}'
+		}
+		request_id:     req.id
 	}
 }
 
@@ -2333,11 +2536,36 @@ fn (mut s Server) handle_notification(notification Notification, scope RequestSc
 			s.store_session(session)
 		}
 		'notifications/cancelled' {
-			params := notification.decode_params[CancelledParams]() or { return }
-			s.mark_cancelled(scope.session_id, params.request_id)
+			if params := notification.decode_params[CancelledParams]() {
+				s.mark_cancelled(scope.session_id, params.request_id)
+			}
 		}
 		else {}
 	}
+	s.call_notification_handler(notification, scope)
+}
+
+// call_notification_handler passes a client notification on to the server's
+// `notification_handler`, with the context of the session it came in on.
+fn (mut s Server) call_notification_handler(notification Notification, scope RequestScope) {
+	if isnil(s.notification_handler) {
+		return
+	}
+	request := Request{
+		method: notification.method
+		params: notification.params
+	}
+	ctx := if session := scope.session {
+		s.context_from_session(request, session)
+	} else {
+		Context{
+			session_id: scope.session_id
+			method:     notification.method
+			transport:  scope.transport
+			server:     unsafe { s }
+		}
+	}
+	s.notification_handler(ctx, notification.method, notification.params)
 }
 
 struct CancelledParams {
@@ -2409,6 +2637,7 @@ fn (s &Server) notify_progress_for(session_id string, progress_token string, pro
 		session.notification_queue << notification
 		s.state.sessions[session_id] = session
 	}
+	s.flush_stdio()
 }
 
 fn format_number(value f64) string {
@@ -2418,7 +2647,7 @@ fn format_number(value f64) string {
 	return value.str()
 }
 
-fn (s &Server) capabilities_json() string {
+fn (s &Server) capabilities_json(version string) string {
 	if s.capabilities_override != '' {
 		return normalize_capabilities(s.capabilities_override)
 	}
@@ -2426,7 +2655,10 @@ fn (s &Server) capabilities_json() string {
 	if s.tool_names.len != 0 {
 		parts << '"tools":{"listChanged":true}'
 	}
-	if s.resource_uris.len != 0 || s.resource_template_ids.len != 0 {
+	if s.resource_uris.len != 0 || s.resource_template_ids.len != 0 || s.enable_skills
+		|| s.skills.len != 0 {
+		// The Skills extension depends on the Resources primitive, so a server
+		// that declares it must also declare `resources`.
 		parts << '"resources":{"listChanged":true,"subscribe":true}'
 	}
 	if s.prompt_names.len != 0 {
@@ -2437,6 +2669,12 @@ fn (s &Server) capabilities_json() string {
 	}
 	if s.completions.len != 0 {
 		parts << '"completions":{}'
+	}
+	if (s.enable_skills || s.enable_directory_read) && version == protocol_version_2026_07_28 {
+		// `extensions` only exists in the 2026-07-28 capabilities schema, and the
+		// Skills extension is specified against that revision.
+		settings := if s.enable_directory_read { '{"directoryRead":true}' } else { '{}' }
+		parts << '"extensions":{"${skills_extension}":${settings}}'
 	}
 	return '{${parts.join(',')}}'
 }
@@ -2699,7 +2937,7 @@ fn has_top_level_result_type(result_json string) bool {
 // discover_response answers `server/discover` for the protocol revision in
 // effect on this request.
 fn (s &Server) discover_response(req Request, version string) HandledRequest {
-	result_json := encode_discover_result(s.capabilities_json(), s.supported_versions,
+	result_json := encode_discover_result(s.capabilities_json(version), s.supported_versions,
 		s.instructions, version, s.cache_ttl_ms, s.cache_scope)
 	return HandledRequest{
 		response: response_with_json(req.id, result_json)
@@ -2881,6 +3119,7 @@ fn (mut s Server) queue_stdio_notification(message string) {
 		session.notification_queue << message
 		s.state.sessions[stdio_session_id] = session
 	}
+	s.flush_stdio()
 }
 
 // fan_out_listen_notification pushes a notification to every live listen
@@ -3084,7 +3323,7 @@ fn extract_progress_token(params string) string {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return ''
 	}
-	wrapper := json.decode[MetaParams](trimmed) or { return '' }
+	wrapper := json.decode_standard[MetaParams](trimmed) or { return '' }
 	return wrapper.meta.progress_token.trim_space()
 }
 
@@ -3106,7 +3345,7 @@ fn extract_stateless_meta(params string) StatelessMeta {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return StatelessMeta{}
 	}
-	wrapper := json.decode[MetaParams](trimmed) or { return StatelessMeta{} }
+	wrapper := json.decode_standard[MetaParams](trimmed) or { return StatelessMeta{} }
 	meta := wrapper.meta
 	return StatelessMeta{
 		protocol_version:    meta.protocol_version.trim_space()
@@ -3124,7 +3363,7 @@ fn decode_client_info(raw string) Implementation {
 	if trimmed.len == 0 || trimmed == null.str() {
 		return Implementation{}
 	}
-	return json.decode[Implementation](trimmed) or { Implementation{} }
+	return json.decode_standard[Implementation](trimmed) or { Implementation{} }
 }
 
 fn decode_optional_params[T](raw string) !T {
@@ -3249,19 +3488,16 @@ fn normalize_response_error(err IError) ResponseError {
 }
 
 fn build_sse_response(message string) string {
-	mut lines := []string{}
-	for line in message.split('\n') {
-		lines << 'data: ${line}'
-	}
-	return lines.join('\n') + '\n\n'
+	return http.SSEEvent{
+		data: message
+	}.encode()
 }
 
 fn build_sse_event(event LoggedEvent) string {
-	mut lines := ['id: ${event.id}']
-	for line in event.body.split('\n') {
-		lines << 'data: ${line}'
-	}
-	return lines.join('\n') + '\n\n'
+	return http.SSEEvent{
+		id:   event.id.str()
+		data: event.body
+	}.encode()
 }
 
 fn build_sse_stream(events []LoggedEvent) string {

@@ -26,6 +26,11 @@ fn (mut tc TypeChecker) vls_add_skipped_branches(file_id int) bool {
 	mut prefs := *tc.vls_prefs
 	prefs.preserve_comptime_conditionals = true
 	mut p := parser.Parser.new(&prefs)
+	// The text the check parsed, which may be completed where it is being
+	// written (see vls_complete_source), not the file as it is on the disk.
+	if source := tc.source_texts_by_file[file.name] {
+		p.preload_source(file.name, source)
+	}
 	reparsed := p.parse_file(file.name)
 	mut parsed_id := -1
 	for id, parsed_file in reparsed.source_files {
@@ -78,12 +83,12 @@ fn (mut tc TypeChecker) vls_add_skipped_branches(file_id int) bool {
 		}
 		a.nodes << added
 	}
-	tc.index_rewritten_parents_after(start)
+	tc.invalidate_lexical_parent_memo()
 	return true
 }
 
 // vls_twin_key tells apart the nodes of one file: the same code gets the same
 // key however many times it is parsed.
 fn vls_twin_key(node flat.Node) string {
-	return '${int(node.kind)} ${node.pos.offset} ${node.pos.end} ${node.value}'
+	return '${int(node.kind)} ${node.pos.offset} ${node.pos.end} ${node.value_text()}'
 }

@@ -61,24 +61,25 @@ fn (d Decoder) decode_number(mut n ast.Number) ! {
 
 // decode_quoted_escapes returns an error for any disallowed escape sequences.
 // Delimiters in TOML has significant meaning:
-// '/''' delimits *literal* strings (WYSIWYG / What-you-see-is-what-you-get)
-// "/""" delimits *basic* strings
+// - `'`/`'''` delimits *literal* strings (WYSIWYG / What-you-see-is-what-you-get)
+// - `"`/`"""` delimits *basic* strings
+//
 // Allowed escapes in *basic* strings are:
-// \b         - backspace       (U+0008)
-// \t         - tab             (U+0009)
-// \n         - linefeed        (U+000A)
-// \f         - form feed       (U+000C)
-// \r         - carriage return (U+000D)
-// \"         - quote           (U+0022)
-// \\         - backslash       (U+005C)
-// \uXXXX     - Unicode         (U+XXXX)
-// \UXXXXXXXX - Unicode         (U+XXXXXXXX)
+// - `\b` - backspace (U+0008)
+// - `\t` - tab (U+0009)
+// - `\n` - linefeed (U+000A)
+// - `\f` - form feed (U+000C)
+// - `\r` - carriage return (U+000D)
+// - `\"` - quote (U+0022)
+// - `\\` - backslash (U+005C)
+// - `\uXXXX` - Unicode (U+XXXX)
+// - `\UXXXXXXXX` - Unicode (U+XXXXXXXX)
 pub fn decode_quoted_escapes(mut q ast.Quoted) ! {
 	// Setup a scanner in stack memory for easier navigation.
 	mut eat_whitespace := false
 	// See https://toml.io/en/v1.0.0#string for more info on string types.
 	is_basic := q.quote == `\"`
-	if !is_basic {
+	if !is_basic || q.text.index_u8(`\\`) < 0 {
 		return
 	}
 	mut decoded_s := strings.new_builder(q.text.len)
@@ -175,18 +176,17 @@ pub fn decode_quoted_escapes(mut q ast.Quoted) ! {
 							continue
 						}
 						decoded_s.write_string(decoded)
-						replacement := s.text[pos..pos + sequence_length + 1]
-						s.skip_n(replacement.len)
+						s.skip_n(sequence_length + 1)
 						continue
 					} else {
 						pos := s.state().pos
 						sequence := s.text[pos..]
-						decoded, _, _ = decode_unicode_escape(sequence) or {
+						decoded, _, sequence_length = decode_unicode_escape(sequence) or {
 							decoded_s.write_string(escape)
 							continue
 						}
 						decoded_s.write_string(decoded)
-						s.skip_n(s.text[pos..].len)
+						s.skip_n(sequence_length + 1)
 						continue
 					}
 				}

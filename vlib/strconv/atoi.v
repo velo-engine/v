@@ -4,10 +4,10 @@ module strconv
 // Use of this source code is governed by an MIT license
 // that can be found in the LICENSE file.
 // TODO: use options, or some way to return default with error.
-// int_size is the size in bits of an int or uint value.
-// int_size = 32 << (~u32(0) >> 63)
+// int_size is the size in bits of an int value: 64 on 64-bit targets, 32 on 32-bit
+// targets and with the backends that lower `int` to 32 bits.
 // max_u64 = u64(u64(1 << 63) - 1)
-const int_size = 32
+const int_size = int(sizeof(int)) * 8
 
 @[inline]
 pub fn byte_to_lower(c u8) u8 {
@@ -80,10 +80,14 @@ pub fn common_parse_uint2(s string, _base int, _bit_size int) (u64, int) {
 	cutoff := max_u64 / u64(base) + u64(1)
 	max_val := if bit_size == 64 { max_u64 } else { (u64(1) << u64(bit_size)) - u64(1) }
 	basem1 := base - 1
+	if basem1 < 0 {
+		// No byte is a digit in a negative base.
+		return u64(0), 1
+	}
 
 	mut n := u64(0)
 	for i in start_index .. s.len {
-		mut c := s[i]
+		c := s[i]
 
 		// manage underscore inside the number
 		if c == `_` {
@@ -101,24 +105,31 @@ pub fn common_parse_uint2(s string, _base int, _bit_size int) (u64, int) {
 
 		mut sub_count := 0
 
-		// get the 0-9 digit
-		c -= 48 // subtract the rune `0`
+		// get the 0-9 digit; a byte below `0` gives a negative d, so nothing wraps
+		mut d := int(c) - 48
 
 		// check if we are in the superior base rune interval [A..Z]
-		if c >= 17 { // (65 - 48)
+		if d >= 17 { // (65 - 48)
 			sub_count++
-			c -= 7 // subtract the `A` - `0` rune to obtain the value of the digit
+			d -= 7 // subtract the `A` - `0` rune to obtain the value of the digit
 
 			// check if we are in the superior base rune interval [a..z]
-			if c >= 42 { // (97 - 7 - 48)
+			if d >= 42 { // (97 - 7 - 48)
 				sub_count++
-				c -= 32 // subtract the `a` - `0` rune to obtain the value of the digit
+				d -= 32 // subtract the `a` - `0` rune to obtain the value of the digit
 			}
 		}
 
-		// check for digit over base
-		if c > basem1 || (sub_count == 0 && c > 9) {
-			return n, i + 1
+		// A negative digit is above every positive base in this unsigned comparison.
+		if u64(d) > u64(basem1) || (sub_count == 0 && d > 9) {
+			// Preserve the old byte decode for undocumented bases above 169.
+			// Wrapping the initial subtraction to u8, then folding both letter ranges,
+			// gave d + 256 - 7 - 32 for a byte below `0`.
+			if d < 0 && d + 217 <= basem1 {
+				d += 217
+			} else {
+				return n, i + 1
+			}
 		}
 
 		// check if we are in the cutoff zone
@@ -128,20 +139,27 @@ pub fn common_parse_uint2(s string, _base int, _bit_size int) (u64, int) {
 			return max_val, -3
 		}
 		n *= u64(base)
-		n1 := n + u64(c)
-		if n1 < n || n1 > max_val {
-			// n+v overflows
+		// The C digit test has made d nonnegative. The evaluator holds u64 as i64;
+		// a negative d there previously triggered the post-add carry test.
+		if n > max_val || d < 0 || u64(d) > max_val - n {
+			// n+v overflows; testing before the addition keeps it from wrapping
 			// return error('parse_uint: range error ${s}')
 			return max_val, -3
 		}
-		n = n1
+		n += u64(d)
 	}
 	return n, 0
 }
 
 // parse_uint is like parse_int but for unsigned numbers.
 pub fn parse_uint(s string, _base int, _bit_size int) !u64 {
-	return common_parse_uint(s, _base, _bit_size, true, true)
+	n := common_parse_uint(s, _base, _bit_size, true, true)!
+	// Only base 0 permits underscores. The shared digit loop accepts them in every base,
+	// because `string.int()` and its siblings parse `1_000` with an explicit base 10.
+	if _base != 0 && s.contains_u8(`_`) {
+		return error('common_parse_uint: syntax error ${s}')
+	}
+	return n
 }
 
 // common_parse_int parses a signed integer, optionally stopping at invalid digits.
@@ -149,7 +167,10 @@ pub fn parse_uint(s string, _base int, _bit_size int) !u64 {
 @[direct_array_access]
 pub fn common_parse_int(_s string, base int, _bit_size int, error_on_non_digit bool, error_on_high_digit bool) !i64 {
 	if _s == '' {
-		// return error('parse_int: syntax error ${s}')
+		// Like common_parse_uint, report the error only when the caller asked for errors.
+		if error_on_non_digit || error_on_high_digit {
+			return error('common_parse_int: syntax error ${_s}')
+		}
 		return i64(0)
 	}
 	mut bit_size := _bit_size
@@ -222,7 +243,12 @@ pub fn common_parse_int(_s string, base int, _bit_size int, error_on_non_digit b
 // correspond to int, int8, int16, int32, and int64.
 // If bitSize is below 0 or above 64, an error is returned.
 pub fn parse_int(_s string, base int, _bit_size int) !i64 {
-	return common_parse_int(_s, base, _bit_size, true, false)
+	n := common_parse_int(_s, base, _bit_size, true, false)!
+	// Only base 0 permits underscores, see parse_uint.
+	if base != 0 && _s.contains_u8(`_`) {
+		return error('common_parse_uint: syntax error ${_s}')
+	}
+	return n
 }
 
 // atoi_common_check perform basics check on string to parse:
@@ -264,7 +290,7 @@ fn atoi_common(s string, type_min i64, type_max i64) !i64 {
 	mut x := i64(0)
 	mut underscored := false
 	for i in start_idx .. s.len {
-		c := s[i] - `0`
+		c := i64(s[i]) - 48 // a byte below `0` gives a negative c, so nothing wraps
 		if c == 47 { // 47 = Ascii(`_`) -  ascii(`0`) = 95 - 48.
 			if underscored == true { // Two consecutives underscore
 				return error('strconv.atoi: parsing "${s}": consecutives underscores are not allowed')
@@ -272,7 +298,7 @@ fn atoi_common(s string, type_min i64, type_max i64) !i64 {
 			underscored = true
 			continue // Skip underscore
 		} else {
-			if c > 9 {
+			if u64(c) > 9 {
 				return error('strconv.atoi: parsing "${s}": invalid radix 10 character')
 			}
 			underscored = false
@@ -289,7 +315,7 @@ fn atoi_common(s string, type_min i64, type_max i64) !i64 {
 	return x
 }
 
-// atoi is equivalent to parse_int(s, 10, 0), converted to type int.
+// atoi parses a decimal string into an int, rejecting values outside the i32 range.
 // It follows V scanner as much as observed.
 pub fn atoi(s string) !int {
 	return int(atoi_common(s, i64_min_int32, i64_max_int32)!)
@@ -321,7 +347,7 @@ pub fn atoi64(s string) !i64 {
 	mut x := i64(0)
 	mut underscored := false
 	for i in start_idx .. s.len {
-		c := s[i] - `0`
+		c := i64(s[i]) - 48 // a byte below `0` gives a negative c, so nothing wraps
 		if c == 47 { // 47 = Ascii(`_`) -  ascii(`0`) = 95 - 48.
 			if underscored == true { // Two consecutives underscore
 				return error('strconv.atoi64: parsing "${s}": consecutives underscores are not allowed')
@@ -329,7 +355,7 @@ pub fn atoi64(s string) !i64 {
 			underscored = true
 			continue // Skip underscore
 		} else {
-			if c > 9 {
+			if u64(c) > 9 {
 				return error('strconv.atoi64: parsing "${s}": invalid radix 10 character')
 			}
 			underscored = false

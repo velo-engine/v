@@ -96,16 +96,16 @@ fn test_parallel_fn_prep_recognizes_source_embedded_veb_context() {
 	tc.build_type_declaration_index(&a)
 	tc.cur_file = 'context.v'
 	tc.cur_module = 'veb'
-	assert tc.source_type_embeds_veb_context('RegressionContext')
+	assert tc.source_type_embeds_veb_context(flat.source_type_id('RegressionContext'))
 
 	a.add_node(flat.Node{
 		kind:  .type_decl
 		value: 'AliasContext'
-		typ:   'RegressionContext'
+		typ:   flat.source_type_id('RegressionContext')
 	})
 	tc.top_level_idx << a.nodes.len - 1
 	tc.build_type_declaration_index(&a)
-	assert tc.source_type_embeds_veb_context('AliasContext')
+	assert tc.source_type_embeds_veb_context(flat.source_type_id('AliasContext'))
 }
 
 fn test_first_type_declaration_index_preserves_conflict_context_and_order() {
@@ -155,18 +155,18 @@ fn test_static_method_name_index_preserves_aliases_and_late_signatures() {
 	tc.collect(a)
 	assert tc.static_associated_method_names['make']
 	key := flat.encode_static_type_method_name('Widget', 'make')
-	assert tc.static_assoc_fn_key_for_base('Widget', 'make')? == key
-	assert tc.static_assoc_fn_key_for_base('Alias', 'make')? == key
-	assert tc.static_assoc_fn_key_for_base('Widget', 'missing') == none
+	assert tc.static_assoc_fn_key_for_base(flat.source_type_id('Widget'), 'make')? == key
+	assert tc.static_assoc_fn_key_for_base(flat.source_type_id('Alias'), 'make')? == key
+	assert tc.static_assoc_fn_key_for_base(flat.source_type_id('Widget'), 'missing') == none
 	worker := tc.fork_for_parallel_check()
-	assert worker.static_assoc_fn_key_for_base('Alias', 'make')? == key
-	assert worker.static_assoc_fn_key_for_base('Widget', 'missing') == none
+	assert worker.static_assoc_fn_key_for_base(flat.source_type_id('Alias'), 'make')? == key
+	assert worker.static_assoc_fn_key_for_base(flat.source_type_id('Widget'), 'missing') == none
 	worker.free_parallel_check_worker_cache()
 
 	late_key := flat.encode_static_type_method_name('Widget', 'late')
 	tc.fn_ret_types[late_key] = Type(int_)
 	tc.fn_param_types[late_key] = []Type{}
-	assert tc.static_assoc_fn_key_for_base('Widget', 'late')? == late_key
+	assert tc.static_assoc_fn_key_for_base(flat.source_type_id('Widget'), 'late')? == late_key
 }
 
 fn test_type_promotion_cache_preserves_misses_and_distinct_live_payloads() {
@@ -175,8 +175,8 @@ fn test_type_promotion_cache_preserves_misses_and_distinct_live_payloads() {
 	initial_count := tc.type_count()
 	mut cache := CheckTypePromotionCache{}
 	mut originals := []Type{}
-	for i in 0 .. 600 {
-		typ := Type(Struct{ name: 'Item${i}' })
+	for i in 0 .. 5000 {
+		typ := Type(Struct{ name_id: flat.source_type_id('Item${i}') })
 		originals << typ
 		assert tc.cached_check_type_promotion(typ, mut cache, false, false) == none
 		promoted := tc.cached_check_type_promotion(typ, mut cache, true, false)?
@@ -188,7 +188,29 @@ fn test_type_promotion_cache_preserves_misses_and_distinct_live_payloads() {
 	for i, typ in originals {
 		assert tc.cached_check_type_promotion(typ, mut cache, false, true)?.name() == 'Item${i}'
 	}
-	assert tc.type_count() == initial_count + 600
+	assert tc.type_count() == initial_count + 5000
+}
+
+fn test_type_promotion_cache_verifies_borrowed_metadata_after_reuse() {
+	a := flat.FlatAst.new()
+	mut tc := TypeChecker.new(&a)
+	mut cache := CheckTypePromotionCache{}
+	mut params := [FnParam{ typ: &builtin_int_type }]
+	typ := Type(FnType{ params: params, return_type: &builtin_int_type })
+	first := tc.cached_check_type_promotion(typ, mut cache, true, false)?
+	assert first.name() == 'fn(int) int'
+
+	// The wrapper, list address and length stay the same. The interner must own
+	// the first payload, and a frozen probe must not mistake the new one for it.
+	params[0] = FnParam{ typ: &builtin_string_type, is_mut: true }
+	assert tc.cached_check_type_promotion(typ, mut cache, false, true) == none
+	second := tc.cached_check_type_promotion(typ, mut cache, true, false)?
+	assert !semantic_types_equal(first, second)
+	assert first.name() == 'fn(int) int'
+	assert second is FnType
+	assert second.params[0].is_mut
+	assert second.params[0].typ is String
+	assert voidptr(tc.cached_check_type_promotion(typ, mut cache, false, true)?) == voidptr(second)
 }
 
 fn test_check_heap_partitions_match_linear_load_selection() {
@@ -236,6 +258,7 @@ fn test_visibility_index_preserves_file_context_and_builtin_aliases() {
 	a.add_val(.file, 'two.v')
 	a.add_val(.module_decl, 'builtin')
 	a.add_node(flat.Node{ kind: .fn_decl, value: 'helper', op: .arrow })
+	a.add_node(flat.Node{ kind: .fn_decl, value: 'secret' })
 	mut tc := TypeChecker.new(&a)
 	for i in 0 .. a.nodes.len {
 		tc.top_level_idx << i
@@ -247,6 +270,9 @@ fn test_visibility_index_preserves_file_context_and_builtin_aliases() {
 	assert tc.declaration_visibility['alpha.trailing'].module_name == 'alpha'
 	assert tc.declaration_visibility['helper'].is_pub
 	assert tc.declaration_visibility['builtin.helper'].is_pub
+	assert tc.declaration_visibility['secret'].module_name == 'builtin'
+	assert !tc.declaration_visibility['secret'].is_pub
+	assert tc.declaration_visibility['builtin.secret'].module_name == 'builtin'
 	assert tc.cur_module == 'original'
 	assert tc.cur_file == 'original.v'
 	assert tc.file_modules.len == 0
@@ -260,16 +286,14 @@ fn test_checker_type_promotion_survives_batch_arena_release() {
 			if compatibility { tc.type_interner = unsafe { nil } }
 			scope := unsafe { prealloc_scope_begin() }
 			borrowed := Type(FnType{
-				params:      [Type(Struct{ name: 'ScopedItem'.clone() })]
-				params_mut:  [true]
-				return_type: Type(Array{ elem_type: Type(string_) })
+				params:      [FnParam{ typ: &Type(Struct{ name_id: flat.source_type_id('ScopedItem'.clone()) }), is_mut: true }]
+				return_type: &Type(Array{ elem_type: &Type(string_) })
 			})
 			unsafe { prealloc_scope_leave(scope) }
 			first := tc.promote_check_type(borrowed)
 			second := tc.promote_check_type(borrowed)
 			if first is FnType && second is FnType {
 				assert !unsafe { prealloc_scope_owns(scope, first.params.data) }
-				assert !unsafe { prealloc_scope_owns(scope, first.params_mut.data) }
 				if !compatibility {
 					assert first.params.data == second.params.data
 				}
@@ -280,6 +304,98 @@ fn test_checker_type_promotion_survives_batch_arena_release() {
 			assert first.name() == 'fn(mut ScopedItem) []string'
 			assert second.name() == first.name()
 		}
+	}
+}
+
+fn test_pass2_type_promotion_copies_nested_metadata_out_of_worker_arena() {
+	$if prealloc {
+		mut promotion := Pass2TypePromotion{}
+		scope := unsafe { prealloc_scope_begin() }
+		borrowed := Type(FnType{
+			params:      [FnParam{
+				typ:    &Type(ArrayFixed{
+					elem_type: &Type(Unknown{ reason: 'worker type'.clone() })
+					len:       5
+					len_expr:  '5'.clone()
+				})
+				is_mut: true
+			}]
+			return_type: &Type(OptionType{ base_type: &Type(string_) })
+		})
+		unsafe { prealloc_scope_leave(scope) }
+		owned := promotion.promote(scope, borrowed)
+		again := promotion.promote(scope, borrowed)
+		if owned is FnType && again is FnType {
+			assert owned.params.data == again.params.data
+			assert !unsafe { prealloc_scope_owns(scope, owned.params.data) }
+			assert !unsafe { prealloc_scope_owns(scope, owned.return_type) }
+			param := owned.params[0].typ
+			if param is ArrayFixed {
+				assert !unsafe { prealloc_scope_owns(scope, param.len_expr.str) }
+				assert !unsafe { prealloc_scope_owns(scope, param.elem_type) }
+			} else {
+				assert false
+			}
+		} else {
+			assert false
+		}
+		unsafe { prealloc_scope_free_after(scope) }
+		assert semantic_types_equal(owned, again)
+		if owned is FnType {
+			assert owned.return_type.name() == '?string'
+			param := owned.params[0].typ
+			assert param is ArrayFixed
+			assert param.len_expr == '5'
+			assert param.elem_type is Unknown
+			assert param.elem_type.reason == 'worker type'
+		}
+	}
+}
+
+fn test_pass2_type_promotion_distinguishes_equal_hashes() {
+	mut promotion := Pass2TypePromotion{}
+	immutable := Type(Channel{ elem_type: &Type(string_), is_mut: false })
+	mutable := Type(Channel{ elem_type: &Type(string_), is_mut: true })
+	assert semantic_type_hash(immutable) == semantic_type_hash(mutable)
+	assert !semantic_types_equal(immutable, mutable)
+	first := promotion.promote(unsafe { nil }, immutable)
+	second := promotion.promote(unsafe { nil }, mutable)
+	third := promotion.promote(unsafe { nil }, immutable)
+	assert first is Channel
+	assert !first.is_mut
+	assert second is Channel
+	assert second.is_mut
+	assert third is Channel
+	assert !third.is_mut
+}
+
+fn test_pass2_type_promotion_distinguishes_equal_hashes_in_worker_storage() {
+	$if prealloc {
+		mut promotion := Pass2TypePromotion{}
+		scope := unsafe { prealloc_scope_begin() }
+		child := new_type_reference(Type(string_))
+		immutable := Type(Channel{ elem_type: child, is_mut: false })
+		mutable := Type(Channel{ elem_type: child, is_mut: true })
+		unsafe { prealloc_scope_leave(scope) }
+		assert semantic_type_hash(immutable) == semantic_type_hash(mutable)
+		assert !semantic_types_equal(immutable, mutable)
+		first := promotion.promote(scope, immutable)
+		second := promotion.promote(scope, mutable)
+		third := promotion.promote(scope, immutable)
+		again := promotion.promote(scope, immutable)
+		assert first is Channel
+		assert !first.is_mut
+		assert second is Channel
+		assert second.is_mut
+		assert third is Channel
+		assert !third.is_mut
+		assert again is Channel
+		assert voidptr(third.elem_type) == voidptr(again.elem_type)
+		assert !type_refers_to_scope(scope, first)
+		assert !type_refers_to_scope(scope, second)
+		unsafe { prealloc_scope_free_after(scope) }
+		assert first.elem_type is String
+		assert second.elem_type is String
 	}
 }
 
@@ -308,17 +424,18 @@ fn test_parent_index_ranges_preserve_cross_range_edges_and_function_costs() {
 	a.add(.fn_decl)
 	mut serial := TypeChecker.new(&a)
 	serial.building_v_fast = true
-	serial.build_direct_parent_index(&a)
+	serial.build_node_indexes(&a)
 	mut split := TypeChecker.new(&a)
 	split.building_v_fast = true
-	split.init_direct_parent_index(&a)
-	// Visit the later range first to exercise source-order parent selection.
-	later := split.fill_direct_parent_edges_range(&a, 3, a.nodes.len)
-	earlier := split.fill_direct_parent_edges_range(&a, 0, 3)
-	split.merge_direct_parent_chunk(earlier)
-	split.merge_direct_parent_chunk(later)
-	assert split.direct_parent_ids == serial.direct_parent_ids
-	assert split.direct_parent_ids[5] == flat.NodeId(1)
+	split.init_node_indexes(&a)
+	// Visit the later range first to exercise the replay of cross-range edges.
+	later := split.fill_node_indexes_range(&a, 3, a.nodes.len, true)
+	earlier := split.fill_node_indexes_range(&a, 0, 3, true)
+	split.merge_node_index_chunk(earlier)
+	split.merge_node_index_chunk(later)
+	split.publish_parsed_parents(&a)
+	assert split.parsed_parents == serial.parsed_parents
+	assert a.parent(flat.NodeId(5)) == flat.NodeId(1)
 	assert split.value_used_nodes == serial.value_used_nodes
 	assert split.fn_check_costs == serial.fn_check_costs
 	assert split.preflight_node_ids == serial.preflight_node_ids
@@ -332,14 +449,14 @@ fn test_preflight_index_falls_back_after_ast_growth_or_invalidation() {
 	loop := a.add(.for_in_stmt)
 	comptime_loop := a.add(.comptime_for)
 	mut tc := TypeChecker.new(&a)
-	tc.build_direct_parent_index(&a)
+	tc.build_node_indexes(&a)
 	assert tc.preflight_nodes(.for_in_stmt) == [i32(loop)]
 	assert tc.preflight_nodes(.comptime_for) == [i32(comptime_loop)]
 	added := a.add(.comptime_for)
 	assert tc.preflight_nodes(.comptime_for) == [i32(comptime_loop), i32(added)]
-	tc.build_direct_parent_index(&a)
+	tc.build_node_indexes(&a)
 	a.nodes[int(loop)].kind = .comptime_for
-	tc.direct_parent_index_trusted = false
+	tc.node_indexes_trusted = false
 	assert tc.preflight_nodes(.for_in_stmt).len == 0
 	assert tc.preflight_nodes(.comptime_for) == [i32(loop), i32(comptime_loop), i32(added)]
 }
@@ -368,21 +485,24 @@ fn test_fast_file_index_collects_translated_module_attribute() {
 }
 
 fn test_parent_metadata_replay_matches_full_scan() {
-	path := os.join_path(os.vtmp_dir(), 'v3_parent_metadata_${os.getpid()}.v')
+	fixture_dir := os.join_path(os.vtmp_dir(), 'v3_parent_metadata_${os.getpid()}')
+	defer { os.rmdir_all(fixture_dir) or {} }
+	os.mkdir_all(os.join_path(fixture_dir, 'v3_parent_headers')) or { panic(err) }
+	os.mkdir_all(os.join_path(fixture_dir, 'v3_parent_system')) or { panic(err) }
+	path := os.join_path(fixture_dir, 'main.v')
 	os.write_file(path, '@[translated]\nmodule main\nimport strings\n#flag -I @DIR/v3_parent_headers -D FEATURE\n#flag -isystem "@DIR/v3_parent_system" -Wall\n#flag -I @DIR/v3_parent_headers\n@[inline]\nfn make_builder() { mut b := strings.new_builder(10) }\n') or { panic(err) }
-	defer { os.rm(path) or {} }
 	mut p := parser.Parser.new(pref.new_preferences())
 	a := p.parse_file(path)
 	assert p.diagnostics.len == 0, p.diagnostics.str()
 	mut serial := TypeChecker.new(a)
-	serial.init_direct_parent_index(a)
-	serial.collect_direct_parent_metadata(a)
+	serial.init_node_indexes(a)
+	serial.collect_node_indexes_metadata(a)
 	mut split := TypeChecker.new(a)
-	split.init_direct_parent_index(a)
+	split.init_node_indexes(a)
 	for part in 0 .. 3 {
-		chunk := split.fill_direct_parent_edges_range(a, a.nodes.len * part / 3, a.nodes.len * (part + 1) / 3)
+		chunk := split.fill_node_indexes_range(a, a.nodes.len * part / 3, a.nodes.len * (part + 1) / 3, false)
 		for idx in chunk.metadata_node_ids {
-			split.collect_direct_parent_node_metadata(a, idx, a.nodes[idx])
+			split.collect_node_index_metadata(a, idx, a.node(flat.NodeId(idx)))
 		}
 	}
 	assert split.declaration_attributes == serial.declaration_attributes
@@ -393,7 +513,7 @@ fn test_parent_metadata_replay_matches_full_scan() {
 	// The ordinary serial entry must preserve real directive operands/deduplication
 	// and leave builder candidates attached to their enclosing function.
 	mut indexed := TypeChecker.new(a)
-	indexed.build_direct_parent_index(a)
+	indexed.build_node_indexes(a)
 	assert indexed.declaration_attributes == serial.declaration_attributes
 	assert indexed.translated_files == serial.translated_files
 	assert indexed.strings_builder_candidates == serial.strings_builder_candidates
@@ -461,13 +581,13 @@ fn test_nested_parallel_checker_merge_keeps_out_of_range_caches_sparse() {
 	tc.extend_node_caches(a.nodes.len)
 	tc.parallel_check_sparse = true
 	mut worker := tc.fork_for_parallel_check()
-	worker.sparse_resolved_call_names[2] = 'main.answer'
+	worker.sparse_resolved_calls[2] = flat.source_type_id('main.answer')
 	worker.sparse_resolved_fn_values[2] = 'main.callback'
 	worker.sparse_statement_nodes[2] = true
 	worker.sparse_expr_type_values[2] = Type(bool_)
 
 	tc.merge_parallel_check_worker_scoped(worker, true)
-	assert tc.sparse_resolved_call_names[2] == 'main.answer'
+	assert flat.source_type_name(tc.sparse_resolved_calls[2]) == 'main.answer'
 	assert tc.sparse_resolved_fn_values[2] == 'main.callback'
 	assert tc.sparse_statement_nodes[2]
 	if typ := tc.sparse_expr_type_values[2] {
@@ -481,7 +601,7 @@ fn test_nested_parallel_checker_merge_keeps_out_of_range_caches_sparse() {
 
 	tc.parallel_check_sparse = false
 	tc.merge_own_sparse_caches()
-	assert tc.resolved_call_names[2].value == 'main.answer'
+	assert flat.source_type_name(tc.resolved_calls[2]) == 'main.answer'
 	assert tc.resolved_fn_value_name(2)? == 'main.callback'
 	assert tc.statement_nodes[2]
 	assert tc.expr_type_values[2] is Primitive
@@ -527,6 +647,9 @@ fn test_parallel_interface_indexes_outlive_worker_scopes() {
 			source.writeln('struct ${name} {}')
 			source.writeln('fn (item ${name}) value_${i}() int { return ${j} }')
 		}
+		// The receiver prefilter must retain promoted methods too.
+		names << 'Wrapped${i}'
+		source.writeln('struct Wrapped${i} { Item${i}_0 }')
 		expected[iface] = names
 		// A same-named method with the wrong return type must stay excluded.
 		source.writeln('struct Rejected${i} {}')
@@ -542,26 +665,33 @@ fn test_parallel_interface_indexes_outlive_worker_scopes() {
 	tc.collect(a)
 	assert tc.errors.len == 0, tc.errors.str()
 	tc.prepare_interface_requirement_indexes()
-	mut names := tc.interface_names.keys()
+	mut names := tc.interface_names.keys().map(flat.source_type_name(it))
 	names.sort()
 	assert names.len == expected.len
-	mut expected_ids := map[string]map[string]int{}
+	mut expected_ids := map[string]map[u32]int{}
 	for iface in names {
-		assert tc.interface_impl_names(iface) == expected[iface], iface
-		expected_ids[iface] = tc.interface_type_ids(iface)
+		assert flat.TypeTextList{ ids: tc.interface_impl_names(flat.source_type_id(iface)) }.names() == expected[iface], iface
+		expected_ids[iface] = tc.interface_type_ids(flat.source_type_id(iface))
 	}
 	expected_signature := tc.interface_impl_set_signature()
 	a.ensure_workers(2)
 	defer { a.close_workers() }
 	mut retained := map[string][]string{}
-	for _ in 0 .. 4 {
+	for round in 0 .. 4 {
 		// This call releases each worker's scratch arena before returning. Later
 		// rounds allocate another set of indexes while the first snapshot stays live.
-		assert tc.prepare_interface_impl_indexes_parallel(names)
+		opened := round == 0 && tc.begin_interface_impl_queries()
+		caller_memo := tc.interface_impl_memo
+		assert tc.prepare_interface_impl_indexes_parallel(flat.TypeTextList.from_names(names).ids)
+		assert tc.interface_impl_memo == caller_memo
+		tc.end_interface_impl_queries(opened)
+		assert isnil(tc.interface_impl_memo)
 		for iface in names {
-			prepared := tc.pre_transform_interface_impl_names(iface) or {
-				panic('missing prepared interface index for ${iface}')
-			}
+			prepared := flat.TypeTextList{
+				ids: tc.pre_transform_interface_impl_names(flat.source_type_id(iface)) or {
+					panic('missing prepared interface index for ${iface}')
+				}
+			}.names()
 			assert prepared == expected[iface], '${iface}: ${prepared}'
 			if iface !in retained {
 				retained[iface] = prepared
@@ -571,12 +701,12 @@ fn test_parallel_interface_indexes_outlive_worker_scopes() {
 		tc.freeze_pre_transform_interface_impl_names()
 		assert tc.interface_impl_set_signature() == expected_signature
 		for iface in names {
-			assert tc.interface_type_ids(iface) == expected_ids[iface], iface
+			assert tc.interface_type_ids(flat.source_type_id(iface)) == expected_ids[iface], iface
 		}
 	}
 }
 
-fn test_direct_parent_index_preserves_first_parent_and_falls_back_for_new_nodes() {
+fn test_parent_index_keeps_the_first_parent_and_indexes_appended_nodes() {
 	mut a := flat.FlatAst.new()
 	child := a.add_val(.ident, 'child')
 	first_children := a.begin_children()
@@ -595,11 +725,11 @@ fn test_direct_parent_index_preserves_first_parent_and_falls_back_for_new_nodes(
 	})
 
 	mut tc := TypeChecker.new(&a)
-	tc.build_direct_parent_index(&a)
+	tc.build_node_indexes(&a)
 	assert tc.direct_parent_id(child) == first_parent
 	assert tc.direct_parent_id(first_parent) == flat.empty_node
-	tc.invalidate_direct_parent_index()
-	assert tc.reuse_direct_parent_index_for_unchanged_ast(&a)
+	tc.invalidate_node_indexes()
+	assert tc.reuse_node_indexes_for_unchanged_ast(&a)
 	assert tc.direct_parent_id(child) == first_parent
 
 	appended_child := a.add_val(.ident, 'appended')
@@ -610,21 +740,17 @@ fn test_direct_parent_index_preserves_first_parent_and_falls_back_for_new_nodes(
 		children_start: appended_children
 		children_count: 1
 	})
-	assert !tc.reuse_direct_parent_index_for_unchanged_ast(&a)
+	assert !tc.reuse_node_indexes_for_unchanged_ast(&a)
 	assert tc.direct_parent_id(appended_child) == appended_parent
-
-	tc.refresh_rewritten_parent_index(&a)
-	assert tc.direct_parent_ids.len < a.nodes.len
-	assert tc.rewritten_parent_ids.len == a.nodes.len
-	assert !tc.direct_parent_index_trusted
 	assert tc.direct_parent_id(child) == first_parent
-	assert tc.direct_parent_id(appended_child) == appended_parent
+	// Lexical narrowing keeps to the nodes of the checked tree.
+	assert tc.parsed_parent_id(appended_child) == flat.empty_node
 }
 
-fn test_rewritten_parent_index_falls_back_from_a_stale_shared_edge() {
+fn test_parent_of_a_node_that_its_parent_dropped_waits_for_the_next_index() {
 	mut a := flat.FlatAst.new()
 	mut tc := TypeChecker.new(&a)
-	tc.build_direct_parent_index(&a)
+	tc.build_node_indexes(&a)
 
 	shared_child := a.add_val(.ident, 'shared')
 	replacement := a.add_val(.ident, 'replacement')
@@ -642,45 +768,47 @@ fn test_rewritten_parent_index_falls_back_from_a_stale_shared_edge() {
 		children_start: second_children
 		children_count: 1
 	})
-
-	tc.refresh_rewritten_parent_index(&a)
 	assert tc.direct_parent_id(shared_child) == first_parent
 
-	a.children[first_children] = replacement
+	a.set_child_slot(first_parent, first_children, replacement)
+	assert tc.direct_parent_id(replacement) == first_parent
+	assert tc.direct_parent_id(shared_child) == flat.empty_node
+	a.reset_parents()
 	assert tc.direct_parent_id(shared_child) == second_parent
+	assert tc.direct_parent_id(replacement) == first_parent
 }
 
-fn test_generated_parent_lookup_revalidates_cached_edges() {
+fn test_parent_index_follows_replaced_and_wrapped_nodes() {
 	mut a := flat.FlatAst.new()
 	mut tc := TypeChecker.new(&a)
-	tc.build_direct_parent_index(&a)
-	tc.invalidate_direct_parent_index()
+	tc.build_node_indexes(&a)
 	child := a.add_val(.ident, 'value')
 	assert tc.direct_parent_id(child) == flat.empty_node
 	start := a.begin_children()
 	a.add_child(child)
 	first := a.add_node(flat.Node{ kind: .paren, children_start: start, children_count: 1 })
 	assert tc.direct_parent_id(child) == first
-	assert tc.direct_parent_id(child) == first
-	second_start := a.begin_children()
+	// `value` becomes `(value)` inside `first`.
+	wrap_start := a.begin_children()
 	a.add_child(child)
-	second := a.add_node(flat.Node{ kind: .paren, children_start: second_start, children_count: 1 })
-	a.nodes[int(first)].children_count = 0
-	assert tc.direct_parent_id(child) == second
-	a.nodes[int(second)].children_count = 0
-	assert tc.direct_parent_id(child) == flat.empty_node
+	wrapper := a.add_node(flat.Node{ kind: .paren, children_start: wrap_start, children_count: 1 })
+	a.set_child_slot(first, start, wrapper)
+	assert tc.direct_parent_id(wrapper) == first
+	assert tc.direct_parent_id(child) == wrapper
+	a.set_node(first, flat.Node{ kind: .paren })
+	assert tc.direct_parent_id(wrapper) == flat.empty_node
 	assert tc.direct_parent_id(flat.empty_node) == flat.empty_node
 }
 
-fn test_generated_parent_fallback_does_not_allocate_per_ast_node() {
+fn test_parent_lookups_of_appended_nodes_do_not_allocate_per_ast_node() {
 	$if gcboehm ? {
 		mut a := flat.FlatAst.new()
 		for _ in 0 .. 8192 {
-			a.add_node(flat.Node{ kind: .int_literal, value: '0', typ: 'int' })
+			a.add_node(flat.Node{ kind: .int_literal, value: '0', typ: flat.source_type_int })
 		}
 		mut tc := TypeChecker.new(&a)
-		tc.build_direct_parent_index(&a)
-		generated := a.add_node(flat.Node{ kind: .int_literal, value: '1', typ: 'int' })
+		tc.build_node_indexes(&a)
+		generated := a.add_node(flat.Node{ kind: .int_literal, value: '1', typ: flat.source_type_int })
 		before := gc_heap_usage().total_bytes
 		for _ in 0 .. 16 {
 			assert tc.direct_parent_id(generated) == flat.empty_node
@@ -688,14 +816,14 @@ fn test_generated_parent_fallback_does_not_allocate_per_ast_node() {
 			assert !tc.expr_is_standalone_statement(generated)
 		}
 		allocated := gc_heap_usage().total_bytes - before
-		assert allocated < 1024 * 1024, 'parent fallbacks allocated ${allocated} bytes'
+		assert allocated < 1024 * 1024, 'parent lookups allocated ${allocated} bytes'
 		first_children := a.begin_children()
 		a.add_child(generated)
 		a.add_child(flat.NodeId(0))
 		first := a.add_node(flat.Node{
 			kind:           .infix
 			op:             .plus
-			typ:            'int'
+			typ:            flat.source_type_int
 			children_start: first_children
 			children_count: 2
 		})
@@ -712,7 +840,8 @@ fn test_generated_parent_fallback_does_not_allocate_per_ast_node() {
 			return
 		}
 		assert infix_type == Type(int_)
-		a.nodes[int(first)].children_count = 0
+		a.set_node(first, flat.Node{ kind: .infix, op: .plus, typ: flat.source_type_int })
+		a.reset_parents()
 		assert tc.direct_parent_id(generated) == second
 		assert tc.enclosing_infix_type_for_or_expr(generated) == none
 		statement_children := a.begin_children()
@@ -734,6 +863,10 @@ fn test_generated_fn_params_update_method_suffix_index() {
 
 	assert tc.fn_param_types_for_name('Box.open') == params
 	assert tc.fn_param_types_for_name('open') == params
+	missing := 'unknown_receiver_suffix.unknown_method'
+	assert tc.receiver_method_suffix(missing) == none
+	assert !tc.has_receiver_method_suffix(missing)
+	assert flat.source_type_existing_id(missing) == none
 
 	tc.register_generated_fn_param_types('other.Door.open', [Type(string_)])
 	assert tc.fn_param_types_for_name('open').len == 0
@@ -754,13 +887,13 @@ fn test_generic_receiver_pattern_index_survives_rebuild_and_worker_fork() {
 		tc.fn_ret_types['irrelevant_${i}'] = Type(int_)
 	}
 
-	matched := tc.generic_receiver_method_pattern_match('Box', ['[]int'], 'flatten') or {
+	matched := tc.generic_receiver_method_pattern_match(flat.source_type_id('Box'), flat.TypeTextList.from_names(['[]int']).ids, 'flatten') or {
 		assert false
 		return
 	}
 	assert matched.key == structured_key
-	assert matched.params == ['T']
-	assert matched.args == ['int']
+	assert matched.params == generic_param_ids(['T'])
+	assert matched.args_text() == ['int']
 
 	tc.rebuild_fn_param_suffix_index()
 	assert tc.generic_receiver_method_index['flatten'] == [structured_key]
@@ -878,13 +1011,13 @@ fn test_disabled_resolution_views_reuse_warm_composite_type_parse_cache() {
 			tc.disable_resolution_type_view_cache()
 			tc.cur_file = 'items.v'
 			tc.cur_module = 'items'
-			tc.fn_context.generic_params = ['T']
+			tc.fn_context.generic_params = generic_param_ids(['T'])
 			tc.resolution_type_mode = true
-			tc.structs['items.Item'] = []StructField{}
-			assert tc.parse_resolution_type('[]Item').name() == '[]items.Item'
+			tc.structs[flat.source_type_id('items.Item')] = []StructField{}
+			assert tc.parse_resolution_type(flat.source_type_id('[]Item')).name() == '[]items.Item'
 			before := gc_heap_usage().total_bytes
 			for _ in 0 .. 128 {
-				assert tc.parse_resolution_type('[]Item').name() == '[]items.Item'
+				assert tc.parse_resolution_type(flat.source_type_id('[]Item')).name() == '[]items.Item'
 			}
 			allocated := gc_heap_usage().total_bytes - before
 			assert allocated < 1024 * 1024, 'warm resolution calls allocated ${allocated} bytes'
@@ -900,32 +1033,50 @@ fn test_disabled_resolution_views_keep_file_context_and_recursive_aliases() {
 	tc.disable_resolution_type_view_cache()
 	tc.cur_module = 'main'
 	tc.cur_file = 'one.v'
-	tc.structs['one.Item'] = []StructField{}
-	tc.structs['two.Item'] = []StructField{}
+	tc.structs[flat.source_type_id('one.Item')] = []StructField{}
+	tc.structs[flat.source_type_id('two.Item')] = []StructField{}
 	tc.register_file_import('dep', 'one')
-	assert tc.parse_resolution_type('[]dep.Item').name() == '[]one.Item'
+	assert tc.parse_resolution_type(flat.source_type_id('[]dep.Item')).name() == '[]one.Item'
 	tc.cur_file = 'two.v'
 	tc.register_file_import('dep', 'two')
-	assert tc.parse_resolution_type('[]dep.Item').name() == '[]two.Item'
-	tc.fn_context.generic_params = ['Item']
+	assert tc.parse_resolution_type(flat.source_type_id('[]dep.Item')).name() == '[]two.Item'
+	tc.fn_context.generic_params = generic_param_ids(['Item'])
 	tc.resolution_type_mode = true
-	assert tc.parse_resolution_type('[]dep.Item').name() == '[]two.Item'
+	assert tc.parse_resolution_type(flat.source_type_id('[]dep.Item')).name() == '[]two.Item'
 	tc.cur_file = 'one.v'
-	assert tc.parse_resolution_type('[]dep.Item').name() == '[]one.Item'
+	assert tc.parse_resolution_type(flat.source_type_id('[]dep.Item')).name() == '[]one.Item'
 	assert tc.cur_module == 'main'
-	assert tc.fn_context.generic_params == ['Item']
+	assert tc.fn_context.generic_params == generic_param_ids(['Item'])
 	assert tc.resolution_type_mode
 
-	tc.type_aliases['Handlers'] = 'map[string]fn (Handlers) int'
-	warm := tc.parse_resolution_type('Handlers')
+	tc.type_aliases.set_id(flat.source_type_id('Handlers'), flat.source_type_id('map[string]fn (Handlers) int'))
+	warm := tc.parse_resolution_type(flat.source_type_id('Handlers'))
 	assert warm is Alias
 	assert (warm as Alias).base_type is Map
 	// A recursive edge must remain symbolic even after the complete alias was cached.
-	tc.type_cache.alias_parse_stack << 'Handlers'
-	recursive := tc.parse_resolution_type('Handlers')
+	tc.type_cache.alias_parse_stack << flat.source_type_id('Handlers')
+	recursive := tc.parse_resolution_type(flat.source_type_id('Handlers'))
 	tc.type_cache.alias_parse_stack.delete_last()
 	assert recursive is Alias
 	assert (recursive as Alias).base_type is Unknown
-	assert tc.parse_resolution_type('Handlers') == Type(warm)
+	assert tc.parse_resolution_type(flat.source_type_id('Handlers')) == Type(warm)
 	assert isnil(tc.resolution_type_views)
+}
+
+fn test_parsed_parents_survive_wrapping_a_node_in_place() {
+	mut a := flat.FlatAst.new()
+	value := a.add_val(.ident, 'value')
+	start := a.begin_children()
+	a.add_child(value)
+	statement := a.add_node(flat.Node{ kind: .expr_stmt, children_start: start, children_count: 1 })
+	mut tc := TypeChecker.new(&a)
+	tc.build_node_indexes(&a)
+	// Transform wraps `value` as `(value)` inside the statement.
+	wrap_start := a.begin_children()
+	a.add_child(value)
+	wrapper := a.add_node(flat.Node{ kind: .paren, children_start: wrap_start, children_count: 1 })
+	a.set_child_slot(statement, start, wrapper)
+	assert tc.direct_parent_id(value) == wrapper
+	// Lexical narrowing still walks the tree that was checked.
+	assert tc.parsed_parent_id(value) == statement
 }
